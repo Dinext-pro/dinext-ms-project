@@ -1,0 +1,84 @@
+[Русский](README.ru.md)
+
+<p align="center">
+  <a href="https://dinext.pro"><img src="docs/assets/readme/dinext-logo.png" alt="Dinext" width="128"></a>
+</p>
+<h1 align="center">Dinext — Microsoft Project integration</h1>
+
+<hr>
+
+<p align="center">Integration of Dinext project schedules with Microsoft Project Desktop. The development branch provides a task exchange API and a native MPP compatibility probe.</p>
+
+<p align="center">
+  <img src="docs/assets/readme/overview.png" alt="Dinext project management context. The integration is in development." width="960">
+</p>
+<p align="center"><sub>Project management in Dinext. The integration is in development.</sub></p>
+
+<p align="center">
+  <a href="https://dinext.pro">Website</a> · <a href="https://docs.dinext.ru">Documentation</a>
+</p>
+
+## Development
+
+The Frappe app is `dinext_msproject`. The V1 API reads the tasks a caller is allowed to see and accepts task title changes through standard Task saves with version checks. A repeated request returns its original receipt. The portable C# client targets .NET Standard 2.0 for use from a .NET Framework add-in.
+
+Use Python 3.10 or later, .NET 8 SDK and an isolated Frappe/ERPNext v15 bench. In the bench, obtain this repository on `feat/dinext_ms_project`, then install the app on the test site.
+
+```sh
+bench get-app --branch feat/dinext_ms_project https://github.com/Dinext-pro/dinext-ms-project.git
+bench --site msproject.test install-app dinext_msproject
+bench --site msproject.test set-config allow_tests true
+bench --site msproject.test run-tests --app dinext_msproject --skip-test-records
+```
+
+Run the portable tests from the app repository.
+
+```sh
+python -m unittest discover -s dinext_msproject/tests
+python -m unittest discover -s tests
+dotnet test tests/Dinext.Project.Tests --configuration Release
+```
+
+### Exchange API
+
+Use the site's authenticated user session over HTTPS. The Frappe prefix is `/api/method/dinext_msproject.api.v1.`.
+
+| Method | Input | Result |
+|---|---|---|
+| GET `snapshot` | `project_id` | `schemaVersion`, scoped tasks with IDs/title/versions, and a revision |
+| POST `apply_batch` | `project_id` and `batch` with `schemaVersion`, `batchId`, `baseRevision` and `operations` | Each operation uses `opId`, `taskId`, `expectedVersion` and `title`. A receipt confirms a completed transaction. |
+| GET `receipt` | `project_id` and `batch_id` | The original receipt for the authenticated user. An explicit `receipt_missing` response means the client can retry the exact request. |
+| POST `preview_profile` | A `profile` draft with schema version, template and mappings | A System Manager can check field types, duplicate destinations, access and the default external allowlist. The response contains a hash for a valid draft and diagnostics for invalid mappings. |
+
+After accepting a receipt, fetch a new snapshot for subsequent edits. The current API profile handles titles for up to 5,000 visible tasks per project and up to 100 operations per batch. HTTP 409 indicates a conflict or schema mismatch and requires checking the response code before a new batch.
+
+The two-connection replay test seeds sample data on a disposable site. Run it from the bench's `sites` directory.
+
+```sh
+../env/bin/python ../apps/dinext_msproject/tests/bench/check_replay.py --site msproject.test
+```
+
+### Native MPP test M01
+
+Run the probe in licensed interactive Windows sessions. Use a Project 2021 station and a Project 2024 station to produce source files. Use separate clean reader profiles without the Dinext add-in or site access. Close Project before running the probe.
+
+```powershell
+dotnet run --project client/Dinext.Project.DesktopProbe -- write 2021 fixture-2021.mpp writer-2021.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2024 fixture-2021.mpp writer-2021.json pair-2021-2024.json
+```
+
+Repeat for all four writer/reader pairs with separate output names. The reader edits a private copy, verifies the downstream date and repeats the same assertion after saving and reopening. Observe any recovery or conversion prompts and record the observation on completion. Keep the source and its writer evidence together.
+
+```sh
+python tools/verify_desktop_matrix.py pair-2021-2021.json pair-2021-2024.json pair-2024-2021.json pair-2024-2024.json
+```
+
+Actual Project compatibility, M02 format diagnostics, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
+
+### Dinext development rules
+
+Register the sibling `dinext-docs` OpenSpec Store and follow the repository `AGENTS.md`. Work flows from `feat/dinext_ms_project` to `develop` and through a release branch to `main`. Use [the Dinext development policy](https://github.com/Dinext-pro/dinext-docs/blob/docs/process/development-management/github-development-workflow.md) for the repository rulesets. Set `DINEXT_DEVELOPMENT_POLICY_SHA` to an approved Dinext policy commit containing the registry entry. `Dinext validation` runs the app suite and Desktop contract tests. Native Project checks run separately on the agreed Windows builds.
+
+## License
+
+GPL-3.0-only. [License text](license.txt)

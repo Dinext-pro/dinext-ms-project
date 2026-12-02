@@ -1,0 +1,20 @@
+{
+ "actions": [],
+ "autoname": "field:request_key",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["request_key", "fingerprint", "response_json"],
+ "fields": [
+  {"fieldname": "request_key", "fieldtype": "Data", "label": "Request Key", "reqd": 1, "unique": 1},
+  {"fieldname": "fingerprint", "fieldtype": "Data", "label": "Fingerprint", "reqd": 1},
+  {"fieldname": "response_json", "fieldtype": "Long Text", "label": "Response JSON", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Exchange Receipt",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

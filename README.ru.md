@@ -1,0 +1,84 @@
+[English](README.md)
+
+<p align="center">
+  <a href="https://dinext.ru"><img src="docs/assets/readme/dinext-logo.png" alt="Dinext" width="128"></a>
+</p>
+<h1 align="center">Dinext — интеграция с Microsoft Project</h1>
+
+<hr>
+
+<p align="center">Интеграция календарных планов Dinext с Microsoft Project Desktop. В ветке разработки доступны API обмена задачами и инструмент проверки нативного MPP.</p>
+
+<p align="center">
+  <img src="docs/assets/readme/overview.png" alt="Управление проектами в Dinext. Интеграция в разработке." width="960">
+</p>
+<p align="center"><sub>Управление проектами в Dinext. Интеграция в разработке.</sub></p>
+
+<p align="center">
+  <a href="https://dinext.ru">Сайт</a> · <a href="https://docs.dinext.ru">Документация</a>
+</p>
+
+## Разработка
+
+Приложение Frappe называется `dinext_msproject`. API V1 читает доступные пользователю задачи и принимает изменения названий через штатное сохранение Task с проверкой версий. Повторный запрос получает исходную квитанцию. Переносимый клиент C# рассчитан на .NET Standard 2.0 для подключения из надстройки на .NET Framework.
+
+Используйте Python 3.10 или новее, .NET SDK 8 и изолированный Frappe/ERPNext v15 bench. Получите репозиторий в ветке `feat/dinext_ms_project` и установите приложение на тестовый сайт.
+
+```sh
+bench get-app --branch feat/dinext_ms_project https://github.com/Dinext-pro/dinext-ms-project.git
+bench --site msproject.test install-app dinext_msproject
+bench --site msproject.test set-config allow_tests true
+bench --site msproject.test run-tests --app dinext_msproject --skip-test-records
+```
+
+Из корня репозитория запускаются переносимые тесты.
+
+```sh
+python -m unittest discover -s dinext_msproject/tests
+python -m unittest discover -s tests
+dotnet test tests/Dinext.Project.Tests --configuration Release
+```
+
+### API обмена
+
+Используйте авторизованную сессию пользователя сайта через HTTPS. Префикс Frappe — `/api/method/dinext_msproject.api.v1.`.
+
+| Метод | Вход | Результат |
+|---|---|---|
+| GET `snapshot` | `project_id` | `schemaVersion`, доступные задачи с ID, названием и версией, ревизия |
+| POST `apply_batch` | `project_id` и `batch` с `schemaVersion`, `batchId`, `baseRevision` и `operations` | Операция содержит `opId`, `taskId`, `expectedVersion` и `title`. Квитанция подтверждает завершение транзакции. |
+| GET `receipt` | `project_id` и `batch_id` | Исходная квитанция того же пользователя. Ответ `receipt_missing` позволяет повторить исходный запрос. |
+| POST `preview_profile` | Черновик `profile` с версией схемы, шаблоном и сопоставлениями | System Manager проверяет типы полей, повторы назначения, доступ и список разрешённых для внешней выдачи полей. Ответ содержит хеш допустимого черновика и диагностику ошибочных сопоставлений. |
+
+После подтверждения получите новый снимок для последующих изменений. Текущая версия API поддерживает названия не более 5 000 видимых задач проекта и до 100 операций в одном пакете. При HTTP 409 проверьте код конфликта или несовместимости схемы перед подготовкой нового пакета.
+
+Тест повтора через два соединения создаёт учебные данные на отдельном тестовом сайте. Запустите его из каталога `sites` стенда.
+
+```sh
+../env/bin/python ../apps/dinext_msproject/tests/bench/check_replay.py --site msproject.test
+```
+
+### Проверка нативного MPP по M01
+
+Выполните прогон в лицензированных интерактивных сессиях Windows. Для формирования исходников нужны рабочие места с Project 2021 и 2024. Для чтения используйте отдельные чистые профили без надстройки и доступа к Dinext. Закройте Project перед запуском.
+
+```powershell
+dotnet run --project client/Dinext.Project.DesktopProbe -- write 2021 fixture-2021.mpp writer-2021.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2024 fixture-2021.mpp writer-2021.json pair-2021-2024.json
+```
+
+Повторите для всех четырёх сочетаний версий с отдельными именами результата. Тест редактирует собственную копию, проверяет дату последователя и повторяет проверку после сохранения и открытия. Отметьте, появлялся ли запрос восстановления или конвертации. Храните исходник вместе с отчётом записавшей его станции.
+
+```sh
+python tools/verify_desktop_matrix.py pair-2021-2021.json pair-2021-2024.json pair-2024-2021.json pair-2024-2024.json
+```
+
+Фактическая совместимость Project, диагностика M02, защита ввода в VSTO и прикладные сценарии ведутся в центральном [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
+
+### Правила разработки Dinext
+
+Зарегистрируйте соседний `dinext-docs` как OpenSpec Store и используйте `AGENTS.md`. Изменения идут из `feat/dinext_ms_project` через `develop` и релизную ветку в `main`. Настройки защиты веток описаны в [правилах разработки Dinext](https://github.com/Dinext-pro/dinext-docs/blob/docs/process/development-management/github-development-workflow.md). Укажите в `DINEXT_DEVELOPMENT_POLICY_SHA` принятый коммит политики с записью о проекте в реестре. `Dinext validation` запускает серверные тесты и контрактные проверки Desktop. Нативные сценарии Project выполняются на согласованных Windows-сборках.
+
+## Лицензия
+
+GPL-3.0-only. [Текст лицензии](license.txt)

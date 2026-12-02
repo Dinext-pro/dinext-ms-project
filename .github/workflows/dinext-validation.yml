@@ -1,0 +1,39 @@
+name: Dinext validation
+on:
+  push:
+    branches:
+      - feat/**
+      - develop
+      - main
+      - release/**
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dinext-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validation:
+    name: Validation
+    uses: Dinext-pro/dinext-common/.github/workflows/dinext-reusable.yml@b5e085c780107aee57e7dd72808a38a608a354d0
+    with:
+      support_ref: b5e085c780107aee57e7dd72808a38a608a354d0
+      mode: frappe-app
+      frontend_tests: false
+  desktop-contract:
+    name: Desktop contract tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet test tests/Dinext.Project.Tests --configuration Release --nologo
+      - run: python3 -B -m unittest discover -s tests -p 'test_desktop_matrix.py'
