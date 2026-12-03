@@ -1,0 +1,26 @@
+{
+ "actions": [],
+ "autoname": "field:request_key",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["request_key", "profile_id", "action", "version_number", "profile_hash", "active_revision", "fingerprint", "response_json", "review_json"],
+ "fields": [
+  {"fieldname": "request_key", "fieldtype": "Data", "label": "Request Key", "reqd": 1, "unique": 1},
+  {"fieldname": "profile_id", "fieldtype": "Link", "label": "Profile", "options": "MS Project Profile", "reqd": 1, "search_index": 1},
+  {"fieldname": "action", "fieldtype": "Select", "label": "Action", "options": "publish\nrollback", "reqd": 1},
+  {"fieldname": "version_number", "fieldtype": "Int", "label": "Version Number", "reqd": 1},
+  {"fieldname": "profile_hash", "fieldtype": "Data", "label": "Profile Hash", "reqd": 1},
+  {"fieldname": "active_revision", "fieldtype": "Data", "label": "Active Revision", "reqd": 1},
+  {"fieldname": "fingerprint", "fieldtype": "Data", "label": "Fingerprint", "reqd": 1},
+  {"fieldname": "response_json", "fieldtype": "Long Text", "label": "Response JSON", "reqd": 1},
+  {"fieldname": "review_json", "fieldtype": "Long Text", "label": "Review JSON", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Profile Activation",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

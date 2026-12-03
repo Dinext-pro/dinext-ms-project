@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,6 +14,11 @@ public sealed class ExchangeClient
 {
     internal const int SchemaVersion = 1;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly Regex ProfileDigest = new(@"\A[0-9a-f]{64}\z");
+    private static readonly Regex ProfileIdentifier = new(@"\A[a-z0-9][a-z0-9_-]{0,63}\z");
+    private static readonly Regex LogicalKey = new(@"\Atask\.[a-zA-Z][a-zA-Z0-9_.]{0,61}\z");
+    private static readonly Regex FieldName = new(@"\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z");
+    private static readonly Regex ProjectSlot = new(@"\ApjTask(?:Text(?:[1-9]|[12][0-9]|30)|(?:Number|Flag)(?:[1-9]|1[0-9]|20)|Date(?:[1-9]|10))\z");
     private readonly HttpClient _http;
     private readonly Uri _endpoint;
 
@@ -24,13 +30,13 @@ public sealed class ExchangeClient
             throw new ArgumentException("Enter the HTTPS site address without credentials or query parameters.", nameof(site));
         }
         _http = authenticatedClient ?? throw new ArgumentNullException(nameof(authenticatedClient));
-        _endpoint = new Uri(site.AbsoluteUri.TrimEnd('/') + "/api/method/dinext_msproject.api.v1.");
+        _endpoint = new Uri(site.AbsoluteUri.TrimEnd('/') + "/api/method/dinext_msproject.api.");
     }
 
     public async Task<ProjectSnapshot> GetSnapshotAsync(string projectId, CancellationToken token = default)
     {
         var result = await SendAsync<ProjectSnapshot>(
-            HttpMethod.Get, "snapshot?project_id=" + Encode(projectId), null, token).ConfigureAwait(false);
+            HttpMethod.Get, "v1.snapshot?project_id=" + Encode(projectId), null, token).ConfigureAwait(false);
         if (result.SchemaVersion != SchemaVersion)
             throw new ExchangeException(409, "schema_unsupported");
         if (result.ProjectId != projectId || string.IsNullOrWhiteSpace(result.Revision) || result.Tasks is null ||
@@ -43,6 +49,48 @@ public sealed class ExchangeClient
         return result;
     }
 
+    public async Task<EffectiveProfile> GetEffectiveProfileAsync(string projectId, string purpose,
+        string? profileId = null, CancellationToken token = default)
+    {
+        if (purpose is not ("managed-plan" or "initial-import" or "internal-export" or "contractor-export"))
+            throw new ArgumentException("A supported profile purpose is required.", nameof(purpose));
+        var query = "profiles.resolve?project_id=" + Encode(projectId) + "&purpose=" + purpose;
+        if (profileId is not null)
+            query += "&profile_id=" + Encode(profileId);
+        var result = await SendAsync<EffectiveProfile>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
+        if (result.ProjectId != projectId || (profileId is not null && result.ProfileId != profileId) ||
+            !ProfileIdentifier.IsMatch(result.ProfileId ?? "") || result.ProfileVersion < 1 ||
+            !ProfileDigest.IsMatch(result.ProfileHash ?? "") || result.Profile?.Template?.Id != purpose)
+        {
+            throw new ExchangeException(502, "invalid_profile");
+        }
+        if (result.Profile.SchemaVersion != SchemaVersion)
+            throw new ExchangeException(409, "profile_schema_unsupported");
+        if (result.TemplateVersion != 1 || result.Profile.Template.Version != result.TemplateVersion)
+            throw new ExchangeException(409, "profile_template_unsupported");
+        if (result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
+            result.Profile.Mappings.Any(mapping => !ValidMapping(mapping, purpose)) ||
+            result.Profile.Mappings.Select(mapping => mapping.Key).Distinct(StringComparer.Ordinal).Count() !=
+                result.Profile.Mappings.Count)
+        {
+            throw new ExchangeException(502, "invalid_profile");
+        }
+        if (result.Profile.Mappings.Any(mapping => mapping.Transform.ValueKind != JsonValueKind.Undefined))
+            throw new ExchangeException(409, "profile_transform_unsupported");
+        return result;
+    }
+
+    private static bool ValidMapping(ProfileMapping mapping, string purpose) =>
+        mapping is not null && LogicalKey.IsMatch(mapping.Key ?? "") &&
+        mapping.Source?.Doctype == "Task" && FieldName.IsMatch(mapping.Source.Field ?? "") &&
+        mapping.Target?.Entity == "Task" && ProjectSlot.IsMatch(mapping.Target.Field ?? "") &&
+        (purpose switch
+        {
+            "initial-import" => mapping.Direction == "import",
+            "internal-export" or "contractor-export" => mapping.Direction == "export",
+            _ => mapping.Direction is "both" or "import" or "export",
+        });
+
     public async Task<BatchReceipt> ApplyAsync(string projectId, TitleBatch batch, CancellationToken token = default)
     {
         if (string.IsNullOrWhiteSpace(projectId))
@@ -50,7 +98,7 @@ public sealed class ExchangeClient
         if (batch is null)
             throw new ArgumentNullException(nameof(batch));
         var body = new Dictionary<string, object> { ["project_id"] = projectId, ["batch"] = batch };
-        var result = await SendAsync<BatchReceipt>(HttpMethod.Post, "apply_batch", body, token).ConfigureAwait(false);
+        var result = await SendAsync<BatchReceipt>(HttpMethod.Post, "v1.apply_batch", body, token).ConfigureAwait(false);
         if (result.Applied != batch.Operations.Count)
             throw new ExchangeException(502, "invalid_receipt");
         return CheckReceipt(result, batch.BatchId);
@@ -61,7 +109,7 @@ public sealed class ExchangeClient
         try
         {
             var result = await SendAsync<BatchReceipt>(HttpMethod.Get,
-                "receipt?project_id=" + Encode(projectId) + "&batch_id=" + batchId.ToString("D"), null, token)
+                "v1.receipt?project_id=" + Encode(projectId) + "&batch_id=" + batchId.ToString("D"), null, token)
                 .ConfigureAwait(false);
             return CheckReceipt(result, batchId);
         }

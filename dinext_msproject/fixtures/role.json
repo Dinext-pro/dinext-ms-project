@@ -1,0 +1,14 @@
+[
+ {
+  "desk_access": 1,
+  "doctype": "Role",
+  "name": "MS Project Profile Editor",
+  "role_name": "MS Project Profile Editor"
+ },
+ {
+  "desk_access": 1,
+  "doctype": "Role",
+  "name": "MS Project Profile Publisher",
+  "role_name": "MS Project Profile Publisher"
+ }
+]

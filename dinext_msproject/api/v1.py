@@ -1,9 +1,9 @@
 """Frappe endpoints for the first task exchange format."""
 
 import frappe
-from frappe.model import get_permitted_fields
 
 from dinext_msproject import exchange, profiles
+from dinext_msproject.frappe_profile_fields import task_fields
 from dinext_msproject.frappe_store import FrappeExchangeStore
 
 
@@ -44,22 +44,4 @@ def receipt(project_id: str, batch_id: str) -> exchange.Receipt | dict[str, str]
 def preview_profile(profile: dict) -> profiles.ProfilePreview | dict[str, str]:
     if "System Manager" not in frappe.get_roles():
         return _error(exchange.ExchangeError("forbidden", 403))
-    meta = frappe.get_meta("Task")
-    readable = set(get_permitted_fields("Task", permission_type="read"))
-    writable = set(get_permitted_fields("Task", permission_type="write"))
-    types = {
-        "Data": "text", "Select": "text", "Link": "code", "Check": "flag",
-        "Int": "number", "Float": "number", "Date": "date",
-    }
-
-    def field(name: str) -> profiles.TaskField | None:
-        info = meta.get_field(name)
-        if not info or name not in readable or info.fieldtype not in types:
-            return None
-        return profiles.TaskField(
-            kind=types[info.fieldtype],
-            can_write=name in writable and not info.read_only,
-            external=name == "subject" and not info.hidden,
-        )
-
-    return profiles.preview(profile, field)
+    return profiles.preview(profile, task_fields().get)

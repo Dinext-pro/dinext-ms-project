@@ -8,6 +8,53 @@ namespace Dinext.Project.Tests;
 
 public sealed class ExchangeClientTests
 {
+    private const string PublishedProfile = """
+        {"message":{"projectId":"P / 001","profileId":"site-default","profileVersion":3,"templateVersion":1,
+          "profileHash":"fb0a5eb737217b68297f7b918b588aa97bcdea1c3caac20398d8c5cbd8654687",
+          "profile":{"schemaVersion":1,"template":{"id":"managed-plan","version":1},"mappings":[
+            {"key":"task.zone","source":{"doctype":"Task","field":"custom_zone"},
+             "target":{"entity":"Task","field":"pjTaskText12"},"direction":"both"}
+          ]}}}
+        """;
+
+    [Fact]
+    public async Task ResolvesTheEffectiveProfileAndItsPinnedVersion()
+    {
+        var handler = new Transport(_ => Reply(HttpStatusCode.OK, PublishedProfile));
+        using var http = new HttpClient(handler);
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/tenant/"));
+
+        var result = await client.GetEffectiveProfileAsync("P / 001", "managed-plan", "site-default");
+
+        Assert.Equal("site-default", result.ProfileId);
+        Assert.Equal(3, result.ProfileVersion);
+        Assert.Equal(1, result.TemplateVersion);
+        Assert.Equal(64, result.ProfileHash.Length);
+        Assert.Equal("pjTaskText12", Assert.Single(result.Profile.Mappings).Target.Field);
+        Assert.Equal("/tenant/api/method/dinext_msproject.api.profiles.resolve", handler.Uri?.AbsolutePath);
+        Assert.Equal("?project_id=P%20%2F%20001&purpose=managed-plan&profile_id=site-default", handler.Uri?.Query);
+    }
+
+    [Theory]
+    [InlineData("\"schemaVersion\":1", "\"schemaVersion\":2", "profile_schema_unsupported")]
+    [InlineData("\"templateVersion\":1", "\"templateVersion\":2", "profile_template_unsupported")]
+    [InlineData("\"direction\":\"both\"", "\"direction\":\"both\",\"transform\":{\"id\":\"lookupByCode\",\"version\":1}",
+        "profile_transform_unsupported")]
+    [InlineData("\"direction\":\"both\"", "\"direction\":\"unknown\"", "invalid_profile")]
+    [InlineData("pjTaskText12", "pjTaskText31", "invalid_profile")]
+    [InlineData("P / 001", "P-009", "invalid_profile")]
+    [InlineData("site-default", "other-profile", "invalid_profile")]
+    public async Task RejectsIncompatibleOrMisboundProfiles(string before, string after, string code)
+    {
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, PublishedProfile.Replace(before, after))));
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+
+        var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+            client.GetEffectiveProfileAsync("P / 001", "managed-plan", "site-default"));
+
+        Assert.Equal(code, error.Code);
+    }
+
     [Fact]
     public async Task SnapshotPreservesCyrillicAndEncodesProjectIdentifier()
     {

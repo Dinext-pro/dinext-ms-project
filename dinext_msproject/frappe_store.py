@@ -21,7 +21,7 @@ class FrappeExchangeStore:
         self._editable: dict[str, Document] = {}
         self._writing = False
 
-    def _read_project(self, project_id: str) -> Document:
+    def read_project(self, project_id: str) -> Document:
         if not project_id or self.actor == "Guest":
             raise ExchangeError("forbidden", 403)
         try:
@@ -34,7 +34,7 @@ class FrappeExchangeStore:
         return project
 
     def authorize_project(self, project_id: str) -> None:
-        self._read_project(project_id)
+        self.read_project(project_id)
 
     def visible_tasks(self, project_id: str) -> list[TaskRecord]:
         if "subject" not in get_permitted_fields("Task", permission_type="read"):

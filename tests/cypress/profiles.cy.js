@@ -1,0 +1,87 @@
+describe('MS Project profiles in Desk', () => {
+  const api = '/api/method/dinext_msproject.api.profiles.';
+  const url = '/app/ms-project-profiles';
+  const project = Cypress.env('project');
+  const login = role => cy.request('POST', '/api/method/login', {
+    usr: `msp-profile-${role}@example.test`, pwd: Cypress.env('password'),
+  }).its('status').should('eq', 200);
+  const profile = () => cy.get('.page-form select[data-fieldname="profile"]:visible');
+  const dialog = () => cy.get('.modal:visible').last();
+  const field = name => dialog().find(`[data-fieldname="${name}"] input:visible`);
+  const column = name => dialog().find(`.grid-row[data-idx="1"] .grid-static-col[data-fieldname="${name}"]:visible`);
+  const request = (method, url, body) => cy.window().then(win => cy.request({
+    method, url, body, failOnStatusCode: false, headers: {'X-Frappe-CSRF-Token': win.frappe.csrf_token},
+  }));
+
+  function publish() {
+    cy.contains('button', 'Preview draft').click();
+    dialog().find('[data-profile-issues] li').should('not.exist');
+    cy.intercept('POST', '**/dinext_msproject.api.profiles.publish').as('publish');
+    dialog().contains('button', 'Publish').click();
+    cy.wait('@publish').its('response.statusCode').should('eq', 200);
+  }
+
+  it('creates, publishes, edits and restores a mapping through Desk', () => {
+    const id = `cypress-${Date.now()}`;
+    login('admin');
+    cy.visit(url);
+    cy.contains('button', 'New profile').click();
+    field('profile_id').type(id);
+    field('profile_label').type('Профиль на стройке');
+    dialog().contains('button', 'Add Row').click();
+    column('key').click();
+    field('key').type('task.workZone').blur();
+    column('source').click();
+    dialog().find('select[data-fieldname="source"]:visible').select('custom_msp_work_zone').blur();
+    column('target').click();
+    dialog().find('select[data-fieldname="target"]:visible').select('pjTaskText8').blur();
+    dialog().contains('button', 'Save draft').click();
+    profile().should('have.value', id);
+    publish();
+    cy.get('[data-active-version]').should('contain.text', 'Active version 1');
+    cy.contains('button', 'Edit draft').click();
+    column('target').click();
+    dialog().find('select[data-fieldname="target"]:visible').select('pjTaskText12').blur();
+    dialog().contains('button', 'Save draft').click();
+    cy.contains('button', 'Edit draft').should('be.visible');
+    publish();
+    cy.get('[data-active-version]').should('contain.text', 'Active version 2');
+    cy.contains('button', 'Preview version 1').click();
+    dialog().find('[data-profile-changes]').should('contain.text', 'pjTaskText12').and('contain.text', 'pjTaskText8');
+    dialog().contains('button', 'Restore version 1').click();
+    cy.get('[data-active-version]').should('contain.text', 'Active version 1');
+    cy.get('[data-publication-history]').should('contain.text', 'Rollback');
+    cy.request({url: api + 'resolve', qs: {project_id: project, purpose: 'managed-plan', profile_id: id}})
+      .its('body.message.profile.mappings.0').should('deep.include', {
+        key: 'task.workZone', source: {doctype: 'Task', field: 'custom_msp_work_zone'},
+        target: {entity: 'Task', field: 'pjTaskText8'},
+      });
+  });
+
+  it('enforces independent editor and publisher permissions in Desk and through HTTP', () => {
+    const id = `permissions-${Date.now()}`;
+    const draft = {label: 'Independent roles', projectType: null, isDefault: false, profile: {
+      schemaVersion: 1, template: {id: 'managed-plan', version: 1}, mappings: [],
+    }};
+    login('editor');
+    cy.request('POST', api + 'save_draft', {profile_id: id, draft});
+    cy.visit(url);
+    profile().select(id);
+    cy.contains('button', 'Preview draft').click();
+    dialog().find('[data-profile-changes]').should('exist');
+    dialog().contains('button', /^Publish$/).should('not.exist');
+    request('POST', api + 'publish', {profile_id: id, request_id: 'example', preview_token: 'example'})
+      .its('status').should('eq', 403);
+    request('PUT', '/api/resource/MS%20Project%20Profile/' + id, {active_version: 99})
+      .its('status').should('eq', 403);
+    cy.clearCookies();
+    login('publisher');
+    cy.visit(url);
+    profile().select(id);
+    cy.contains('button', 'Edit draft').should('not.exist');
+    request('POST', api + 'save_draft', {profile_id: id, draft})
+      .its('status').should('eq', 403);
+    publish();
+    cy.get('[data-active-version]').should('contain.text', 'Active version 1');
+  });
+});

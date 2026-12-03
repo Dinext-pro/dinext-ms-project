@@ -7,7 +7,7 @@ from typing import TypedDict
 
 from dinext_msproject.exchange import _digest
 
-_TEMPLATES = {"managed-plan", "initial-import", "internal-export", "contractor-export"}
+TEMPLATES = ("managed-plan", "initial-import", "internal-export", "contractor-export")
 _PROJECT_FIELDS = {"Text": ("text", 30), "Number": ("number", 20), "Flag": ("flag", 20), "Date": ("date", 10)}
 _KEY = re.compile(r"task\.[a-zA-Z][a-zA-Z0-9_.]{0,61}")
 _FIELD = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
@@ -32,10 +32,6 @@ class ProfilePreview(TypedDict):
     issues: list[ProfileIssue]
 
 
-def _issue(code: str) -> ProfilePreview:
-    return {"profileHash": None, "issues": [{"key": "", "code": code}]}
-
-
 def _object(value: object, fields: set[str]) -> bool:
     return isinstance(value, dict) and set(value) == fields
 
@@ -52,9 +48,11 @@ def _column_kind(field: object) -> str | None:
     return kind if int(match[2]) <= limit else None
 
 
-def _mapping_error(
-    item: dict, template: str, source_field: Callable[[str], TaskField | None], occupied: Collection[str]
-) -> str | None:
+def project_columns() -> list[str]:
+    return [f"pjTask{column}{index}" for column, (_, limit) in _PROJECT_FIELDS.items() for index in range(1, limit + 1)]
+
+
+def _mapping_syntax_error(item: object, template: str) -> str | None:
     if not isinstance(item, dict) or set(item) - {"key", "source", "target", "direction", "transform"}:
         return "invalid_mapping"
     source, target = item.get("source"), item.get("target")
@@ -72,15 +70,6 @@ def _mapping_error(
     kind = _column_kind(target["field"])
     if kind is None:
         return "invalid_target"
-    if target["field"] in occupied:
-        return "occupied_project_field"
-    metadata = source_field(source["field"])
-    if not metadata:
-        return "unknown_source"
-    if template == "contractor-export" and not metadata.external:
-        return "private_source"
-    if direction in ("both", "import") and not metadata.can_write:
-        return "read_only_source"
     if "transform" in item:
         transform = item["transform"]
         if (
@@ -91,6 +80,25 @@ def _mapping_error(
             or not _matches(_CATALOG, transform["catalog"])
         ):
             return "unsupported_transform"
+    return None
+
+
+def _mapping_error(
+    item: dict, template: str, source_field: Callable[[str], TaskField | None], occupied: Collection[str]
+) -> str | None:
+    source, target = item["source"], item["target"]
+    direction = item["direction"]
+    kind = _column_kind(target["field"])
+    if target["field"] in occupied:
+        return "occupied_project_field"
+    metadata = source_field(source["field"])
+    if not metadata:
+        return "unknown_source"
+    if template == "contractor-export" and not metadata.external:
+        return "private_source"
+    if direction in ("both", "import") and not metadata.can_write:
+        return "read_only_source"
+    if "transform" in item:
         if template == "contractor-export":
             return "unverified_external_transform"
         if kind != "text" or metadata.kind not in ("text", "code"):
@@ -100,32 +108,46 @@ def _mapping_error(
     return None
 
 
-def preview(
-    profile: dict, source_field: Callable[[str], TaskField | None], *, occupied: Collection[str] = ()
-) -> ProfilePreview:
+def draft_issues(profile: object) -> list[ProfileIssue]:
     if not _object(profile, {"schemaVersion", "template", "mappings"}):
-        return _issue("invalid_profile")
+        return [{"key": "", "code": "invalid_profile"}]
     if type(profile["schemaVersion"]) is not int or profile["schemaVersion"] != 1:
-        return _issue("schema_unsupported")
+        return [{"key": "", "code": "schema_unsupported"}]
     template = profile["template"]
     if (
         not _object(template, {"id", "version"})
         or type(template["version"]) is not int
         or template["version"] != 1
         or not isinstance(template["id"], str)
-        or template["id"] not in _TEMPLATES
+        or template["id"] not in TEMPLATES
     ):
-        return _issue("unsupported_template")
+        return [{"key": "", "code": "unsupported_template"}]
     mappings = profile["mappings"]
     if not isinstance(mappings, list) or len(mappings) > 256:
-        return _issue("invalid_mappings")
+        return [{"key": "", "code": "invalid_mappings"}]
     issues: list[ProfileIssue] = []
-    used: set[tuple[str, str]] = set()
     for item in mappings:
         key = item.get("key") if isinstance(item, dict) else None
-        error = _mapping_error(item, template["id"], source_field, occupied)
+        error = _mapping_syntax_error(item, template["id"])
         if error:
             issues.append({"key": key if _matches(_KEY, key) else "", "code": error})
+    return issues
+
+
+def preview(
+    profile: dict, source_field: Callable[[str], TaskField | None], *, occupied: Collection[str] = ()
+) -> ProfilePreview:
+    issues = draft_issues(profile)
+    if issues:
+        return {"profileHash": None, "issues": issues}
+    template = profile["template"]
+    mappings = profile["mappings"]
+    used: set[tuple[str, str]] = set()
+    for item in mappings:
+        key = item["key"]
+        error = _mapping_error(item, template["id"], source_field, occupied)
+        if error:
+            issues.append({"key": key, "code": error})
             continue
         destinations = {("key", key)}
         if item["direction"] != "import":

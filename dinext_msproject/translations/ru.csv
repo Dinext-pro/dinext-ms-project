@@ -1,0 +1,64 @@
+MS Project Profiles,Профили MS Project
+The active profile changed. Preview again.,Активная версия изменилась. Проверьте профиль заново.
+This scope already has a default profile.,Для этой области уже выбран профиль по умолчанию.
+The draft changed. Reopen it to see the current values.,Черновик изменился. Откройте его снова.
+The Dinext field and Project column have different types.,Типы поля Dinext и колонки Project различаются.
+This direction is unavailable for the selected template.,Выбранный шаблон не поддерживает это направление.
+Enter a logical key in the form task.fieldName and select the mapping direction.,Введите ключ вида task.fieldName и выберите направление обмена.
+"Use up to 64 lowercase letters, digits, hyphens, or underscores for the profile ID.","Идентификатор профиля должен содержать до 64 строчных латинских букв, цифр, дефисов или знаков подчёркивания."
+Select a Dinext field.,Выберите поле Dinext.
+Select a Project column.,Выберите колонку Project.
+The draft or sample changed. Preview again.,Черновик или образец изменился. Проверьте профиль заново.
+This field cannot be included in a contractor profile.,Это поле недоступно для выгрузки подрядчику.
+Another request is updating profiles. Retry this action.,Профили обновляются другим запросом. Повторите действие.
+This Dinext field is read only.,Это поле Dinext доступно только для чтения.
+A logical key or mapping destination occurs more than once.,Ключ или получатель сопоставления указан несколько раз.
+The catalog alias has no available binding.,Для этого ключа справочника нет доступного сопоставления.
+Select a readable field on this site.,Выберите доступное для чтения поле этого сайта.
+The selected transform is unsupported.,Преобразование не поддерживается.
+This lookup is unavailable for contractor profiles.,Подстановка из справочника недоступна для профилей подрядчика.
+Managed plan,Управляемый план
+Initial import,Первичный импорт
+Internal export,Внутренняя выгрузка
+Contractor export,Выгрузка подрядчику
+Both directions,В обе стороны
+To Dinext,В Dinext
+To Project,В Project
+The profile operation could not be completed.,Не удалось выполнить действие с профилем.
+Profile,Профиль
+Sample project,Проект для проверки
+New profile,Создать профиль
+Import draft JSON,Загрузить черновик из JSON
+Select an MS Project profile.,Выберите профиль MS Project.
+Active version {0},Активная версия {0}
+Unpublished draft,Неопубликованный черновик
+Edit draft,Редактировать черновик
+Preview draft,Проверить черновик
+Download draft JSON,Скачать черновик в JSON
+Publication history,История публикаций
+Rollback,Откат
+Publication,Публикация
+Preview version {0},Проверить версию {0}
+Profile ID,Идентификатор профиля
+Profile name,Название профиля
+Template,Шаблон
+Project type,Тип проекта
+Default for this scope,По умолчанию для этой области
+Task field mappings,Сопоставления полей задач
+Logical key,Логический ключ
+Dinext field,Поле Dinext
+Project column,Колонка Project
+Direction,Направление
+Catalog alias,Ключ справочника
+Save draft,Сохранить черновик
+Profile preview,Проверка профиля
+Entire site,Весь сайт
+Default profile for {0},Профиль по умолчанию · {0}
+Visible tasks in sample {0},Доступных задач в образце · {0}
+Field mappings are unchanged.,Сопоставления полей совпадают.
+Restore version {0},Восстановить версию {0}
+Publish,Опубликовать
+Profile JSON,JSON профиля
+Enter valid profile JSON.,Введите корректный JSON профиля.
+Use the MS Project Profiles page to change profiles.,Изменяйте профили на странице «Профили MS Project».
+MS Project profiles and their history are retained.,Профили MS Project и их история сохраняются.

@@ -64,6 +64,14 @@ For browser acceptance, use Docker, Python with `build`, and Node with Chrome. T
 bash tests/bench/run_cypress.sh
 ```
 
+### MS Project profiles in Desk
+
+Open `/app/ms-project-profiles`. Assign `MS Project Profile Editor` to users who prepare drafts and `MS Project Profile Publisher` to users who approve publication and rollback. System Managers can use both. Users need the relevant native Project and Task permissions to select samples and validate field mappings.
+
+Create a profile from a purpose-specific template and choose the local Task field, the Project column and the direction for each logical key. Select a sample Project to include its visible task count and revision in the preview. Publication activates a numbered version and records the review. Restoring an earlier version preserves the draft and the publication history.
+
+Download a draft as JSON to move its mappings to another site. Set the scope and rebind local fields on the destination site before publishing. The effective profile API and `ExchangeClient.GetEffectiveProfileAsync` resolve an explicit profile, a default for the project type or the general default for the purpose. Results include the profile ID, version, template version and hash. The current editor validates field mappings. Catalog bindings, scheduling comparisons and MPP acceptance are tracked in the central OpenSpec change.
+
 ### Native MPP test M01
 
 Run the probe in licensed interactive Windows sessions. Use a Project 2021 station and a Project 2024 station to produce source files. Use separate clean reader profiles without the Dinext add-in or site access. Close Project before running the probe.

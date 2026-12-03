@@ -61,6 +61,8 @@ docker exec --env "DINEXT_MSP_TEST_WHEEL=$wheel_name" "${scope}-bench" bash -lc 
     bench build --production --apps frappe,erpnext --force
 '
 docker exec -w /home/frappe/frappe-bench/sites "${scope}-bench" \
+    ../env/bin/python /mnt/msproject/tests/bench/check_replay.py --site "$test_site"
+docker exec -w /home/frappe/frappe-bench/sites "${scope}-bench" \
     ../env/bin/python /mnt/msproject/tests/bench/seed_browser.py --site "$test_site" > "$stage_dir/fixture.json"
 docker exec -d "${scope}-bench" bash -lc 'cd /home/frappe/frappe-bench && bench --site msproject.test serve --port 8000 --noreload'
 

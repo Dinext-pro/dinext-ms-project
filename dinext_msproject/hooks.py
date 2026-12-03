@@ -6,3 +6,5 @@ app_email = "support@dinext.ru"
 app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
+
+fixtures = [{"dt": "Role", "filters": [["name", "in", ["MS Project Profile Editor", "MS Project Profile Publisher"]]]}]

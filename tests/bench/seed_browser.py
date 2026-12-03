@@ -26,6 +26,10 @@ def main() -> None:
         for app in ("frappe", "erpnext"):
             name = frappe.db.get_value("Installed Application", {"app_name": app})
             frappe.db.set_value("Installed Application", name, "is_setup_complete", 1)
+        frappe.get_doc({
+            "doctype": "Custom Field", "dt": "Task", "fieldname": "custom_msp_work_zone",
+            "label": "MS Project Work Zone", "fieldtype": "Data", "insert_after": "subject",
+        }).insert()
         project = make_project()
         task = frappe.get_doc({"doctype": "Task", "project": project.name, "subject": "Before exchange"}).insert()
         user = frappe.get_doc({
@@ -38,6 +42,16 @@ def main() -> None:
             "roles": [{"role": "Projects Manager"}],
         })
         user.insert()
+        for name, roles in (
+            ("msp-profile-editor", ["MS Project Profile Editor"]),
+            ("msp-profile-publisher", ["MS Project Profile Publisher"]),
+            ("msp-profile-admin", ["MS Project Profile Editor", "MS Project Profile Publisher"]),
+        ):
+            frappe.get_doc({
+                "doctype": "User", "email": f"{name}@example.test", "first_name": name,
+                "new_password": os.environ["DINEXT_MSP_BROWSER_PASSWORD"], "send_welcome_email": 0,
+                "language": "en", "roles": [{"role": role} for role in ["Projects User", *roles]],
+            }).insert()
         batch_id = str(uuid4())
         base = snapshot(project.name)
         result = apply_batch(project.name, {
