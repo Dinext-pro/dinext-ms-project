@@ -2,6 +2,8 @@
 
 import base64
 import unittest
+from contextlib import ExitStack
+from functools import partial
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -16,6 +18,30 @@ except ImportError:
     frappe = None
 
 
+def _skip_project_callback(callback, doc, *args, **kwargs):
+    if doc.doctype != "Project":
+        return callback(doc, *args, **kwargs)
+
+
+def _existing_project_fixture(make_project):
+    # API tests start from an existing Project. Keep native workflow validation, but
+    # leave channel setup and approval notifications out of fixture creation.
+    callbacks = frappe.get_doc_hooks()
+    after_insert = set(callbacks.get("Project", {}).get("after_insert", []))
+    after_insert.update(callbacks.get("*", {}).get("after_insert", []))
+    fixture_callbacks = {
+        "dinext_raven.document_channels.project.ensure_project_channel":
+            "dinext_raven.document_channels.project.ensure_project_channel",
+        "dinext_common.workflow_approval.lifecycle.after_source_insert":
+            "dinext_common.workflow_approval.projections.create_round_projections",
+    }
+    with ExitStack() as fixture:
+        for registered_hook, callback in fixture_callbacks.items():
+            if registered_hook in after_insert:
+                fixture.enter_context(patch(callback, new=partial(_skip_project_callback, frappe.get_attr(callback))))
+        return make_project()
+
+
 @unittest.skipUnless(frappe is not None, "requires a Frappe/ERPNext test site")
 class TestFrappeMppImport(FrappeTestCase):
     def setUp(self):
@@ -23,7 +49,7 @@ class TestFrappeMppImport(FrappeTestCase):
         from dinext_msproject.tests.fixtures import make_project
 
         frappe.set_user("Administrator")
-        self.project = make_project()
+        self.project = _existing_project_fixture(make_project)
         self.api = mpp
         self.profiles = profiles
         self.profile_id = uuid4().hex
