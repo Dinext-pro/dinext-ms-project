@@ -58,7 +58,7 @@ The two-connection replay test seeds sample data on a disposable site. Run it fr
 ../env/bin/python ../apps/dinext_msproject/tests/bench/check_replay.py --site msproject.test
 ```
 
-For browser acceptance, use Docker, Python with `build`, and Node with Chrome. The runner creates a disposable site on loopback and writes JUnit results to `TestResults`.
+For browser acceptance, use Docker, Python with `build`, and Node. The runner creates a disposable site on loopback and writes JUnit results to `TestResults`. It uses the Chromium bundled with Cypress by default.
 
 ```sh
 bash tests/bench/run_cypress.sh

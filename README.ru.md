@@ -58,7 +58,7 @@ dotnet test tests/Dinext.Project.Tests --configuration Release
 ../env/bin/python ../apps/dinext_msproject/tests/bench/check_replay.py --site msproject.test
 ```
 
-Для браузерной приёмки нужны Docker, Python с `build` и Node с Chrome. Скрипт поднимает временный сайт на локальном интерфейсе и записывает результаты JUnit в `TestResults`.
+Для браузерной приёмки нужны Docker, Python с `build` и Node. Скрипт поднимает временный сайт на локальном интерфейсе и записывает результаты JUnit в `TestResults`. По умолчанию используется Chromium из поставки Cypress.
 
 ```sh
 bash tests/bench/run_cypress.sh

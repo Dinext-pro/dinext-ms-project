@@ -79,5 +79,5 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 test "$ready" = true
-npm exec --yes --package cypress@14.5.4 -- cypress run --browser "${DINEXT_MSP_CYPRESS_BROWSER:-chrome}" \
+npm exec --yes --package cypress@14.5.4 -- cypress run --browser "${DINEXT_MSP_CYPRESS_BROWSER:-electron}" \
     --reporter junit --reporter-options 'mochaFile=TestResults/cypress-[hash].xml,toConsole=true'
