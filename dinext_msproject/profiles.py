@@ -91,6 +91,8 @@ def _mapping_error(
             or not _matches(_CATALOG, transform["catalog"])
         ):
             return "unsupported_transform"
+        if template == "contractor-export":
+            return "unverified_external_transform"
         if kind != "text" or metadata.kind not in ("text", "code"):
             return "field_type_mismatch"
     elif metadata.kind != kind:

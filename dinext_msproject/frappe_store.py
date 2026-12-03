@@ -19,13 +19,13 @@ class FrappeExchangeStore:
     def __init__(self) -> None:
         self.actor = frappe.session.user
         self._editable: dict[str, Document] = {}
-        self._project_locked = False
+        self._writing = False
 
-    def _read_project(self, project_id: str, for_update: bool = False) -> Document:
+    def _read_project(self, project_id: str) -> Document:
         if not project_id or self.actor == "Guest":
             raise ExchangeError("forbidden", 403)
         try:
-            project = frappe.get_doc("Project", project_id, for_update=for_update)
+            project = frappe.get_doc("Project", project_id)
         except frappe.DoesNotExistError as error:
             frappe.clear_last_message()
             raise ExchangeError("forbidden", 403) from error
@@ -54,14 +54,30 @@ class FrappeExchangeStore:
             raise ExchangeError("project_too_large", 422)
         return [TaskRecord(row.name, row.subject, str(row.modified)) for row in rows]
 
+    def revision(self, project_id: str) -> str:
+        # Read private row versions only for the digest. Authorization of exported
+        # fields is handled by visible_tasks; each edit is checked again on its document.
+        versions = frappe.db.get_values(
+            "Task",
+            filters={"project": project_id},
+            fieldname=["name", "modified"],
+            order_by="name asc",
+            for_update=self._writing,
+            limit=_TASK_LIMIT + 1,
+        )
+        if len(versions) > _TASK_LIMIT:
+            raise ExchangeError("project_too_large", 422)
+        return _digest([project_id, [(task, str(modified)) for task, modified in versions]])
+
     @contextmanager
-    def lock_project(self, project_id: str) -> Iterator[None]:
-        self._read_project(project_id, for_update=True)
-        self._project_locked = True
+    def write_scope(self, project_id: str) -> Iterator[None]:
+        self.authorize_project(project_id)
+        # Lock Task rows in revision() before native Task.save can lock Project.
+        self._writing = True
         try:
             yield
         finally:
-            self._project_locked = False
+            self._writing = False
 
     def editable_task(self, project_id: str, task_id: str) -> TaskRecord:
         try:
@@ -73,8 +89,14 @@ class FrappeExchangeStore:
             task.project != project_id
             or not task.has_permission("read")
             or not task.has_permission("write")
-            or "subject" not in get_permitted_fields("Task", permission_type="read")
-            or "subject" not in get_permitted_fields("Task", permission_type="write")
+        ):
+            raise ExchangeError("task_not_editable", 403)
+        subject = task.meta.get_field("subject")
+        if not subject or subject.read_only or (
+            subject.permlevel and (
+                "subject" not in get_permitted_fields("Task", permission_type="read")
+                or "subject" not in get_permitted_fields("Task", permission_type="write")
+            )
         ):
             raise ExchangeError("task_not_editable", 403)
         self._editable[task_id] = task
@@ -95,7 +117,7 @@ class FrappeExchangeStore:
             self._key(project_id, batch_id),
             ["fingerprint", "response_json"],
             as_dict=True,
-            for_update=self._project_locked,
+            for_update=self._writing,
         )
         if row is None:
             return None

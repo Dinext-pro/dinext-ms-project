@@ -5,7 +5,8 @@ using System.Text.Json;
 
 namespace Dinext.Project.DesktopProbe;
 
-internal sealed record DesktopVersion(int Edition, string Version, string Build);
+internal sealed record DesktopVersion(
+    int Edition, string Version, string Build, string Architecture, bool EditionConfirmed = false);
 internal sealed record WriterReport(int ProtocolVersion, DesktopVersion Writer, string SourceSha256);
 
 internal static class Program
@@ -59,7 +60,8 @@ internal static class Program
                 desktop.Create(mpp);
                 writer = desktop.Version(edition);
             }
-            Save(writerReport, new WriterReport(1, writer, Digest(mpp)));
+            ConfirmObservation($"Confirm the Project {edition} edition shown under File → Account on this station [y/N].");
+            Save(writerReport, new WriterReport(1, writer with { EditionConfirmed = true }, Digest(mpp)));
             return;
         }
 
@@ -67,7 +69,8 @@ internal static class Program
         RequireNew(result);
         var evidence = JsonSerializer.Deserialize<WriterReport>(File.ReadAllBytes(writerReport), Json)
             ?? throw new InvalidDataException("Writer evidence is empty.");
-        if (evidence.ProtocolVersion != 1 || evidence.Writer is null || Digest(mpp) != evidence.SourceSha256)
+        if (evidence.ProtocolVersion != 1 || evidence.Writer is not { EditionConfirmed: true } ||
+            Digest(mpp) != evidence.SourceSha256)
             throw new InvalidDataException("This file does not match the writer evidence.");
         var scratch = Directory.CreateTempSubdirectory("dinext-mpp-");
         try
@@ -90,13 +93,12 @@ internal static class Program
                 desktop.Open(copy);
                 (reopenedStart, duration) = desktop.CheckSchedule(afterEdit: true);
             }
-            Console.WriteLine(
-                $"Confirm clean Project {edition}, without Dinext access or add-in, and no recovery or conversion prompt [y/N].");
-            if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The operator did not confirm the clean Desktop observation.");
+            ConfirmObservation(
+                $"Confirm Project {edition} as shown under File → Account, a clean installation without Dinext, and no recovery or conversion prompts [y/N].");
             Save(result, new
             {
-                evidence.ProtocolVersion, evidence.Writer, reader, evidence.SourceSha256, nativeFormat,
+                evidence.ProtocolVersion, evidence.Writer, Reader = reader with { EditionConfirmed = true },
+                evidence.SourceSha256, nativeFormat,
                 InitialSuccessorStart = initialStart.ToString("s", CultureInfo.InvariantCulture),
                 ReopenedSuccessorStart = reopenedStart.ToString("s", CultureInfo.InvariantCulture),
                 ReopenedDurationMinutes = duration,
@@ -108,6 +110,13 @@ internal static class Program
         {
             scratch.Delete(recursive: true);
         }
+    }
+
+    private static void ConfirmObservation(string prompt)
+    {
+        Console.WriteLine(prompt);
+        if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The operator did not confirm the observation.");
     }
 
     private static string Digest(string path)

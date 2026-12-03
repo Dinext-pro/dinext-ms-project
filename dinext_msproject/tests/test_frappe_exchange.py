@@ -84,3 +84,33 @@ class TestFrappeExchange(FrappeTestCase):
             self.assertEqual(preview_profile(profile), {"code": "forbidden"})
         finally:
             frappe.set_user("Administrator")
+
+    def test_native_write_share_allows_rename_at_public_field_permission_level(self):
+        import frappe.share
+
+        from dinext_msproject.api.v1 import apply_batch, snapshot
+
+        user = frappe.get_doc({
+            "doctype": "User",
+            "email": f"msp-share-{uuid4().hex}@example.invalid",
+            "first_name": "MPP synthetic reader",
+            "send_welcome_email": 0,
+        }).insert()
+        frappe.share.add("Project", self.project.name, user=user.name, read=1, write=1)
+        frappe.share.add("Task", self.task.name, user=user.name, read=1, write=1)
+        frappe.set_user(user.name)
+        try:
+            base = snapshot(self.project.name)
+            result = apply_batch(self.project.name, {
+                "schemaVersion": 1,
+                "baseRevision": base["revision"],
+                "batchId": str(uuid4()),
+                "operations": [{
+                    "opId": str(uuid4()), "taskId": self.task.name,
+                    "expectedVersion": base["tasks"][0]["version"], "title": "Разрешённая правка",
+                }],
+            })
+            self.assertEqual(result.get("applied"), 1, result)
+            self.assertEqual(snapshot(self.project.name)["tasks"][0]["title"], "Разрешённая правка")
+        finally:
+            frappe.set_user("Administrator")

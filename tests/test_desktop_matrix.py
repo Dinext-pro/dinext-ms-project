@@ -7,8 +7,14 @@ from tools.verify_desktop_matrix import verify
 def evidence(writer, reader):
     return {
         "protocolVersion": 1,
-        "writer": {"edition": writer, "version": "16.0", "build": "17425.20146"},
-        "reader": {"edition": reader, "version": "16.0", "build": "17932.20162"},
+        "writer": {
+            "edition": writer, "version": "16.0", "build": "17425.20146",
+            "architecture": "x64", "editionConfirmed": True,
+        },
+        "reader": {
+            "edition": reader, "version": "16.0", "build": "17932.20162",
+            "architecture": "x86", "editionConfirmed": True,
+        },
         "sourceSha256": ("a" if writer == 2021 else "b") * 64,
         "nativeFormat": "MSProject.MPP",
         "initialSuccessorStart": "2027-03-09T09:00:00",
@@ -50,3 +56,10 @@ class DesktopMatrixTests(unittest.TestCase):
     def test_non_native_read_format_fails(self):
         self.reports[0]["nativeFormat"] = "MSProject.XML"
         self.assertIn("2021 → 2021: source was not opened as MPP", verify(self.reports))
+
+    def test_missing_edition_confirmation_and_executable_bitness_do_not_count(self):
+        self.reports[0]["writer"]["editionConfirmed"] = False
+        self.reports[1]["reader"].pop("architecture")
+        self.assertIn("Missing or unsupported Desktop edition, version, build or architecture", verify(self.reports))
+        self.assertIn("Missing pair 2021 → 2021", verify(self.reports))
+        self.assertIn("Missing pair 2021 → 2024", verify(self.reports))

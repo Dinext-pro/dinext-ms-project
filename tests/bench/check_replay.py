@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -35,6 +36,37 @@ def retry_from_earlier_snapshot(
         frappe.destroy()
 
 
+def change(current, task, title):
+    return {
+        "schemaVersion": 1,
+        "batchId": str(uuid4()),
+        "baseRevision": current["revision"],
+        "operations": [{
+            "taskId": task.name,
+            "opId": str(uuid4()),
+            "expectedVersion": next(row["version"] for row in current["tasks"] if row["taskId"] == task.name),
+            "title": title,
+        }],
+    }
+
+
+def overlap(site, sites_path, project, task, first_batch, second_batch):
+    read, committed = Event(), Event()
+    with ThreadPoolExecutor(1) as executor:
+        retry = executor.submit(
+            retry_from_earlier_snapshot, site, sites_path, project.name, task.name, second_batch, read, committed
+        )
+        try:
+            if not read.wait(15):
+                raise TimeoutError("Second connection did not establish its snapshot.")
+            first = apply_batch(project.name, first_batch)
+            assert first.get("applied") == 1, first
+            frappe.db.commit()
+        finally:
+            committed.set()
+        return first, retry.result(timeout=40)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site", required=True)
@@ -47,34 +79,25 @@ def main() -> None:
         task = frappe.get_doc({"doctype": "Task", "project": project.name, "subject": "Before"}).insert()
         before = snapshot(project.name)
         frappe.db.commit()
-        batch = {
-            "schemaVersion": 1,
-            "batchId": str(uuid4()),
-            "baseRevision": before["revision"],
-            "operations": [{
-                "taskId": task.name,
-                "opId": str(uuid4()),
-                "expectedVersion": before["tasks"][0]["version"],
-                "title": "After",
-            }],
-        }
-        read, committed = Event(), Event()
-        with ThreadPoolExecutor(1) as executor:
-            retry = executor.submit(
-                retry_from_earlier_snapshot, args.site, sites_path, project.name, task.name, batch, read, committed
-            )
-            try:
-                if not read.wait(15):
-                    raise TimeoutError("Second connection did not establish its snapshot.")
-                first = apply_batch(project.name, batch)
-                assert first.get("applied") == 1, first
-                frappe.db.commit()
-            finally:
-                committed.set()
-            second = retry.result(timeout=40)
-            assert first == second, (first, second)
+        batch = change(before, task, "After")
+        first, second = overlap(args.site, sites_path, project, task, batch, deepcopy(batch))
+        assert first == second, (first, second)
         assert frappe.db.get_value("Task", task.name, "subject") == "After"
         print("Concurrent replay recovered the same receipt.")
+
+        task.reload()
+        task.subject = "Before"
+        task.save()
+        other = frappe.get_doc({"doctype": "Task", "project": project.name, "subject": "Other"}).insert()
+        base = snapshot(project.name)
+        frappe.db.commit()
+        first, conflict = overlap(
+            args.site, sites_path, project, task, change(base, task, "After"), change(base, other, "Other edit")
+        )
+        assert conflict == {"code": "stale_revision"}, (first, conflict)
+        assert frappe.db.get_value("Task", other.name, "subject") == "Other"
+        assert first["revision"] == snapshot(project.name)["revision"]
+        print("Concurrent different batch was checked against the committed revision.")
     finally:
         frappe.destroy()
 

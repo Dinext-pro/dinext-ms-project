@@ -50,12 +50,18 @@ Use the site's authenticated user session over HTTPS. The Frappe prefix is `/api
 | GET `receipt` | `project_id` and `batch_id` | The original receipt for the authenticated user. An explicit `receipt_missing` response means the client can retry the exact request. |
 | POST `preview_profile` | A `profile` draft with schema version, template and mappings | A System Manager can check field types, duplicate destinations, access and the default external allowlist. The response contains a hash for a valid draft and diagnostics for invalid mappings. |
 
-After accepting a receipt, fetch a new snapshot for subsequent edits. The current API profile handles titles for up to 5,000 visible tasks per project and up to 100 operations per batch. HTTP 409 indicates a conflict or schema mismatch and requires checking the response code before a new batch.
+After accepting a receipt, fetch a new snapshot for subsequent edits. The current API profile supports projects with up to 5,000 tasks and batches with up to 100 title changes. It returns task data within the user's permissions. Check the error code on HTTP 409 before preparing a new batch.
 
 The two-connection replay test seeds sample data on a disposable site. Run it from the bench's `sites` directory.
 
 ```sh
 ../env/bin/python ../apps/dinext_msproject/tests/bench/check_replay.py --site msproject.test
+```
+
+For browser acceptance, use Docker, Python with `build`, and Node with Chrome. The runner creates a disposable site on loopback and writes JUnit results to `TestResults`.
+
+```sh
+bash tests/bench/run_cypress.sh
 ```
 
 ### Native MPP test M01
@@ -67,7 +73,7 @@ dotnet run --project client/Dinext.Project.DesktopProbe -- write 2021 fixture-20
 dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2024 fixture-2021.mpp writer-2021.json pair-2021-2024.json
 ```
 
-Repeat for all four writer/reader pairs with separate output names. The reader edits a private copy, verifies the downstream date and repeats the same assertion after saving and reopening. Observe any recovery or conversion prompts and record the observation on completion. Keep the source and its writer evidence together.
+Repeat for all four writer/reader pairs with separate output names. Confirm the edition displayed in Project under File → Account. The probe records the build and executable architecture. The reader edits a private copy, verifies the downstream date and repeats the same assertion after saving and reopening. Record whether Project displayed a recovery or conversion prompt. Keep the source and its writer evidence together.
 
 ```sh
 python tools/verify_desktop_matrix.py pair-2021-2021.json pair-2021-2024.json pair-2024-2021.json pair-2024-2024.json

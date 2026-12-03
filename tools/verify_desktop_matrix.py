@@ -28,9 +28,11 @@ def verify(reports: list[dict]) -> list[str]:
             and isinstance(side.get("build"), str)
             and side["build"].strip()
             and side.get("version") == "16.0"
+            and side.get("architecture") in ("x86", "x64", "arm64")
+            and side.get("editionConfirmed") is True
             for side in (writer, reader)
         ):
-            errors.append("Missing or unsupported Desktop edition, version or build")
+            errors.append("Missing or unsupported Desktop edition, version, build or architecture")
             continue
         pair = (writer["edition"], reader["edition"])
         label = f"{pair[0]} → {pair[1]}"

@@ -31,6 +31,14 @@ class Store:
     def visible_tasks(self, project_id):
         return [record for scope, record in self.tasks.values() if scope == project_id]
 
+    def revision(self, project_id):
+        versions = [
+            f"{record.task_id}={record.version}"
+            for scope, record in self.tasks.values()
+            if scope == project_id
+        ]
+        return ",".join(sorted(versions))
+
     def editable_task(self, project_id, task_id):
         assert self.locked
         scoped = self.tasks.get(task_id)
@@ -39,7 +47,7 @@ class Store:
         return scoped[1]
 
     @contextmanager
-    def lock_project(self, project_id):
+    def write_scope(self, project_id):
         self.authorize_project(project_id)
         before = copy.deepcopy((self.tasks, self.receipts, self.operation_ids, self.save_count))
         self.locked = True
@@ -147,7 +155,7 @@ class ExchangeTests(unittest.TestCase):
         self.assert_error("task_not_editable", 403)
 
     def test_all_titles_validated_before_any_write(self):
-        for invalid in ("", " ", "a" * 141, [], "Новая\nстрока"):
+        for invalid in ("", " ", "a" * 141, [], "Новая\nстрока", "\ud800"):
             with self.subTest(invalid=invalid):
                 self.batch["operations"] = [change(), change("T-2", invalid, op_id=OP_SECOND)]
                 self.assert_error("invalid_title", 422)

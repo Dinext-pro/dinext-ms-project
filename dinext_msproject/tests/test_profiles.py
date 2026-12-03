@@ -75,6 +75,13 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(report["issues"], [])
         self.assertIsNotNone(report["profileHash"])
 
+    def test_contractors_cannot_receive_an_unclassified_catalog_result(self):
+        item = mapping(field="subject", direction="export")
+        item["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.internalContacts"}
+        report = self.preview(draft(item, template="contractor-export"))
+        self.assertEqual(report["issues"], [{"key": "task.zone", "code": "unverified_external_transform"}])
+        self.assertIsNone(report["profileHash"])
+
     def test_unknown_transformation_blocks_preview(self):
         item = copy.deepcopy(mapping())
         item["transform"] = {"id": "formula", "version": 10}

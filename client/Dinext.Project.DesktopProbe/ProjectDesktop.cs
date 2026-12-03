@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -57,11 +58,22 @@ internal sealed class ProjectDesktop : IDisposable
         try
         {
             var project = processes.Single(process => process.SessionId == current.SessionId);
-            var executable = project.MainModule?.FileVersionInfo;
-            var build = executable?.ProductVersion ?? executable?.FileVersion;
+            var module = project.MainModule ?? throw new InvalidOperationException("Unable to locate WINPROJ.");
+            var executable = module.FileVersionInfo;
+            var build = executable.ProductVersion ?? executable.FileVersion;
             if (string.IsNullOrWhiteSpace(build))
                 throw new InvalidOperationException("Unable to identify the installed Project build.");
-            return new DesktopVersion(edition, Convert.ToString((object)_application.Version, CultureInfo.InvariantCulture)!, build);
+            using var binary = new FileStream(module.FileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new PEReader(binary);
+            var architecture = reader.PEHeaders.CoffHeader.Machine switch
+            {
+                Machine.I386 => "x86",
+                Machine.Amd64 => "x64",
+                Machine.Arm64 => "arm64",
+                _ => throw new InvalidOperationException("Unsupported WINPROJ architecture."),
+            };
+            return new DesktopVersion(edition, Convert.ToString((object)_application.Version, CultureInfo.InvariantCulture)!,
+                build, architecture);
         }
         finally
         {
@@ -92,8 +104,7 @@ internal sealed class ProjectDesktop : IDisposable
             weekday.Shift2.Finish = TimeOfDay(18);
         }
         var holiday = new DateTime(2027, 3, 8);
-        dynamic exception = calendar.Exceptions.Add(DailyException, holiday, holiday, 1, "Probe holiday");
-        exception.Working = false;
+        calendar.Exceptions.Add(DailyException, holiday, holiday, 1, "Probe holiday");
 
         dynamic before = project.Tasks.Add(PredecessorName);
         dynamic after = project.Tasks.Add(SuccessorName);
@@ -113,10 +124,7 @@ internal sealed class ProjectDesktop : IDisposable
     public string Open(string path)
     {
         Confirm((bool)_application.FileOpenEx(Name: path, ReadOnly: false), "Open MPP");
-        string format = _application.FileFormatID;
-        if (!ScheduleProbe.IsNativeFormat(format))
-            throw new InvalidDataException($"Project opened format '{format}'.");
-        return format;
+        return ScheduleProbe.ReadNativeFormat(_application, path);
     }
 
     public void Close() => Confirm((bool)_application.FileCloseEx(Save: NoSave), "Close");
@@ -163,8 +171,8 @@ internal sealed class ProjectDesktop : IDisposable
         }
         finally
         {
-            try { _application.Quit(Save: NoSave); }
-            finally { Marshal.FinalReleaseComObject(_application); }
+            try { _application.Quit(NoSave); }
+            finally { Marshal.FinalReleaseComObject((object)_application); }
         }
     }
 }

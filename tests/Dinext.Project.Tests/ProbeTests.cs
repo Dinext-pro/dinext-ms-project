@@ -33,4 +33,22 @@ public sealed class ProbeTests
     [InlineData("MSProject.MPPx", false)]
     public void RequiresNativeFormatFromProject(string format, bool expected) =>
         Assert.Equal(expected, ScheduleProbe.IsNativeFormat(format));
+
+    [Fact]
+    public void FormatLookupUsesTheExactPathPassedToDesktop()
+    {
+        var desktop = new DesktopFormatFixture();
+        Assert.Equal("MSProject.MPP", ScheduleProbe.ReadNativeFormat(desktop, "opened.mpp"));
+        Assert.Throws<InvalidDataException>(() => ScheduleProbe.ReadNativeFormat(desktop, "renamed.mpp"));
+    }
+
+    public sealed class DesktopFormatFixture
+    {
+        public FileFormats FileFormatID { get; } = new();
+    }
+
+    public sealed class FileFormats
+    {
+        public string this[string path] => path == "opened.mpp" ? "MSProject.MPP" : "MSProject.XML";
+    }
 }

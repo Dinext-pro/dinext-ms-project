@@ -4,7 +4,7 @@ import hashlib
 import json
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol, TypedDict
+from typing import Protocol, TypedDict, TypeGuard
 from uuid import UUID
 
 SCHEMA_VERSION = 1
@@ -46,11 +46,12 @@ class Receipt(TypedDict):
 
 
 class ExchangeStore(Protocol):
-    """Adapter holds a project write lock and a request transaction during a batch."""
+    """Adapter supplies a current revision inside the request's write scope."""
 
     def authorize_project(self, project_id: str) -> None: ...
     def visible_tasks(self, project_id: str) -> list[TaskRecord]: ...
-    def lock_project(self, project_id: str) -> AbstractContextManager[None]: ...
+    def revision(self, project_id: str) -> str: ...
+    def write_scope(self, project_id: str) -> AbstractContextManager[None]: ...
     def editable_task(self, project_id: str, task_id: str) -> TaskRecord: ...
     def save_title(self, task: TaskRecord, title: str) -> None: ...
     def find_receipt(self, project_id: str, batch_id: str) -> tuple[str, Receipt] | None: ...
@@ -80,8 +81,17 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _valid_line(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= TITLE_LENGTH
+        and bool(value.strip())
+        and not any(character in "\r\n\x00" or "\ud800" <= character <= "\udfff" for character in value)
+    )
+
+
 def _identifier(value: object, error_code: str) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= 140 or not value.strip():
+    if not _valid_line(value):
         raise ExchangeError(error_code, 422)
     return value
 
@@ -116,12 +126,7 @@ def _batch(payload: dict) -> Batch:
         task_ids.add(task_id)
         op_ids.add(op_id)
         title = item["title"]
-        if (
-            not isinstance(title, str)
-            or not title.strip()
-            or len(title) > TITLE_LENGTH
-            or any(character in "\r\n\x00" for character in title)
-        ):
+        if not _valid_line(title):
             raise ExchangeError("invalid_title", 422)
         operations.append({
             "taskId": task_id,
@@ -134,14 +139,17 @@ def _batch(payload: dict) -> Batch:
 
 def snapshot(store: ExchangeStore, project_id: str) -> Snapshot:
     store.authorize_project(project_id)
+    revision = store.revision(project_id)
     tasks: list[TaskValue] = [
         {"taskId": task.task_id, "title": task.title, "version": task.version}
         for task in sorted(store.visible_tasks(project_id), key=lambda task: task.task_id)
     ]
+    if store.revision(project_id) != revision:
+        raise ExchangeError("stale_snapshot", 409)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "projectId": project_id,
-        "revision": _digest({"projectId": project_id, "tasks": tasks}),
+        "revision": revision,
         "tasks": tasks,
     }
 
@@ -150,7 +158,8 @@ def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt
     store.authorize_project(project_id)
     batch = _batch(payload)
     fingerprint = _digest(payload)
-    with store.lock_project(project_id):
+    with store.write_scope(project_id):
+        current_revision = store.revision(project_id)
         previous = store.find_receipt(project_id, batch.batch_id)
         if previous:
             previous_fingerprint, response = previous
@@ -160,7 +169,7 @@ def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt
         op_ids = [item["opId"] for item in batch.operations]
         if store.previously_applied(project_id, op_ids):
             raise ExchangeError("operation_already_applied", 409)
-        if snapshot(store, project_id)["revision"] != batch.base_revision:
+        if current_revision != batch.base_revision:
             raise ExchangeError("stale_revision", 409)
         pending = []
         for item in sorted(batch.operations, key=lambda op: op["taskId"]):
@@ -173,7 +182,7 @@ def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt
                 store.save_title(task, title)
         response: Receipt = {
             "batchId": batch.batch_id,
-            "revision": snapshot(store, project_id)["revision"],
+            "revision": store.revision(project_id),
             "applied": len(batch.operations),
         }
         store.save_receipt(project_id, batch.batch_id, fingerprint, response, op_ids)
