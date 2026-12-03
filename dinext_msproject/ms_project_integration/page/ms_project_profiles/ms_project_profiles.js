@@ -118,6 +118,7 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
     const dialog = new frappe.ui.Dialog({
       title: state ? __('Edit draft') : __('New profile'),
       size: 'extra-large',
+      animate: false,
       fields: [
         {fieldname: 'profile_id', fieldtype: 'Data', label: __('Profile ID'), reqd: 1,
           default: state?.profileId, read_only: Boolean(state)},
@@ -206,6 +207,7 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
   function importDraft() {
     const dialog = new frappe.ui.Dialog({
       title: __('Import draft JSON'),
+      animate: false,
       fields: [
         {fieldname: 'profile_id', fieldtype: 'Data', label: __('Profile ID'), reqd: 1},
         {fieldname: 'profile_label', fieldtype: 'Data', label: __('Profile name'), reqd: 1},
