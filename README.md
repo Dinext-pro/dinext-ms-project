@@ -74,6 +74,8 @@ Download a draft as JSON to move its mappings to another site. Set the scope and
 
 ### Native MPP test M01
 
+The `m01-windows-probe` artifact from a feature-branch `Dinext validation` push contains self-contained x64 and x86 Windows packages. Extract the package matching Project's architecture and run `Start-M01.cmd`. Build the same packages with `python tools/package_m01.py TestResults/m01` from a checkout with Python 3.10+ and the .NET 8 SDK.
+
 Run the probe in licensed interactive Windows sessions. Use a Project 2021 station and a Project 2024 station to produce source files. Use separate clean reader profiles without the Dinext add-in or site access. Close Project before running the probe.
 
 ```powershell

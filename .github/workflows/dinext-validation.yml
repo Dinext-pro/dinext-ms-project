@@ -37,6 +37,17 @@ jobs:
           dotnet-version: 8.0.x
       - run: dotnet test tests/Dinext.Project.Tests --configuration Release --nologo
       - run: python3 -B -m unittest discover -s tests -p 'test_desktop_matrix.py'
+      - name: Build portable Windows M01 packages
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')
+        run: python3 tools/package_m01.py TestResults/m01
+      - name: Upload Windows M01 packages
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m01-windows-probe
+          path: TestResults/m01/*.zip
+          if-no-files-found: error
+          retention-days: 90
   cypress:
     name: Cypress acceptance
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
