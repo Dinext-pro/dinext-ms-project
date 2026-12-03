@@ -7,7 +7,7 @@ internal sealed record MppPreviewIssue(string Code, int? TaskUniqueId = null, in
     int? AssignmentUniqueId = null, string? Calendar = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MppCalendarExceptionEvidence? CalendarException = null);
 internal sealed record MppCalendarExceptionEvidence(int Index, int Type, int Occurrences, bool IsSingleDay,
-    int WorkingShiftCount, int IncompleteShiftCount);
+    int WorkingShiftCount, int IncompleteShiftCount, int? Period = null, int? CalendarDayCount = null);
 internal sealed record MppScheduleDifference(int TaskUniqueId, string Field, JsonElement Saved, JsonElement Recalculated,
     double? MinutesDelta, bool RequiresReview);
 internal sealed record MppTaskPosition(int TaskUniqueId, int RowId, int? ParentUniqueId);
@@ -19,6 +19,8 @@ internal sealed record MppExtraction(string NativeFormat, MppSourceSnapshot OnOp
 internal static class MppPreview
 {
     private const int WorkingMinutes = 3;
+    private const int ElapsedMinutes = 4;
+    private const int DailyException = 1;
     private static readonly DesktopTaskSchedule EmptyTaskSchedule = new(null, null, null, null, null, null);
 
     public static string? NormalizeTaskCalendar(string? raw, IReadOnlySet<string> baseCalendarNames)
@@ -28,11 +30,44 @@ internal static class MppPreview
         return raw;
     }
 
-    public static MppPreviewIssue? CheckCalendarException(string calendar, MppCalendarExceptionEvidence evidence)
+    public static MppPreviewIssue? CheckCalendarException(DesktopCalendarException exception, int index)
     {
-        if (evidence is { Occurrences: 1, IsSingleDay: true, WorkingShiftCount: 0, IncompleteShiftCount: 0 })
+        if (IsSupportedCalendarException(exception))
             return null;
-        return new("unsupported_calendar_exception", Calendar: calendar, CalendarException: evidence);
+
+        var daySpan = (exception.Finish.Date - exception.Start.Date).Days;
+        var shifts = exception.Shifts ?? [];
+        var workingShifts = shifts.Count(shift => shift.StartMinute.HasValue && shift.FinishMinute.HasValue);
+        var evidence = new MppCalendarExceptionEvidence(index, exception.Type ?? 0, exception.Occurrences ?? 0,
+            daySpan == 0, workingShifts, shifts.Length - workingShifts, exception.Period, daySpan + 1);
+        return new("unsupported_calendar_exception", Calendar: exception.Calendar, CalendarException: evidence);
+    }
+
+    public static bool IsSupportedCalendarException(DesktopCalendarException exception)
+    {
+        if (exception is not { Type: DailyException, Shifts: { Length: <= 5 } shifts,
+            Occurrences: >= 1 and var occurrences, Period: >= 0 and var period })
+        {
+            return false;
+        }
+
+        var daySpan = (exception.Finish.Date - exception.Start.Date).Days;
+        // Project 2019 records zero when a daily exception uses the default one-day interval.
+        var daysBetweenOccurrences = Math.Max(1, period);
+        if (daySpan != (long)(occurrences - 1) * daysBetweenOccurrences || (daySpan != 0 && shifts.Length != 0))
+            return false;
+
+        var previousFinish = 0;
+        foreach (var shift in shifts)
+        {
+            if (shift.StartMinute is not int start || shift.FinishMinute is not int finish ||
+                start < previousFinish || finish <= start || finish > 24 * 60)
+            {
+                return false;
+            }
+            previousFinish = finish;
+        }
+        return true;
     }
 
     public static MppScheduleDifference[] CompareSchedules(DesktopSchedule saved, DesktopSchedule recalculated)
@@ -144,7 +179,9 @@ internal static class MppPreview
             if (link.FromUniqueId == link.ToUniqueId || link.Type is < 0 or > 3)
                 issues.Add(new("unsupported_dependency", TaskUniqueId: link.ToUniqueId));
             // Numeric COM lag values can be rounded when the source stores fractions of a different unit.
-            if ((link.LagUnit != WorkingMinutes && (link.LagMinutes != 0 || link.LagUnit is not (5 or 7 or 9 or 11))) ||
+            if ((link.LagUnit is not (WorkingMinutes or ElapsedMinutes) &&
+                    (link.LagMinutes != 0 || link.LagUnit is not (5 or 7 or 9 or 11))) ||
+                link.LagMinutes is < int.MinValue or > int.MaxValue ||
                 !double.IsFinite(link.LagMinutes) || link.LagMinutes != Math.Truncate(link.LagMinutes))
             {
                 issues.Add(new("unsupported_lag_unit", TaskUniqueId: link.ToUniqueId));

@@ -6,7 +6,7 @@ namespace Dinext.Project.DesktopProbe;
 internal sealed partial class ProjectDesktop
 {
     private static DesktopSchedule ReadSchedule(object project, object[] tasks, object[] resources,
-        (string Name, object Calendar)[] calendars)
+        (string Name, object Calendar)[] calendars, bool includeCalendarExceptionDetails = false)
     {
         var dependencies = new HashSet<DesktopDependency>();
         var assignments = new List<DesktopAssignment>();
@@ -39,7 +39,8 @@ internal sealed partial class ProjectDesktop
         var baseCalendarNames = CollectionItems(Get(project, "BaseCalendars"))
             .Select(calendar => (string)Get(calendar, "Name")).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var calendarDays = calendars.SelectMany(calendar => ReadWeekdays(calendar.Calendar, calendar.Name)).ToArray();
-        var exceptions = calendars.SelectMany(calendar => ReadCalendarExceptions(calendar.Calendar, calendar.Name)).ToArray();
+        var exceptions = calendars.SelectMany(calendar =>
+            ReadCalendarExceptions(calendar.Calendar, calendar.Name, includeCalendarExceptionDetails)).ToArray();
         return new DesktopSchedule(
             Date(project, "StatusDate"),
             tasks.Select(task => ReadScheduleTask(task, baseCalendarNames)).ToArray(),
@@ -84,11 +85,48 @@ internal sealed partial class ProjectDesktop
         }
     }
 
-    private static IEnumerable<DesktopCalendarException> ReadCalendarExceptions(object calendar, string name) =>
-        CollectionItems(Get(calendar, "Exceptions")).Select(exception => new DesktopCalendarException(
+    private static IEnumerable<DesktopCalendarException> ReadCalendarExceptions(object calendar, string name,
+        bool includeCalendarExceptionDetails) => CollectionItems(Get(calendar, "Exceptions"))
+            .Select(exception => ReadCalendarException(exception, name, includeCalendarExceptionDetails));
+
+    private static DesktopCalendarException ReadCalendarException(object exception, string name, bool includeCalendarExceptionDetails)
+    {
+        var row = new DesktopCalendarException(
             name, (string)Get(exception, "Name"),
             Date(exception, "Start") ?? throw new InvalidDataException("Project calendar exception has no start."),
-            Date(exception, "Finish") ?? throw new InvalidDataException("Project calendar exception has no finish.")));
+            Date(exception, "Finish") ?? throw new InvalidDataException("Project calendar exception has no finish."));
+        if (!includeCalendarExceptionDetails)
+            return row;
+
+        return row with
+        {
+            Type = Number(exception, "Type"),
+            Occurrences = Number(exception, "Occurrences"),
+            Period = Number(exception, "Period"),
+            Shifts = ReadCalendarExceptionShifts(exception).ToArray(),
+        };
+    }
+
+    private static IEnumerable<DesktopCalendarShift> ReadCalendarExceptionShifts(object exception)
+    {
+        for (var shift = 1; shift <= 5; shift++)
+        {
+            var interval = Get(exception, $"Shift{shift}");
+            var start = ReadDate(GetNullable(interval, "Start"));
+            var finish = ReadDate(GetNullable(interval, "Finish"));
+            if (start == finish && start.GetValueOrDefault().TimeOfDay == TimeSpan.Zero)
+                continue;
+
+            var startMinute = ExactShiftMinute(start);
+            var finishMinute = ExactShiftMinute(finish);
+            if (start is { } first && finish is { } last && first.Date != last.Date)
+                finishMinute = ((last.Date - first.Date).Days == 1 && finishMinute == 0) ? 24 * 60 : null;
+            yield return new DesktopCalendarShift(startMinute, finishMinute);
+        }
+    }
+
+    private static int? ExactShiftMinute(DateTime? time) =>
+        time is { } value && value.TimeOfDay.Ticks % TimeSpan.TicksPerMinute == 0 ? value.Hour * 60 + value.Minute : null;
 
     private static IEnumerable<object> CollectionItems(object items)
     {

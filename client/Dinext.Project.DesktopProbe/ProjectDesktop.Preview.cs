@@ -62,7 +62,7 @@ internal sealed partial class ProjectDesktop
             .Where(calendar => !StringComparer.OrdinalIgnoreCase.Equals(calendar.Name, projectCalendarName) &&
                 referencedCalendars.Contains(calendar.Name))
             .Prepend((projectCalendarName, projectCalendar)).ToArray();
-        var model = ReadSchedule(project, tasks, resources, calendars);
+        var model = ReadSchedule(project, tasks, resources, calendars, includeCalendarExceptionDetails: true);
         var issues = MppPreview.CheckStructure(model).ToList();
 
         var position = new List<MppTaskPosition>(tasks.Length);
@@ -143,32 +143,10 @@ internal sealed partial class ProjectDesktop
         }
         foreach (var exception in CollectionItems(Get(calendar, "Exceptions")))
         {
-            if (MppPreview.CheckCalendarException(name, ReadCalendarExceptionEvidence(exception)) is { } issue)
+            var row = ReadCalendarException(exception, name, includeCalendarExceptionDetails: true);
+            if (MppPreview.CheckCalendarException(row, Number(exception, "Index")) is { } issue)
                 issues.Add(issue);
         }
-    }
-
-    private static MppCalendarExceptionEvidence ReadCalendarExceptionEvidence(object exception)
-    {
-        var workingShifts = 0;
-        var incompleteShifts = 0;
-        for (var shift = 1; shift <= 5; shift++)
-        {
-            var interval = Get(exception, $"Shift{shift}");
-            var start = Time(interval, "Start");
-            var finish = Time(interval, "Finish");
-            if (start == finish)
-                continue;
-            if (start is not null && finish is not null)
-                workingShifts++;
-            else
-                incompleteShifts++;
-        }
-
-        var firstDate = Date(exception, "Start")?.Date;
-        var lastDate = Date(exception, "Finish")?.Date;
-        return new(Number(exception, "Index"), Number(exception, "Type"), Number(exception, "Occurrences"),
-            firstDate.HasValue && firstDate == lastDate, workingShifts, incompleteShifts);
     }
 
     private static bool HasWorkingShift(object day, int firstShift)
@@ -192,7 +170,8 @@ internal sealed partial class ProjectDesktop
         var baseExceptions = model.Exceptions.Where(exception => exception.Calendar.Equals(name, StringComparison.OrdinalIgnoreCase))
             .Select(exception => exception with { Calendar = name }).ToHashSet();
         if (!ReadWeekdays(calendar, name).SequenceEqual(baseDays) ||
-            ReadCalendarExceptions(calendar, name).Any(exception => !baseExceptions.Contains(exception)))
+            ReadCalendarExceptions(calendar, name, includeCalendarExceptionDetails: true)
+                .Any(exception => !baseExceptions.Contains(exception)))
         {
             issues.Add(new("resource_calendar_override", ResourceUniqueId: resource.UniqueId, Calendar: name));
         }

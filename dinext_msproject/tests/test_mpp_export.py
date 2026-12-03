@@ -4,6 +4,8 @@ import unittest
 from uuid import uuid4
 
 from dinext_msproject.exchange import ExchangeError
+from dinext_msproject.tests.test_mpp_import import extraction
+from dinext_msproject.tests.test_mpp_schedule import scheduled_plan
 from dinext_msproject.tests.test_profiles import draft
 
 try:
@@ -33,6 +35,65 @@ class TestDraftManifest(unittest.TestCase):
         for rows in ([], [("T-1", "line\nbreak")], [("T-1", "First"), ("T-1", "Second")]):
             with self.subTest(rows=rows), self.assertRaisesRegex(ExchangeError, "unsupported_draft_tasks"):
                 draft_manifest(str(uuid4()), rows)
+
+
+class TestScheduleManifest(unittest.TestCase):
+    @staticmethod
+    def snapshot():
+        snapshot = scheduled_plan()["recalculated"]
+        section = snapshot["model"]["tasks"][0]
+        section["effortDriven"] = None
+        section["constraint"]["type"] = None
+        return snapshot
+
+    def test_frozen_schedule_uses_the_recalculated_native_snapshot(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        revision_id = str(uuid4())
+        expected = self.snapshot()
+        manifest = schedule_manifest(revision_id, expected)
+        self.assertEqual(json.loads(manifest), {
+            "schemaVersion": 1, "kind": "schedule", "revisionId": revision_id, "snapshot": expected,
+        })
+        self.assertIn("Монтаж", manifest)
+
+    def test_schedule_manifest_blocks_mixed_or_nonfinite_input(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        revision_id = str(uuid4())
+        snapshot = self.snapshot()
+        snapshot["projectId"] = "PRIVATE-TASK-01"
+        with self.assertRaisesRegex(ExchangeError, "invalid_mpp_extraction"):
+            schedule_manifest(revision_id, snapshot)
+        del snapshot["projectId"]
+        snapshot["model"]["dependencies"].append({
+            "fromUniqueId": 9, "toUniqueId": 11, "type": 1, "lagMinutes": float("nan"), "lagUnit": 3,
+        })
+        with self.assertRaises(ExchangeError):
+            schedule_manifest(revision_id, snapshot)
+
+    def test_rejects_unscheduled_and_non_native_summary_fields_before_freezing(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        revision_id = str(uuid4())
+        snapshot = self.snapshot()
+        snapshot["model"]["tasks"][0]["effortDriven"] = False
+        for invalid in (snapshot, extraction()["recalculated"]):
+            with self.subTest(invalid=invalid["title"]), self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                schedule_manifest(revision_id, invalid)
+
+    def test_rejects_duplicate_link_endpoints_and_unverified_midnight_shifts(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        revision_id = str(uuid4())
+        duplicate = self.snapshot()
+        edges = duplicate["model"]["dependencies"]
+        edges.append({**edges[0], "type": 3})
+        midnight = self.snapshot()
+        midnight["model"]["exceptions"][0]["shifts"][0]["finishMinute"] = 1440
+        for invalid in (duplicate, midnight):
+            with self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                schedule_manifest(revision_id, invalid)
 
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")

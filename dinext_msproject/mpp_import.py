@@ -5,10 +5,13 @@ import binascii
 import hmac
 import re
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 
+from dinext_msproject import mpp_schedule
 from dinext_msproject.exchange import ExchangeError, _digest, _valid_line
+from dinext_msproject.mpp_schedule import issue as _issue
 
 _OLE_SIGNATURE = bytes.fromhex("d0cf11e0a1b11ae1")
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -135,12 +138,7 @@ def _model(snapshot: object) -> tuple[dict, dict[int, dict], dict[int, dict]]:
     return model, tasks, positions
 
 
-def _issue(code: str, object_type: str, identifier=None, *, field=None, source=None, expected=None, delta=None) -> dict:
-    return {"code": code, "severity": "block", "object": {"type": object_type, "id": identifier},
-            "field": field, "source": source, "expected": expected, "minutesDelta": delta}
-
-
-def _compare(saved: dict[int, dict], recalculated: dict[int, dict], report: list[dict]) -> None:
+def _compare(saved: dict[int, dict], recalculated: dict[int, dict], report: list[dict], *, schedule_projection: bool) -> None:
     for uid in sorted(saved.keys() | recalculated.keys()):
         before, after = saved.get(uid), recalculated.get(uid)
         if before is None or after is None:
@@ -156,8 +154,9 @@ def _compare(saved: dict[int, dict], recalculated: dict[int, dict], report: list
             delta = None
             if field in ("start", "finish") and original is not None and calculated is not None:
                 delta = (_date(calculated) - _date(original)).total_seconds() / 60
+            severity = "warning" if schedule_projection and field in ("critical", "totalSlackMinutes", "freeSlackMinutes") else "block"
             report.append(_issue("source_schedule_changed", "task", uid, field=field, source=original,
-                                 expected=calculated, delta=delta))
+                                 expected=calculated, delta=delta, severity=severity))
 
 
 def _unsupported_task(task: dict, position: dict) -> list[str]:
@@ -178,19 +177,23 @@ def _unsupported_task(task: dict, position: dict) -> list[str]:
     return unsupported
 
 
-def _resource_review(model: dict, bindings: dict, worker_access: Callable[[str], bool], issues: list[dict]) -> list[dict]:
+def _resource_review(model: dict, bindings: dict, worker_access: Callable[[str], bool], issues: list[dict], *,
+                     schedule_projection: bool) -> list[dict]:
     resources = _indexed(model["resources"], "uniqueId", "duplicate_mpp_resource_id")
     if set(bindings) - {str(uid) for uid in resources}:
         issues.append(_issue("unknown_resource_binding", "project"))
     result = []
     for uid, row in sorted(resources.items()):
-        _require(_valid_line(row.get("name")))
+        _require(_valid_line(row.get("name")) or schedule_projection and row.get("name") == "")
         binding = bindings.get(str(uid))
         if binding is None:
-            issues.append(_issue("resource_binding_required", "resource", uid, source=row["name"]))
+            if not schedule_projection:
+                issues.append(_issue("resource_binding_required", "resource", uid, source=row["name"]))
+        elif row["name"] == "":
+            issues.append(_issue("unnamed_resource_binding", "resource", uid))
         elif binding["kind"] == "worker" and not worker_access(binding["workerId"]):
             issues.append(_issue("worker_unavailable", "resource", uid, source=binding["workerId"]))
-        else:
+        elif not schedule_projection:
             issues.append(_issue("resource_not_supported", "resource", uid, source=row["name"]))
         result.append({"sourceResourceId": uid, "sourceName": row["name"], "selection": binding})
     return result
@@ -230,11 +233,12 @@ def valid_worker_bindings(bindings: object) -> bool:
 
 
 def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibility_confirmed: bool,
-           worker_access: Callable[[str], bool] = lambda _id: False) -> tuple[dict, dict[int, dict]]:
+           worker_access: Callable[[str], bool] = lambda _id: False,
+           schedule_projection: bool = False) -> tuple[dict, dict[int, dict]]:
     _require(isinstance(extracted, dict) and type(extracted.get("schemaVersion")) is int
              and extracted["schemaVersion"] == 1)
     _require(valid_worker_bindings(worker_bindings), "invalid_worker_bindings")
-    _require(type(compatibility_confirmed) is bool)
+    _require(type(compatibility_confirmed) is bool and type(schedule_projection) is bool)
     status = extracted.get("status")
     if status in _REJECTED:
         detail = {key: extracted[key] for key in ("failure", "hResult") if _valid_line(extracted.get(key))}
@@ -274,31 +278,43 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
             issues.append(_issue(code, "source", uid, source=item))
     if any(item.get("requiresReview") is not False for item in _rows(extracted["scheduleDifferences"])):
         issues.append(_issue("desktop_schedule_review_required", "source"))
-    _compare(tasks, new_tasks, issues)
+    _compare(tasks, new_tasks, issues, schedule_projection=schedule_projection)
     if positions != new_positions or any(model[key] != adjusted[key] for key in model if key != "tasks"):
         issues.append(_issue("source_model_changed", "project"))
     if any(snap[key] != recalculated[key] for key in ("projectStart", "projectFinish", "projectCalendar", "scheduleFromStart")):
         issues.append(_issue("source_project_schedule_changed", "project"))
     if not tasks:
         issues.append(_issue("empty_source_plan", "project"))
-    for uid, task in tasks.items():
-        for code in _unsupported_task(task, positions[uid]):
-            issues.append(_issue(code, "task", uid, source=task["schedule"] if code == "task_schedule_not_supported" else None))
-    for link in model["dependencies"]:
-        ends = [link.get(field) for field in ("fromUniqueId", "toUniqueId")]
-        _require(all(_positive_id(value) for value in ends))
-        code = "dependency_not_supported" if all(uid in tasks for uid in ends) and ends[0] != ends[1] else "broken_dependency"
-        issues.append(_issue(code, "dependency", source=link))
-    resources = _resource_review(model, worker_bindings, worker_access, issues)
-    resource_ids = {value["sourceResourceId"] for value in resources}
+    if schedule_projection:
+        _, _, source_issues = mpp_schedule.projection(snap, tasks, positions, _date)
+        native_tasks, native_relations, calculated_issues = mpp_schedule.projection(recalculated, new_tasks, new_positions, _date)
+        issues.extend(source_issues)
+        issues.extend(item for item in calculated_issues if item not in source_issues)
+        issues.append(_issue("native_minute_recalculation_unverified", "project", severity="warning"))
+        if model["dependencies"] and not native_relations:
+            issues.append(_issue("minute_dependencies_retained_in_revision", "project", severity="warning"))
+        if model["assignments"] or model["resources"]:
+            issues.append(_issue("resource_assignments_retained_in_revision", "project", severity="warning"))
+    else:
+        for uid, task in tasks.items():
+            for code in _unsupported_task(task, positions[uid]):
+                issues.append(_issue(code, "task", uid, source=task["schedule"] if code == "task_schedule_not_supported" else None))
+        for link in model["dependencies"]:
+            ends = [link.get(field) for field in ("fromUniqueId", "toUniqueId")]
+            _require(all(_positive_id(value) for value in ends))
+            code = "dependency_not_supported" if all(uid in tasks for uid in ends) and ends[0] != ends[1] else "broken_dependency"
+            issues.append(_issue(code, "dependency", source=link))
+    resources = _resource_review(model, worker_bindings, worker_access, issues, schedule_projection=schedule_projection)
     assignments = _indexed(model["assignments"], "uniqueId", "duplicate_mpp_assignment_id")
-    for uid, assignment in assignments.items():
-        task_id, resource_id = assignment.get("taskUniqueId"), assignment.get("resourceUniqueId")
-        _require(_positive_id(task_id) and _positive_id(resource_id))
-        code = "assignment_not_supported" if task_id in tasks and resource_id in resource_ids else "broken_assignment"
-        issues.append(_issue(code, "assignment", uid, source=assignment))
+    if not schedule_projection:
+        resource_ids = {value["sourceResourceId"] for value in resources}
+        for uid, assignment in assignments.items():
+            task_id, resource_id = assignment.get("taskUniqueId"), assignment.get("resourceUniqueId")
+            _require(_positive_id(task_id) and _positive_id(resource_id))
+            code = "assignment_not_supported" if task_id in tasks and resource_id in resource_ids else "broken_assignment"
+            issues.append(_issue(code, "assignment", uid, source=assignment))
     calendars = _calendar_review(snap["projectCalendar"], model, issues)
-    if len(calendars) > 1 or model["exceptions"] or model["statusDate"] is not None or not snap["scheduleFromStart"]:
+    if not schedule_projection and (len(calendars) > 1 or model["exceptions"] or model["statusDate"] is not None or not snap["scheduleFromStart"]):
         issues.append(_issue("project_calendar_not_supported", "project", source=sorted(calendars)))
     if profile["profile"].get("mappings") or profile["profile"].get("rules"):
         issues.append(_issue("profile_fields_not_extracted", "profile", profile["profileId"]))
@@ -318,6 +334,9 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
         "stored": {"start": snap["projectStart"], "finish": snap["projectFinish"]},
         "recalculated": {"start": recalculated["projectStart"], "finish": recalculated["projectFinish"]},
     }, "counts": counts, "reader": reader, "tasks": rows, "resources": resources, "issues": issues}
+    if schedule_projection:
+        result.update({"projectionMode": "schedule_reference", "nativeRelations": native_relations})
+        return result, native_tasks
     return result, {uid: {"subject": tasks[uid]["name"]} for uid in order}
 
 
@@ -326,11 +345,27 @@ def profile_pin(profile: dict) -> dict:
             "catalogVersions": {alias: item["version"] for alias, item in profile["catalogs"].items()}}
 
 
+def revision_snapshot(extracted: dict, profile: dict, worker_bindings: dict, task_ids: dict[str, str]) -> dict:
+    stored, recalculated = extracted["onOpen"], extracted["recalculated"]
+    for snapshot in (stored, recalculated):
+        _, tasks, positions = _model(snapshot)
+        _require(set(task_ids) == {str(uid) for uid in tasks})
+        _, _, issues = mpp_schedule.projection(snapshot, tasks, positions, _date)
+        if any(item["severity"] == "block" for item in issues):
+            raise ExchangeError("mpp_schedule_unverified", 422)
+    return {"schemaVersion": 1, "sourceSha256": extracted["sourceSha256"], "workerBindings": deepcopy(worker_bindings),
+            "profile": profile_pin(profile), "stored": deepcopy(stored), "recalculated": deepcopy(recalculated),
+            "taskIds": dict(task_ids)}
+
+
 def request_hash(extracted: dict, filename: str, profile_id: str | None, worker_bindings: dict,
-                 compatibility_confirmed: bool, *, accept_default_dates: bool = False) -> str:
+                 compatibility_confirmed: bool, *, accept_default_dates: bool = False, schedule_projection: bool = False) -> str:
     try:
-        return _digest(["mpp-initial-import", 1, extracted, filename, profile_id, worker_bindings, compatibility_confirmed,
-                        accept_default_dates])
+        data = ["mpp-initial-import", 1, extracted, filename, profile_id, worker_bindings, compatibility_confirmed,
+                accept_default_dates]
+        if schedule_projection:
+            data.append("schedule_reference")
+        return _digest(data)
     except (ValueError, TypeError, UnicodeError, RecursionError) as error:
         raise ExchangeError("invalid_mpp_extraction", 422) from error
 

@@ -4,12 +4,21 @@ param(
     [Parameter(Mandatory = $true)][string] $Manifest,
     [Parameter(Mandatory = $true)][string] $Source,
     [Parameter(Mandatory = $true)][string] $Output,
+    [ValidatePattern('^U(0[1-9]|1[0-4])$')][string] $InputRoute,
+    [string] $SecondSource,
+    [string] $BlockedValue = "DINEXT E0 blocked title",
     [switch] $BlockResourceChanges,
     [switch] $BlockResourceBaseline,
     [switch] $WithoutResources
 )
 
 $ErrorActionPreference = "Stop"
+if (!$InputRoute -and $PSBoundParameters.ContainsKey("BlockedValue")) {
+    throw "Use -BlockedValue with -InputRoute."
+}
+if (($InputRoute -eq "U02" -or $InputRoute -eq "U09") -and !$PSBoundParameters.ContainsKey("BlockedValue")) {
+    throw "Provide the existing title of the first automatic leaf with -BlockedValue."
+}
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($session -eq 0 -or ![Environment]::UserInteractive -or
     (Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) {
@@ -22,6 +31,7 @@ $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $program = (Resolve-Path -LiteralPath $ProjectExe).Path
 $driver = (Resolve-Path -LiteralPath $DriverExe).Path
 $sourcePath = (Resolve-Path -LiteralPath $Source).Path
+$secondPath = if ($SecondSource) { (Resolve-Path -LiteralPath $SecondSource).Path }
 $registration = "HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn"
 if (Test-Path -LiteralPath $registration) {
     throw "An existing Dinext add-in registration must be preserved."
@@ -30,17 +40,37 @@ if (Test-Path -LiteralPath $registration) {
 New-Item -ItemType Directory -Path $Output | Out-Null
 $copy = Join-Path $Output "trace-fixture.mpp"
 Copy-Item -LiteralPath $sourcePath -Destination $copy
+if ($secondPath) {
+    $secondCopy = Join-Path $Output "second-fixture.mpp"
+    Copy-Item -LiteralPath $secondPath -Destination $secondCopy
+}
 $trace = Join-Path $Output "trace.jsonl"
 $configuration = Join-Path $Output "trace-config.json"
-$blockedTitle = "DINEXT E0 blocked title"
 $actions = @("Task.Name", "Task.Change")
 if ($BlockResourceChanges) { $actions += "Resource.Change" }
 if ($BlockResourceChanges -or $BlockResourceBaseline) { $actions += "Resource.Baseline" }
+$routeActions = @{
+    U01 = @("Task.Text8")
+    U02 = @("Task.Name")
+    U03 = @("Task.Change")
+    U04 = @("Resource.Baseline")
+    U05 = @("Task.Change")
+    U06 = @("Assignment.Change", "Resource.Change", "Task.Change")
+    U07 = @("Task.Change")
+    U08 = @("Task.New", "Task.Change", "Resource.New", "Assignment.New")
+    U09 = @("Task.Name")
+    U10 = @("Project.Save", "Project.SaveAs")
+    U11 = @("Task.Name", "Task.Change")
+    U12 = @("Task.Delete", "Task.New")
+    U13 = @("Task.Text8", "Task.Change", "Resource.Change")
+    U14 = @("Task.Change", "Assignment.Change", "Resource.Change")
+}
+if ($InputRoute) { $actions = $routeActions[$InputRoute] }
 @{
     PlanPath = $copy
     TracePath = $trace
-    CaseId = "E0-VSTO"
-    BlockedValue = $blockedTitle
+    CaseId = if ($InputRoute) { $InputRoute } else { "E0-VSTO" }
+    BlockedValue = $BlockedValue
     BlockedActions = $actions
 } | ConvertTo-Json | Set-Content -LiteralPath $configuration -Encoding UTF8
 
@@ -62,13 +92,19 @@ try {
     $process = Start-Process -FilePath $program -ArgumentList ('"' + $copy + '"') -PassThru
     $null = $process.WaitForInputIdle(6000)
     "Project build " + $process.MainModule.FileVersionInfo.ProductVersion
-    $arguments = @("--vsto", $copy, $trace)
-    if ($WithoutResources) { $arguments += "--without-resources" }
-    if ($BlockResourceBaseline -and !$BlockResourceChanges -and !$WithoutResources) {
-        $arguments += "--verify-resource-name"
+    if ($InputRoute) {
+        $arguments = @($InputRoute, [string]$process.Id, $copy, $trace, $BlockedValue)
+        if ($secondCopy) { $arguments += $secondCopy }
+    } else {
+        $arguments = @("--vsto", $copy, $trace)
+        if ($WithoutResources) { $arguments += "--without-resources" }
+        if ($BlockResourceBaseline -and !$BlockResourceChanges -and !$WithoutResources) {
+            $arguments += "--verify-resource-name"
+        }
     }
     & $driver @arguments
     if ($LASTEXITCODE -ne 0) { throw "The native trace smoke test failed with exit code $LASTEXITCODE." }
+    if (!$process.WaitForExit(10000)) { throw "The test instance did not close after the diagnostic." }
 } finally {
     foreach ($variable in $environmentNames) {
         [Environment]::SetEnvironmentVariable($variable, $savedEnvironment[$variable], "Process")

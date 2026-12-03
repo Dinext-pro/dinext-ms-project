@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Dinext.Project.DesktopProbe;
 using Xunit;
 
@@ -33,11 +34,11 @@ public sealed class MppPreviewTests
     }
 
     [Fact]
-    public void BrokenReferencesAndElapsedLagAreReportedAsBlockingIssues()
+    public void BrokenReferencesAndElapsedHourLagAreReportedAsBlockingIssues()
     {
         var model = Model() with
         {
-            Dependencies = [new(7, 123, 1, 120, 3), new(7, 17, 2, -60, 4)],
+            Dependencies = [new(7, 123, 1, 120, 3), new(7, 17, 2, -60, 6)],
             Assignments = [new(9, 7, 42, 1, 240, 0)],
         };
 
@@ -102,29 +103,112 @@ public sealed class MppPreviewTests
             issue => issue is { Code: "unresolved_task_calendar", TaskUniqueId: 7, Calendar: "Особый" });
     }
 
-    [Theory]
-    [InlineData(1, true, 0, 0, false)]
-    [InlineData(2, true, 0, 0, true)]
-    [InlineData(1, false, 0, 0, true)]
-    [InlineData(1, true, 1, 0, true)]
-    [InlineData(1, true, 0, 1, true)]
-    public void CalendarExceptionReportsEachUnsupportedShape(int occurrences, bool isSingleDay,
-        int workingShiftCount, int incompleteShiftCount, bool blocks)
+    [Fact]
+    public void CalendarExceptionDiagnosticDistinguishesIncompleteShiftsFromCompleteShifts()
     {
-        var evidence = new MppCalendarExceptionEvidence(1, 1, occurrences, isSingleDay, workingShiftCount, incompleteShiftCount);
-        var issue = MppPreview.CheckCalendarException("Standard", evidence);
+        var exception = CalendarException(3, [new(540, 780), new(840, null)]);
+        var issue = MppPreview.CheckCalendarException(exception, 2);
 
-        if (blocks)
-        {
-            Assert.NotNull(issue);
-            Assert.Equal("unsupported_calendar_exception", issue.Code);
-            Assert.Equal(evidence, issue.CalendarException);
-        }
-        else
-        {
-            Assert.Null(issue);
-        }
+        Assert.NotNull(issue);
+        Assert.Equal("unsupported_calendar_exception", issue.Code);
+        Assert.Equal(new MppCalendarExceptionEvidence(2, 1, 3, false, 1, 1, 0, 3), issue.CalendarException);
     }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(10)]
+    public void CompleteDailyNonworkingRangesAreRepresentable(int days)
+    {
+        var exception = CalendarException(days, []);
+
+        Assert.Null(MppPreview.CheckCalendarException(exception, 1));
+    }
+
+    [Fact]
+    public void SingleDayWithTwoWorkingShiftsIsRepresentable()
+    {
+        var exception = CalendarException(1, [new(540, 780), new(840, 1080)]);
+
+        Assert.Null(MppPreview.CheckCalendarException(exception, 1));
+    }
+
+    [Fact]
+    public void IntervalPeriodAndRangeDescribeTheSameDailyOccurrences()
+    {
+        var exception = CalendarException(5, []) with { Occurrences = 3, Period = 2 };
+
+        Assert.Null(MppPreview.CheckCalendarException(exception, 1));
+        Assert.NotNull(MppPreview.CheckCalendarException(exception with { Period = 3 }, 1));
+    }
+
+    [Fact]
+    public void AnUnsupportedRecurrenceOrIncompleteOrOverlappingShiftsStillBlocks()
+    {
+        var exception = CalendarException(3, []);
+        var badRecurrence = exception with { Type = 6 };
+        var wrongCount = exception with { Occurrences = 2 };
+        var workingRange = exception with { Shifts = [new(540, 780)] };
+        var incomplete = CalendarException(1, [new(540, null)]);
+        var overlapping = CalendarException(1, [new(540, 780), new(750, 900)]);
+
+        foreach (var invalid in new[] { badRecurrence, wrongCount, workingRange, incomplete, overlapping })
+            Assert.Equal("unsupported_calendar_exception", MppPreview.CheckCalendarException(invalid, 1)?.Code);
+    }
+
+    [Fact]
+    public void CalendarComparisonUsesShiftValuesAndDistinguishesMissingDetailsFromNoShifts()
+    {
+        var exception = CalendarException(1, [new(540, 780), new(840, 1080)]);
+        var original = new MppSourceSnapshot("Synthetic", Start, Start.AddHours(2), true, "Standard",
+            Model() with { Exceptions = [exception] }, [new(7, 1, null), new(17, 2, null)]);
+        var same = original with { Model = original.Model with { Exceptions = [CalendarException(1, [new(540, 780), new(840, 1080)])] } };
+        var changed = original with { Model = original.Model with { Exceptions = [CalendarException(1, [new(540, 780), new(841, 1080)])] } };
+
+        Assert.Empty(MppPreview.CheckRecalculatedInputs(original, same));
+        Assert.Contains(MppPreview.CheckRecalculatedInputs(original, changed), issue => issue.Code == "recalculation_changed_calendars");
+        Assert.NotEqual(CalendarException(1, []), CalendarException(1, []) with { Shifts = null });
+    }
+
+    [Fact]
+    public void LegacyF14ExceptionJsonKeepsItsOriginalShape()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var legacy = JsonSerializer.SerializeToElement(new DesktopCalendarException("Standard", "Synthetic", Start.Date, Start.Date), options);
+        var full = JsonSerializer.SerializeToElement(CalendarException(1, []), options);
+
+        Assert.Equal(new[] { "calendar", "finish", "name", "start" }, legacy.EnumerateObject().Select(field => field.Name).Order());
+        Assert.Equal(0, full.GetProperty("shifts").GetArrayLength());
+        Assert.Equal(0, full.GetProperty("period").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(0, 7, false)]
+    [InlineData(0, 4, false)]
+    [InlineData(60, 3, false)]
+    [InlineData(-120, 3, false)]
+    [InlineData(60, 4, false)]
+    [InlineData(-60, 4, false)]
+    [InlineData(60.4, 3, true)]
+    [InlineData(-60.5, 4, true)]
+    [InlineData(60, 7, true)]
+    [InlineData(60, 6, true)]
+    [InlineData(2147483648d, 4, true)]
+    public void NumericLagMustBeExactInItsObservedNativeUnit(double minutes, int unit, bool blocks)
+    {
+        var model = Model() with { Dependencies = [new(7, 17, 1, minutes, unit)] };
+
+        Assert.Equal(blocks, MppPreview.CheckStructure(model).Any(issue => issue.Code == "unsupported_lag_unit"));
+    }
+
+    private static DesktopCalendarException CalendarException(int days, DesktopCalendarShift[] shifts) =>
+        new("Standard", "Synthetic", Start.Date, Start.Date.AddDays(days - 1))
+        {
+            Type = 1,
+            Occurrences = days,
+            Period = 0,
+            Shifts = shifts,
+        };
 
     private static readonly DateTime Start = new(2027, 3, 5, 9, 0, 0);
 
