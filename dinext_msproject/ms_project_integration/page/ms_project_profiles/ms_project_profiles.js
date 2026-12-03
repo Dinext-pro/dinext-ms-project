@@ -238,6 +238,11 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
         await save(dialog, state?.profileId || values.profile_id, state?.draftRevision, payload);
       },
     });
+    // Keep inline textarea edits available when the dialog reads the table on save.
+    dialog.$wrapper.on('input', '[data-fieldname="rules"] textarea[data-fieldname="parameters"]', function () {
+      const row = $(this).closest('.grid-row').data('grid_row');
+      if (row?.doc) row.doc.parameters = this.value;
+    });
     dialog.show();
   }
 
