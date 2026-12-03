@@ -12,13 +12,31 @@ using MSP = Microsoft.Office.Interop.MSProject;
 internal static class ProjectInputRoutes
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    private const string NativeRowDonor = "DINEXT permitted native row donor";
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
 
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length == 3 && args[0] == "--prepare-leveling")
+        if (args.Length == 4 && args[0] == "--prepare-leveling")
         {
-            PrepareLevelingFixture(args[1], args[2]);
+            PrepareFixture(args[1], args[2], args[3], AddCompetingAssignment);
+            return 0;
+        }
+        if (args.Length == 4 && args[0] == "--prepare-leveling-locked")
+        {
+            PrepareFixture(args[1], args[2], args[3], (app, plan) =>
+            {
+                AddCompetingAssignment(app, plan);
+                plan.Resources[1].CanLevel = false;
+            });
+            return 0;
+        }
+        if (args.Length == 4 && args[0] == "--prepare-row-paste")
+        {
+            PrepareFixture(args[1], args[2], args[3], AddRowPasteDonor);
             return 0;
         }
         if (args.Length < 5 || !int.TryParse(args[1], out var processId) || !MatchesProcess(processId))
@@ -43,16 +61,24 @@ internal static class ProjectInputRoutes
             attached = true;
             displayAlerts = app.DisplayAlerts;
             app.DisplayAlerts = false;
-            var observations = Run(caseId, app, plan, trace, forbidden, second);
+            var (observations, rowPasteGuardPassed, baselineGuardPassed, documentScopePassed) =
+                Run(caseId, app, plan, trace, forbidden, second, processId);
             File.WriteAllText(Path.Combine(Path.GetDirectoryName(trace), "input-route.json"), Json.Serialize(new
             {
                 SchemaVersion = 1,
                 CaseId = caseId,
                 ProjectVersion = app.Version,
                 AddInLoaded = true,
+                RowPasteGuardPassed = rowPasteGuardPassed,
+                BaselineGuardPassed = baselineGuardPassed,
+                DocumentScopePassed = documentScopePassed,
                 Observations = observations,
             }));
-            return 0;
+            if (rowPasteGuardPassed == false)
+                return 6;
+            if (baselineGuardPassed == false)
+                return 4;
+            return documentScopePassed == false ? 5 : 0;
         }
         finally
         {
@@ -85,59 +111,114 @@ internal static class ProjectInputRoutes
     private static bool SamePath(string left, string right) =>
         !string.IsNullOrWhiteSpace(right) && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-    private static void PrepareLevelingFixture(string source, string output)
+    private static void PrepareFixture(string source, string output, string projectExe,
+        Action<MSP.Application, MSP.Project> prepare)
     {
         var session = Process.GetCurrentProcess().SessionId;
         if (session == 0 || !Environment.UserInteractive || File.Exists(output) ||
             Process.GetProcessesByName("WINPROJ").Any(project => project.SessionId == session))
             throw new InvalidOperationException("Use a fresh output path in an interactive session with Project closed.");
-        var app = new MSP.Application();
+
+        output = Path.GetFullPath(output);
+        var temporaryPlan = Path.Combine(Path.GetDirectoryName(output), $"prepare-{Guid.NewGuid():N}.mpp");
+        File.Copy(source, temporaryPlan);
+        using var process = Process.Start(new ProcessStartInfo(Path.GetFullPath(projectExe), '"' + temporaryPlan + '"')
+        {
+            UseShellExecute = false,
+        }) ?? throw new InvalidOperationException("Project did not start for fixture preparation.");
+        var app = Ready(() => (MSP.Application)Marshal.GetActiveObject("MSProject.Application"));
+        bool attached = false;
+        bool displayAlerts = true;
         try
         {
+            var plan = Ready(() =>
+            {
+                var active = app.ActiveProject;
+                if (!MatchesProcess(process.Id) || app.Projects.Count != 1 || !SamePath(active?.FullName, temporaryPlan))
+                    throw new COMException("Waiting for the synthetic preparation plan.", unchecked((int)0x800401E3));
+                return active;
+            });
+            attached = true;
+            displayAlerts = app.DisplayAlerts;
             app.DisplayAlerts = false;
-            if (!app.FileOpenEx(Name: source, ReadOnly: true, NoAuto: true, DoNotLoadFromEnterprise: true))
-                throw new IOException("The synthetic F14 source could not be opened.");
-            var plan = app.ActiveProject;
-            var resource = plan.Resources[1];
-            var existing = resource.Assignments[1];
-            var overlap = Tasks(plan).First(task => !(bool)task.Summary && !(bool)task.Manual &&
-                task.UniqueID != existing.Task.UniqueID && Convert.ToDateTime(task.Start) < Convert.ToDateTime(existing.Finish) &&
-                Convert.ToDateTime(task.Finish) > Convert.ToDateTime(existing.Start));
-            overlap.Assignments.Add(overlap.ID, resource.ID, 1d);
-            app.CalculateProject();
-            if (resource.Assignments.Count != 2 || !(bool)resource.Overallocated)
-                throw new InvalidDataException("Leveling requires two competing assignments on the same resource.");
-            if (!app.FileSaveAs(Name: output, Format: MSP.PjFileFormat.pjMPP))
-                throw new IOException("Project did not save the leveling fixture.");
+            prepare(app, plan);
+            if (!MatchesProcess(process.Id) || app.Projects.Count != 1 || !SamePath(app.ActiveProject?.FullName, temporaryPlan))
+                throw new InvalidOperationException("The synthetic preparation plan must remain the only open document.");
+            if (File.Exists(output) || !app.FileSaveAs(Name: output, Format: MSP.PjFileFormat.pjMPP))
+                throw new IOException("Project did not save the synthetic fixture.");
         }
         finally
         {
-            try { Ready(() => { app.Quit(MSP.PjSaveType.pjDoNotSave); return true; }); }
-            finally { Marshal.FinalReleaseComObject(app); }
+            try
+            {
+                if (attached && MatchesProcess(process.Id))
+                {
+                    Ready(() =>
+                    {
+                        app.DisplayAlerts = displayAlerts;
+                        if (app.Projects.Cast<MSP.Project>().All(project => SamePath(project.FullName, temporaryPlan) ||
+                            SamePath(project.FullName, output)))
+                            app.Quit(MSP.PjSaveType.pjDoNotSave);
+                        return true;
+                    });
+                }
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(app);
+                if (process.WaitForExit(10000))
+                    File.Delete(temporaryPlan);
+            }
         }
     }
 
-    private static List<object> Run(string caseId, MSP.Application app, MSP.Project plan, string trace,
-        string forbidden, string secondSource)
+    private static void AddCompetingAssignment(MSP.Application app, MSP.Project plan)
+    {
+        var resource = plan.Resources[1];
+        var existing = resource.Assignments[1];
+        var overlap = Tasks(plan).First(task => !(bool)task.Summary && !(bool)task.Manual &&
+            task.UniqueID != existing.Task.UniqueID && Convert.ToDateTime(task.Start) < Convert.ToDateTime(existing.Finish) &&
+            Convert.ToDateTime(task.Finish) > Convert.ToDateTime(existing.Start));
+        overlap.Assignments.Add(overlap.ID, resource.ID, 1d);
+        app.CalculateProject();
+        if (resource.Assignments.Count != 2 || !(bool)resource.Overallocated)
+            throw new InvalidDataException("Leveling requires two competing assignments on the same resource.");
+    }
+
+    private static void AddRowPasteDonor(MSP.Application app, MSP.Project plan)
+    {
+        var retired = Tasks(plan).First(task => !(bool)task.Summary && !(bool)task.Milestone && !(bool)task.Manual);
+        var donor = plan.Tasks.Add(NativeRowDonor, Before: retired.ID);
+        if (donor.OutlineLevel != retired.OutlineLevel)
+            donor.OutlineLevel = retired.OutlineLevel;
+    }
+
+    private static (List<object> Observations, bool? RowPasteGuardPassed, bool? BaselineGuardPassed, bool? DocumentScopePassed) Run(
+        string caseId, MSP.Application app, MSP.Project plan, string trace, string forbidden, string secondSource, int processId)
     {
         var observations = new List<object>();
+        bool? rowPasteGuardPassed = null;
+        bool? baselineGuardPassed = null;
+        bool? documentScopePassed = null;
         var tasks = Tasks(plan);
         var leaf = tasks.First(task => !(bool)task.Summary && !(bool)task.Milestone && !(bool)task.Manual);
         string titleColumn = app.FieldConstantToFieldName(MSP.PjField.pjTaskName);
 
-        void Observe(string entryPoint, Func<object> state, Func<bool> attempt)
+        bool Observe(string entryPoint, Func<object> state, Func<bool> attempt, string requiredCancellation = null,
+            MSP.Project activePlan = null, bool expectMutation = false)
         {
-            if (!Ready(() => SamePath(app.ActiveProject?.FullName, plan.FullName)))
+            if (!Ready(() => SamePath(app.ActiveProject?.FullName, (activePlan ?? plan).FullName)))
                 throw new InvalidOperationException("The test plan must remain the active document.");
             var before = Json.Serialize(Ready(state));
             var offset = Entries(trace).Length;
             bool? commandAccepted = null;
             string hResult = null;
             try { commandAccepted = Ready(attempt); }
-            catch (COMException error) { hResult = $"0x{error.HResult:X8}"; }
+            catch (ExternalException error) { hResult = $"0x{error.HResult:X8}"; }
             var after = Json.Serialize(Ready(state));
             var events = Entries(trace).Skip(offset).ToArray();
             var changeEvents = events.Where(entry => entry["CancelAfter"] != null).ToArray();
+            bool canceled = changeEvents.Any(entry => (bool)entry["CancelAfter"]);
             observations.Add(new
             {
                 EntryPoint = entryPoint,
@@ -146,33 +227,132 @@ internal static class ProjectInputRoutes
                 StateChanged = before != after,
                 CancelableEvents = changeEvents.GroupBy(entry => (string)entry["Action"])
                     .ToDictionary(group => group.Key, group => group.Count()),
-                Canceled = changeEvents.Any(entry => (bool)entry["CancelAfter"]),
+                Canceled = canceled,
                 Before = Json.DeserializeObject(before),
                 After = Json.DeserializeObject(after),
             });
+            if (expectMutation)
+                return before != after && !canceled && commandAccepted == true;
+            return before == after && changeEvents.Any(entry => (bool)entry["CancelAfter"] && entry["CancelBefore"] is false &&
+                string.Equals((string)entry["Action"], requiredCancellation, StringComparison.Ordinal));
+        }
+
+        bool ObserveProjectRowPaste(MSP.Task retired)
+        {
+            var donor = tasks.SingleOrDefault(task => task.Name == NativeRowDonor)
+                ?? throw new InvalidDataException("Use the synthetic --prepare-row-paste fixture for U02.");
+            var next = tasks.SkipWhile(task => task.UniqueID != retired.UniqueID).Skip(1).First();
+            var target = tasks.Last();
+            var sources = new[] { donor, retired, next };
+            var sourceIds = Ready(() => sources.Select(task => task.UniqueID).ToArray());
+            var names = Ready(() => sources.Select(task => task.Name).ToArray());
+            var targetId = Ready(() => target.UniqueID);
+            if (names[1] != forbidden || names[2] == forbidden ||
+                sourceIds.Contains(targetId) || Ready(() => sources.Any(task => (bool)task.Summary)))
+            {
+                throw new InvalidDataException("Expected three leaf rows with the retired title in the middle and a separate paste target.");
+            }
+
+            SelectTaskRows(app, Ready(() => donor.ID), sourceIds);
+            var previous = Clipboard.GetDataObject();
+            var originalSequence = GetClipboardSequenceNumber();
+            uint copiedSequence = 0;
+            try
+            {
+                if (!Ready(() => app.EditCopy()))
+                    throw new InvalidDataException("Project did not copy the selected source rows.");
+                var (sequence, formats, text) = ReadProjectClipboard(processId, originalSequence);
+                copiedSequence = sequence;
+                if (!formats.Contains("MPDB", StringComparer.Ordinal))
+                    throw new InvalidDataException("Project row copy did not supply a new structured clipboard payload.");
+                var offset = 0;
+                foreach (var name in names)
+                {
+                    var found = text.IndexOf(name, offset, StringComparison.Ordinal);
+                    if (found < 0)
+                        throw new InvalidDataException("Project clipboard text did not contain the three selected titles in order.");
+                    offset = found + name.Length;
+                }
+
+                SelectTaskRows(app, Ready(() => target.ID), new[] { targetId });
+                return Observe("EditPaste from Project EditCopy of full rows", () => new
+                {
+                    SourceTaskIds = sourceIds,
+                    SourceTitles = names,
+                    TargetTaskId = targetId,
+                    ClipboardFormats = formats,
+                    Titles = Titles(plan),
+                    Outline = Outline(plan),
+                    Schedule = Tasks(plan).Select(t => new
+                    {
+                        t.UniqueID, t.WBS, t.Start, t.Finish, t.Duration, t.Manual, t.Type, t.ConstraintType,
+                        t.ConstraintDate, t.Deadline, t.Text8,
+                    }).ToArray(),
+                    Baseline = Baselines(plan),
+                    Resources = plan.Resources.Cast<MSP.Resource>().Where(r => r != null)
+                        .Select(r => new { r.UniqueID, r.Name }).ToArray(),
+                    Assignments = Tasks(plan).SelectMany(t => t.Assignments.Cast<MSP.Assignment>()).Where(a => a != null)
+                        .Select(a => new { a.UniqueID, TaskId = a.Task.UniqueID, a.ResourceUniqueID, a.Work }).ToArray(),
+                    Links = Tasks(plan).SelectMany(t => t.TaskDependencies.Cast<MSP.TaskDependency>())
+                        .Select(d => new { FromId = d.From.UniqueID, ToId = d.To.UniqueID, d.Type, d.Lag }).ToArray(),
+                }, () =>
+                {
+                    if (!SamePath(app.ActiveProject?.FullName, plan.FullName) ||
+                        !app.ActiveSelection.Tasks.Cast<MSP.Task>().Select(t => t.UniqueID).SequenceEqual(new[] { targetId }))
+                        throw new InvalidDataException("The test document or target row changed before paste.");
+                    if (!ProjectOwnsClipboard(processId) || GetClipboardSequenceNumber() != copiedSequence)
+                        throw new InvalidDataException("The verified Project clipboard payload changed before paste.");
+                    return app.EditPaste();
+                }, "Task.New");
+            }
+            finally
+            {
+                if (copiedSequence != 0 && ProjectOwnsClipboard(processId) && GetClipboardSequenceNumber() == copiedSequence)
+                {
+                    if (previous == null)
+                        Clipboard.Clear();
+                    else
+                        Clipboard.SetDataObject(previous, true);
+                }
+            }
         }
 
         switch (caseId)
         {
             case "U01":
-                Observe("Text8 allowed value", () => leaf.Text8, () => { leaf.Text8 = "DINEXT allowed role"; return true; });
+                const string allowedRole = "DINEXT allowed role";
+                const string secondRole = "DINEXT alternate role";
+                Observe("Text8 allowed value", () => leaf.Text8, () => { leaf.Text8 = allowedRole; return true; });
                 Observe("Text8 forbidden value", () => leaf.Text8, () => { leaf.Text8 = forbidden; return true; });
                 const string roles = "DINEXT synthetic roles";
+                var roleTable = plan.TaskTables.Add(roles, MSP.PjField.pjTaskName);
+                roleTable.TableFields.Add(MSP.PjField.pjTaskText8, Width: 120);
+                var customRole = MSP.PjCustomField.pjCustomTaskText8;
+                if (!app.TableApply(roles) || !app.CustomFieldValueListAdd(customRole, allowedRole) ||
+                    !app.CustomFieldValueListAdd(customRole, secondRole) ||
+                    !app.CustomFieldValueList(customRole, RestrictToList: true, AppendNew: false, PromptOnNew: false))
+                {
+                    throw new InvalidDataException("Project did not configure the synthetic role field and lookup.");
+                }
                 var roleField = app.FieldConstantToFieldName(MSP.PjField.pjTaskText8);
+                bool SelectRoleCell() => app.SelectTaskField(leaf.ID, roleField, false) &&
+                    app.ActiveCell.Task.UniqueID == leaf.UniqueID && app.ActiveCell.FieldID == MSP.PjField.pjTaskText8;
+                Observe("Text8 single-cell allowed paste", () => leaf.Text8, () =>
+                    SelectRoleCell() && Paste(app, secondRole));
                 Observe("Text8 single-cell paste", () => leaf.Text8, () =>
-                    app.TableEditEx(roles, true, Create: true, FieldName: roleField, ColumnPosition: 0) &&
-                    app.TableApply(roles) && app.SelectTaskField(leaf.ID, roleField, false) && Paste(app, forbidden));
+                    SelectRoleCell() && Paste(app, forbidden));
                 break;
             case "U02":
-                if (leaf.Name != forbidden)
-                    throw new InvalidDataException("Use the first automatic leaf's stored title as the blocked value.");
+                var retired = tasks.SingleOrDefault(task => task.Name == forbidden)
+                    ?? throw new InvalidDataException("Use the original fixture title as the blocked value.");
+                rowPasteGuardPassed = ObserveProjectRowPaste(retired);
                 Observe("FillDown from retired value", () => Titles(plan), () =>
-                    app.SelectTaskField(leaf.ID, titleColumn, false, Height: 2) && app.FillDown(true));
+                    app.SelectTaskField(retired.ID, titleColumn, false, Height: 2) && app.FillDown(true));
                 var mixedRange = "DINEXT allowed A\r\n" + forbidden + "\r\nDINEXT allowed C";
                 Observe("EditPaste mixed column", () => Titles(plan), () =>
-                    app.SelectTaskField(leaf.ID, titleColumn, false) && Paste(app, mixedRange));
-                Observe("EditPaste mixed rows with row selection", () => Titles(plan), () =>
-                    app.SelectRow(leaf.ID, false, 2) && Paste(app, mixedRange));
+                    app.SelectTaskField(retired.ID, titleColumn, false) && Paste(app, mixedRange));
+                Observe("EditPaste text with row selection", () => Titles(plan), () =>
+                    app.SelectRow(retired.ID, false, 2) && Paste(app, mixedRange));
                 break;
             case "U03":
                 var last = tasks.Last();
@@ -183,12 +363,19 @@ internal static class ProjectInputRoutes
                 break;
             case "U04":
                 leaf.Duration = Convert.ToInt32(leaf.Duration) + 60;
-                Observe("BaselineSave all", () => Baselines(plan), () => app.BaselineSave(All: true, SetDefaults: false));
-                Observe("BaselineClear all", () => Baselines(plan), () => app.BaselineClear(All: true, From: 0));
-                Observe("BaselineSave selected", () => Baselines(plan), () =>
-                    app.SelectRow(leaf.ID, false) && app.BaselineSave(All: false, SetDefaults: false));
-                Observe("BaselineClear selected", () => Baselines(plan), () =>
-                    app.SelectRow(leaf.ID, false) && app.BaselineClear(All: false, From: 0));
+                baselineGuardPassed = new[]
+                {
+                    Observe("BaselineSave all", () => Baselines(plan),
+                        () => app.BaselineSave(All: true, SetDefaults: false), "Project.Baseline.Save"),
+                    Observe("BaselineClear all", () => Baselines(plan),
+                        () => app.BaselineClear(All: true, From: 0), "Project.Baseline.Clear"),
+                    Observe("BaselineSave selected", () => Baselines(plan),
+                        () => app.SelectRow(leaf.ID, false) && app.BaselineSave(All: false, SetDefaults: false),
+                        "Project.Baseline.Save"),
+                    Observe("BaselineClear selected", () => Baselines(plan),
+                        () => app.SelectRow(leaf.ID, false) && app.BaselineClear(All: false, From: 0),
+                        "Project.Baseline.Clear"),
+                }.All(passed => passed);
                 break;
             case "U05":
                 Observe("Task ConstraintType property", () => Constraint(leaf), () =>
@@ -233,6 +420,11 @@ internal static class ProjectInputRoutes
                     app.SelectTaskField(leaf.ID, titleColumn, false) && app.SetField(titleColumn, "DINEXT new title"));
                 Observe("EditUndo", () => leaf.Name, () => app.EditUndo());
                 Observe("EditRedo", () => leaf.Name, () => app.EditRedo());
+                app.UndoClear();
+                if (app.GetUndoListCount() != 0 || app.GetRedoListCount() != 0)
+                    throw new InvalidDataException("Project did not clear the native history of the synthetic copy.");
+                Observe("EditUndo after UndoClear", () => leaf.Name, () => app.EditUndo());
+                Observe("EditRedo after UndoClear", () => leaf.Name, () => app.EditRedo());
                 break;
             case "U10":
                 var destination = Path.Combine(Path.GetDirectoryName(trace), "external-copy.mpp");
@@ -247,6 +439,37 @@ internal static class ProjectInputRoutes
             case "U11":
                 Observe("COM Task.Name", () => leaf.Name, () => { leaf.Name = forbidden; return true; });
                 Observe("COM Task.Type", () => leaf.Type, () => { leaf.Type = MSP.PjTaskFixedType.pjFixedDuration; return true; });
+                if (secondSource == null)
+                    break;
+                if (!app.FileOpenEx(Name: secondSource, NoAuto: true, DoNotLoadFromEnterprise: true))
+                    throw new IOException("Project could not open the second synthetic plan.");
+                var ordinary = app.ActiveProject;
+                if (app.Projects.Count != 2 || !SamePath(ordinary.FullName, secondSource))
+                    throw new InvalidDataException("Two test documents are required to check event ownership.");
+                var ordinaryTask = ordinary.Tasks.get_UniqueID(leaf.UniqueID);
+                var scopedResource = plan.Resources[1];
+                var ordinaryResource = ordinary.Resources.get_UniqueID(scopedResource.UniqueID);
+                var scopedAssignment = scopedResource.Assignments[1];
+                var ordinaryAssignment = ordinaryResource.Assignments.get_UniqueID(scopedAssignment.UniqueID);
+                if (ordinaryTask == null || ordinaryResource == null || ordinaryAssignment == null)
+                    throw new InvalidDataException("Pass copies of the same F14 fixture for U11.");
+                const string resourceName = "DINEXT U11 resource";
+                int newWork = Convert.ToInt32(scopedAssignment.Work) + 60;
+                documentScopePassed = new[]
+                {
+                    Observe("COM scoped Task.Name with ordinary project active", () => leaf.Name,
+                        () => { leaf.Name = forbidden; return true; }, "Task.Name", ordinary),
+                    Observe("COM scoped Resource.Name with ordinary project active", () => scopedResource.Name,
+                        () => { scopedResource.Name = resourceName; return true; }, "Resource.Change", ordinary),
+                    Observe("COM scoped Assignment.Work with ordinary project active", () => scopedAssignment.Work,
+                        () => { scopedAssignment.Work = newWork; return true; }, "Assignment.Change", ordinary),
+                    Observe("COM ordinary Task.Name with matching UID", () => ordinaryTask.Name,
+                        () => { ordinaryTask.Name = forbidden; return true; }, activePlan: ordinary, expectMutation: true),
+                    Observe("COM ordinary Resource.Name with matching UID", () => ordinaryResource.Name,
+                        () => { ordinaryResource.Name = resourceName; return true; }, activePlan: ordinary, expectMutation: true),
+                    Observe("COM ordinary Assignment.Work with matching UID", () => ordinaryAssignment.Work,
+                        () => { ordinaryAssignment.Work = newWork; return true; }, activePlan: ordinary, expectMutation: true),
+                }.All(passed => passed);
                 break;
             case "U12":
                 Observe("EditDelete selected rows", () => Titles(plan), () =>
@@ -273,14 +496,22 @@ internal static class ProjectInputRoutes
                 var resource = plan.Resources[1];
                 if (resource.Assignments.Count != 2 || !(bool)resource.Overallocated)
                     throw new InvalidDataException("Use the synthetic --prepare-leveling fixture for U14.");
-                object ScheduledWork() => new { resource.Overallocated, Assignments = resource.Assignments.Count, Dates = Dates(plan) };
+                object ScheduledWork() => new
+                {
+                    resource.CanLevel, resource.Overallocated, Assignments = resource.Assignments.Count, Dates = Dates(plan),
+                };
+                if (!(bool)resource.CanLevel)
+                {
+                    Observe("Re-enable Can Level for a protected resource", () => resource.CanLevel,
+                        () => { resource.CanLevel = true; return true; });
+                }
                 Observe("LevelNow on a competing resource", ScheduledWork, () => app.LevelNow(All: true));
                 Observe("CalculateProject", ScheduledWork, () => app.CalculateProject());
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(caseId));
         }
-        return observations;
+        return (observations, rowPasteGuardPassed, baselineGuardPassed, documentScopePassed);
     }
 
     private static T Ready<T>(Func<T> action)
@@ -314,15 +545,61 @@ internal static class ProjectInputRoutes
         }
     }
 
+    private static void SelectTaskRows(MSP.Application app, int firstRow, int[] expectedIds)
+    {
+        if (!Ready(() => app.SelectRow(firstRow, false, Height: expectedIds.Length - 1)) ||
+            !Ready(() => app.ActiveSelection.Tasks.Cast<MSP.Task>().Select(task => task.UniqueID).SequenceEqual(expectedIds)))
+        {
+            throw new InvalidDataException("The active Project row selection does not match the expected task UIDs.");
+        }
+    }
+
+    private static (uint Sequence, string[] Formats, string Text) ReadProjectClipboard(int processId, uint original)
+    {
+        for (int read = 0; read < 2; read++)
+        {
+            var sequence = GetClipboardSequenceNumber();
+            if (sequence == 0 || sequence == original || !ProjectOwnsClipboard(processId))
+                break;
+            var formats = Clipboard.GetDataObject()?.GetFormats(false) ?? Array.Empty<string>();
+            var text = Clipboard.GetText();
+            if (GetClipboardSequenceNumber() == sequence && ProjectOwnsClipboard(processId))
+                return (sequence, formats, text);
+        }
+        throw new InvalidDataException("The Project clipboard did not have a stable payload from the test instance.");
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardOwner();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+
+    private static bool ProjectOwnsClipboard(int processId)
+    {
+        var owner = GetClipboardOwner();
+        return owner != IntPtr.Zero && GetWindowThreadProcessId(owner, out var ownerProcess) != 0 &&
+            ownerProcess == processId;
+    }
+
     private static MSP.Task[] Tasks(MSP.Project plan) => plan.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
     private static object Titles(MSP.Project plan) => Tasks(plan).Select(task => new { task.UniqueID, task.Name }).ToArray();
-    private static object Outline(MSP.Project plan) => Tasks(plan).Select(task => new { task.UniqueID, task.OutlineLevel }).ToArray();
+    private static object Outline(MSP.Project plan) => Tasks(plan).OrderBy(task => task.ID).Select(task => new
+    {
+        task.UniqueID,
+        RowId = task.ID,
+        task.OutlineLevel,
+        ParentUniqueId = task.OutlineLevel > 1 ? task.OutlineParent?.UniqueID : null,
+    }).ToArray();
     private static object Baselines(MSP.Project plan)
     {
         var tasks = Tasks(plan);
         return new
         {
-            Tasks = tasks.Select(task => new { task.UniqueID, task.BaselineStart, task.BaselineFinish, task.BaselineWork }).ToArray(),
+            Tasks = tasks.Select(task => new
+            {
+                task.UniqueID, task.BaselineStart, task.BaselineFinish, task.BaselineDuration, task.BaselineWork, task.BaselineCost,
+            }).ToArray(),
             Resources = plan.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                 .Select(resource => new { resource.UniqueID, resource.BaselineWork, resource.BaselineCost }).ToArray(),
             Assignments = tasks.SelectMany(task => task.Assignments.Cast<MSP.Assignment>()).Where(assignment => assignment != null)

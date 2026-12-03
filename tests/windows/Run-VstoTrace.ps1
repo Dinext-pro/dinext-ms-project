@@ -51,16 +51,16 @@ if ($BlockResourceChanges) { $actions += "Resource.Change" }
 if ($BlockResourceChanges -or $BlockResourceBaseline) { $actions += "Resource.Baseline" }
 $routeActions = @{
     U01 = @("Task.Text8")
-    U02 = @("Task.Name")
+    U02 = @("Task.Name", "Task.New", "Resource.New", "Assignment.New")
     U03 = @("Task.Change")
-    U04 = @("Resource.Baseline")
+    U04 = @("Project.Baseline.Save", "Project.Baseline.Clear")
     U05 = @("Task.Change")
     U06 = @("Assignment.Change", "Resource.Change", "Task.Change")
     U07 = @("Task.Change")
     U08 = @("Task.New", "Task.Change", "Resource.New", "Assignment.New")
     U09 = @("Task.Name")
     U10 = @("Project.Save", "Project.SaveAs")
-    U11 = @("Task.Name", "Task.Change")
+    U11 = @("Task.Name", "Task.Change", "Resource.Change", "Assignment.Change")
     U12 = @("Task.Delete", "Task.New")
     U13 = @("Task.Text8", "Task.Change", "Resource.Change")
     U14 = @("Task.Change", "Assignment.Change", "Resource.Change")
@@ -103,8 +103,9 @@ try {
         }
     }
     & $driver @arguments
-    if ($LASTEXITCODE -ne 0) { throw "The native trace smoke test failed with exit code $LASTEXITCODE." }
+    $driverExit = $LASTEXITCODE
     if (!$process.WaitForExit(10000)) { throw "The test instance did not close after the diagnostic." }
+    if ($driverExit -ne 0) { throw "The native trace smoke test failed with exit code $driverExit." }
 } finally {
     foreach ($variable in $environmentNames) {
         [Environment]::SetEnvironmentVariable($variable, $savedEnvironment[$variable], "Process")
