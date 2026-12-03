@@ -10,9 +10,9 @@ public static class ScheduleProbe
     public static bool IsNativeFormat(string format) =>
         Regex.IsMatch(format, @"\AMSProject\.MPP(?:\.\d+)?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    internal static string ReadNativeFormat(dynamic application, string path)
+    internal static string ReadNativeFormat(object application, string path)
     {
-        string format = application.FileFormatID[path];
+        var format = (string)ProjectDispatch.Get(application, "FileFormatID", path);
         if (!IsNativeFormat(format))
             throw new InvalidDataException($"Project opened format '{format}'.");
         return format;

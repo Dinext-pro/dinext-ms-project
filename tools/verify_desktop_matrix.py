@@ -6,13 +6,16 @@ import re
 from itertools import product
 from pathlib import Path
 
-EDITIONS = (2021, 2024)
+EDITIONS = (2019, 2021, 2024)
 INITIAL_START = "2027-03-09T09:00:00"
 EDITED_START = "2027-03-10T09:00:00"
 
 
-def verify(reports: list[dict]) -> list[str]:
-    expected = set(product(EDITIONS, repeat=2))
+def verify(reports: list[dict], *, edition: int | None = None) -> list[str]:
+    if edition is not None and edition not in EDITIONS:
+        return [f"Unsupported Desktop edition: {edition}"]
+    editions = EDITIONS if edition is None else (edition,)
+    expected = set(product(editions, repeat=2))
     seen = set()
     source_hashes: dict[int, str] = {}
     errors = []
@@ -36,6 +39,9 @@ def verify(reports: list[dict]) -> list[str]:
             continue
         pair = (writer["edition"], reader["edition"])
         label = f"{pair[0]} → {pair[1]}"
+        if pair not in expected:
+            errors.append(f"{label}: pair outside the selected matrix")
+            continue
         if pair in seen:
             errors.append(f"Duplicate pair {label}")
         seen.add(pair)
@@ -60,16 +66,20 @@ def verify(reports: list[dict]) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--edition", type=int, choices=EDITIONS, help="Verify just this same-edition pair.")
     parser.add_argument("evidence", nargs="+", type=Path)
     args = parser.parse_args()
     try:
         reports = [json.loads(file.read_text(encoding="utf-8-sig")) for file in args.evidence]
     except (OSError, ValueError) as error:
         parser.exit(2, f"{error}\n")
-    errors = verify(reports)
+    errors = verify(reports, edition=args.edition)
     if errors:
         parser.exit(1, "\n".join(errors) + "\n")
-    print("M01: all four Project Desktop pairs verified")
+    if args.edition is None:
+        print(f"M01: all {len(EDITIONS) ** 2} Project Desktop pairs verified")
+    else:
+        print(f"M01: Project Desktop {args.edition} → {args.edition} verified")
 
 
 if __name__ == "__main__":

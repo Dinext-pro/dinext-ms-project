@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Dinext.Project.DesktopProbe;
 using Xunit;
 
@@ -44,11 +45,7 @@ public sealed class ProbeTests
 
     public sealed class DesktopFormatFixture
     {
-        public FileFormats FileFormatID { get; } = new();
-    }
-
-    public sealed class FileFormats
-    {
+        [IndexerName("FileFormatID")]
         public string this[string path] => path == "opened.mpp" ? "MSProject.MPP" : "MSProject.XML";
     }
 }

@@ -76,17 +76,18 @@ bash tests/bench/run_cypress.sh
 
 Артефакт `m01-windows-probe` из запуска `Dinext validation` при отправке feature-ветки содержит автономные пакеты Windows x64 и x86. Распакуйте пакет для разрядности Project и запустите `Start-M01.cmd`. Для сборки тех же пакетов из репозитория используйте `python tools/package_m01.py TestResults/m01` с Python 3.10+ и .NET SDK 8.
 
-Выполните прогон в лицензированных интерактивных сессиях Windows. Для формирования исходников нужны рабочие места с Project 2021 и 2024. Для чтения используйте отдельные чистые профили без надстройки и доступа к Dinext. Закройте Project перед запуском.
+Выполните прогон в лицензированных интерактивных сессиях Windows. Начните с Project 2019. Проведите применимые проверки на 2019 перед прогонами на 2021 и 2024. На каждой редакции создайте один исходный файл. Для чтения используйте отдельные чистые профили без надстройки и доступа к Dinext. Закройте Project перед запуском.
 
 ```powershell
-dotnet run --project client/Dinext.Project.DesktopProbe -- write 2021 fixture-2021.mpp writer-2021.json
-dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2024 fixture-2021.mpp writer-2021.json pair-2021-2024.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- write 2019 fixture-2019.mpp writer-2019.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2019 fixture-2019.mpp writer-2019.json pair-2019-2019.json
 ```
 
-Повторите для всех четырёх сочетаний версий с отдельными именами результата. Подтвердите редакцию в меню Project «Файл → Учётная запись». Инструмент фиксирует сборку и архитектуру исполняемого файла. Тест редактирует собственную копию, проверяет дату последователя и повторяет проверку после сохранения и открытия. Отметьте, появлялся ли запрос восстановления или конвертации. Храните исходник вместе с отчётом записавшей его станции.
+Пример проверяет пару 2019 → 2019. Для полной матрицы нужны девять пар между 2019, 2021 и 2024 с отдельными именами результатов. Подтвердите редакцию в меню Project «Файл → Учётная запись». Инструмент фиксирует сборку и архитектуру исполняемого файла. Тест редактирует собственную копию, проверяет дату последователя и повторяет проверку после сохранения и открытия. Отметьте, появлялся ли запрос восстановления или конвертации. Храните исходник вместе с отчётом записавшей его станции.
 
 ```sh
-python tools/verify_desktop_matrix.py pair-2021-2021.json pair-2021-2024.json pair-2024-2021.json pair-2024-2024.json
+python tools/verify_desktop_matrix.py --edition 2019 pair-2019-2019.json
+python tools/verify_desktop_matrix.py pair-*.json
 ```
 
 Фактическая совместимость Project, диагностика M02, защита ввода в VSTO и прикладные сценарии ведутся в центральном [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).

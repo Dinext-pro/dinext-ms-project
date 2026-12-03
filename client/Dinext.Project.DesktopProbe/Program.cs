@@ -16,11 +16,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2021 or 2024) ||
+        if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2019 or 2021 or 2024) ||
             !((args[0] == "write" && args.Length == 4) || (args[0] == "verify" && args.Length == 5)))
         {
-            Console.Error.WriteLine("Usage: write <2021|2024> <fixture.mpp> <writer.json>");
-            Console.Error.WriteLine("       verify <2021|2024> <fixture.mpp> <writer.json> <pair.json>");
+            Console.Error.WriteLine("Usage: write <2019|2021|2024> <fixture.mpp> <writer.json>");
+            Console.Error.WriteLine("       verify <2019|2021|2024> <fixture.mpp> <writer.json> <pair.json>");
             return 2;
         }
         if (!OperatingSystem.IsWindows())
@@ -36,7 +36,7 @@ internal static class Program
         }
         catch (Exception error)
         {
-            Console.Error.WriteLine(error.Message);
+            Console.Error.WriteLine(error);
             return 1;
         }
     }

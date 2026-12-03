@@ -76,17 +76,18 @@ Download a draft as JSON to move its mappings to another site. Set the scope and
 
 The `m01-windows-probe` artifact from a feature-branch `Dinext validation` push contains self-contained x64 and x86 Windows packages. Extract the package matching Project's architecture and run `Start-M01.cmd`. Build the same packages with `python tools/package_m01.py TestResults/m01` from a checkout with Python 3.10+ and the .NET 8 SDK.
 
-Run the probe in licensed interactive Windows sessions. Use a Project 2021 station and a Project 2024 station to produce source files. Use separate clean reader profiles without the Dinext add-in or site access. Close Project before running the probe.
+Run the probe in licensed interactive Windows sessions. Start with Project 2019. Run the applicable acceptance tests on 2019 before testing 2021 and 2024. Produce one source file on each edition. Use separate clean reader profiles without the Dinext add-in or site access. Close Project before running the probe.
 
 ```powershell
-dotnet run --project client/Dinext.Project.DesktopProbe -- write 2021 fixture-2021.mpp writer-2021.json
-dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2024 fixture-2021.mpp writer-2021.json pair-2021-2024.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- write 2019 fixture-2019.mpp writer-2019.json
+dotnet run --project client/Dinext.Project.DesktopProbe -- verify 2019 fixture-2019.mpp writer-2019.json pair-2019-2019.json
 ```
 
-Repeat for all four writer/reader pairs with separate output names. Confirm the edition displayed in Project under File → Account. The probe records the build and executable architecture. The reader edits a private copy, verifies the downstream date and repeats the same assertion after saving and reopening. Record whether Project displayed a recovery or conversion prompt. Keep the source and its writer evidence together.
+The commands above check the 2019 → 2019 pair. The full matrix covers all nine writer/reader pairs between 2019, 2021 and 2024 with separate output names. Confirm the edition displayed in Project under File → Account. The probe records the build and executable architecture. The reader edits a private copy, verifies the downstream date and repeats the same assertion after saving and reopening. Record whether Project displayed a recovery or conversion prompt. Keep the source and its writer evidence together.
 
 ```sh
-python tools/verify_desktop_matrix.py pair-2021-2021.json pair-2021-2024.json pair-2024-2021.json pair-2024-2024.json
+python tools/verify_desktop_matrix.py --edition 2019 pair-2019-2019.json
+python tools/verify_desktop_matrix.py pair-*.json
 ```
 
 Actual Project compatibility, M02 format diagnostics, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).

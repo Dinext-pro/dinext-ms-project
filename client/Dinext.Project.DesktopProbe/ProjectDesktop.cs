@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using static Dinext.Project.DesktopProbe.ProjectDispatch;
 
 namespace Dinext.Project.DesktopProbe;
 
@@ -15,7 +16,7 @@ internal sealed class ProjectDesktop : IDisposable
     private const int NoSave = 0;
     private const int FinishToStart = 1;
     private const int DailyException = 1;
-    private readonly dynamic _application;
+    private readonly object _application;
 
     private ProjectDesktop(object application)
     {
@@ -41,7 +42,7 @@ internal sealed class ProjectDesktop : IDisposable
         var desktop = new ProjectDesktop(Activator.CreateInstance(type)!);
         try
         {
-            desktop._application.Visible = true;
+            Set(desktop._application, "Visible", true);
             return desktop;
         }
         catch
@@ -72,7 +73,7 @@ internal sealed class ProjectDesktop : IDisposable
                 Machine.Arm64 => "arm64",
                 _ => throw new InvalidOperationException("Unsupported WINPROJ architecture."),
             };
-            return new DesktopVersion(edition, Convert.ToString((object)_application.Version, CultureInfo.InvariantCulture)!,
+            return new DesktopVersion(edition, Convert.ToString(Get(_application, "Version"), CultureInfo.InvariantCulture)!,
                 build, architecture);
         }
         finally
@@ -83,96 +84,106 @@ internal sealed class ProjectDesktop : IDisposable
 
     public void Create(string path)
     {
-        Confirm((bool)_application.FileNew(), "Create");
-        dynamic project = _application.ActiveProject;
-        project.ScheduleFromStart = true;
-        project.ProjectStart = new DateTime(2027, 3, 5, 9, 0, 0);
-        Confirm((bool)_application.OptionsCalendar(
-            StartTime: TimeOfDay(9), FinishTime: TimeOfDay(18), HoursPerDay: 8.0, HoursPerWeek: 40.0,
-            SetDefaults: false), "Set project options");
+        Confirm(Call(_application, "FileNew"), "Create");
+        var project = Get(_application, "ActiveProject");
+        Set(project, "ScheduleFromStart", true);
+        Set(project, "ProjectStart", new DateTime(2027, 3, 5, 9, 0, 0));
+        Confirm(CallNamed(_application, "OptionsCalendar", [TimeOfDay(9), TimeOfDay(18), 8.0, 40.0, false],
+            ["StartTime", "FinishTime", "HoursPerDay", "HoursPerWeek", "SetDefaults"]), "Set project options");
 
-        dynamic calendar = project.Calendar;
-        calendar.WeekDays[1].Working = false;
-        calendar.WeekDays[7].Working = false;
+        var calendar = Get(project, "Calendar");
+        var weekdays = Get(calendar, "WeekDays");
+        Set(Get(weekdays, "Item", 1), "Working", false);
+        Set(Get(weekdays, "Item", 7), "Working", false);
         for (int day = 2; day <= 6; day++)
         {
-            dynamic weekday = calendar.WeekDays[day];
-            weekday.Working = true;
-            weekday.Shift1.Start = TimeOfDay(9);
-            weekday.Shift1.Finish = TimeOfDay(13);
-            weekday.Shift2.Start = TimeOfDay(14);
-            weekday.Shift2.Finish = TimeOfDay(18);
+            var weekday = Get(weekdays, "Item", day);
+            Set(weekday, "Working", true);
+            var morning = Get(weekday, "Shift1");
+            Set(morning, "Start", TimeOfDay(9));
+            Set(morning, "Finish", TimeOfDay(13));
+            var afternoon = Get(weekday, "Shift2");
+            Set(afternoon, "Start", TimeOfDay(14));
+            Set(afternoon, "Finish", TimeOfDay(18));
         }
         var holiday = new DateTime(2027, 3, 8);
-        calendar.Exceptions.Add(DailyException, holiday, holiday, 1, "Probe holiday");
+        Call(Get(calendar, "Exceptions"), "Add", DailyException, holiday, holiday, 1, "Probe holiday");
 
-        dynamic before = project.Tasks.Add(PredecessorName);
-        dynamic after = project.Tasks.Add(SuccessorName);
-        before.Manual = false;
-        after.Manual = false;
-        before.Duration = ScheduleProbe.InitialDuration;
-        after.Duration = ScheduleProbe.InitialDuration;
-        after.TaskDependencies.Add(before, FinishToStart, 0);
-        dynamic resource = project.Resources.Add("Probe resource");
-        before.Assignments.Add(before.Id, resource.Id, 1.0);
+        var tasks = Get(project, "Tasks");
+        var before = Call(tasks, "Add", PredecessorName)!;
+        var after = Call(tasks, "Add", SuccessorName)!;
+        Set(before, "Manual", false);
+        Set(after, "Manual", false);
+        Set(before, "Duration", ScheduleProbe.InitialDuration);
+        Set(after, "Duration", ScheduleProbe.InitialDuration);
+        Call(Get(after, "TaskDependencies"), "Add", before, FinishToStart, 0);
+        var resource = Call(Get(project, "Resources"), "Add", "Probe resource")!;
+        Call(Get(before, "Assignments"), "Add", Get(before, "ID"), Get(resource, "ID"), 1.0);
 
         Recalculate();
         CheckSchedule(afterEdit: false);
-        Confirm((bool)_application.FileSaveAs(Name: path, Format: NativeMpp, FormatID: "MSProject.mpp"), "Write MPP");
+        Confirm(CallNamed(_application, "FileSaveAs", [path, NativeMpp, "MSProject.mpp"],
+            ["Name", "Format", "FormatID"]), "Write MPP");
     }
 
     public string Open(string path)
     {
-        Confirm((bool)_application.FileOpenEx(Name: path, ReadOnly: false), "Open MPP");
+        Confirm(Call(_application, "FileOpenEx", path, false), "Open MPP");
         return ScheduleProbe.ReadNativeFormat(_application, path);
     }
 
-    public void Close() => Confirm((bool)_application.FileCloseEx(Save: NoSave), "Close");
+    public void Close() => Confirm(Call(_application, "FileCloseEx", NoSave), "Close");
 
-    public void Recalculate() => Confirm((bool)_application.CalculateProject(), "Recalculate");
+    public void Recalculate() => Confirm(Call(_application, "CalculateProject"), "Recalculate");
 
     public void ExtendAndSave()
     {
-        _application.ActiveProject.Tasks[1].Duration = ScheduleProbe.EditedDuration;
+        var project = Get(_application, "ActiveProject");
+        Set(Get(Get(project, "Tasks"), "Item", 1), "Duration", ScheduleProbe.EditedDuration);
         Recalculate();
         CheckSchedule(afterEdit: true);
-        Confirm((bool)_application.FileSave(), "Save");
+        Confirm(Call(_application, "FileSave"), "Save");
     }
 
     public (DateTime Start, int Duration) CheckSchedule(bool afterEdit)
     {
-        dynamic project = _application.ActiveProject;
-        dynamic before = project.Tasks[1];
-        dynamic after = project.Tasks[2];
-        if (project.Tasks.Count != 2 || before.Name != PredecessorName || after.Name != SuccessorName ||
-            before.Manual || after.Manual || before.Assignments.Count != 1 || after.TaskDependencies.Count != 1 ||
-            after.TaskDependencies[1].Type != FinishToStart || project.Calendar.Exceptions.Count != 1)
+        var project = Get(_application, "ActiveProject");
+        var tasks = Get(project, "Tasks");
+        var before = Get(tasks, "Item", 1);
+        var after = Get(tasks, "Item", 2);
+        var dependencies = Get(after, "TaskDependencies");
+        if ((int)Get(tasks, "Count") != 2 ||
+            !Equals(Get(before, "Name"), PredecessorName) || !Equals(Get(after, "Name"), SuccessorName) ||
+            (bool)Get(before, "Manual") || (bool)Get(after, "Manual") ||
+            (int)Get(Get(before, "Assignments"), "Count") != 1 || (int)Get(dependencies, "Count") != 1 ||
+            (int)Get(Get(dependencies, "Item", 1), "Type") != FinishToStart ||
+            (int)Get(Get(Get(project, "Calendar"), "Exceptions"), "Count") != 1)
         {
             throw new InvalidDataException("The fixture tasks, assignment, dependency or calendar exception changed.");
         }
-        DateTime start = Convert.ToDateTime((object)after.Start, CultureInfo.CurrentCulture);
-        int duration = Convert.ToInt32((object)before.Duration, CultureInfo.InvariantCulture);
+        DateTime start = Convert.ToDateTime(Get(after, "Start"), CultureInfo.CurrentCulture);
+        int duration = Convert.ToInt32(Get(before, "Duration"), CultureInfo.InvariantCulture);
         ScheduleProbe.Check(start, duration, afterEdit);
         return (start, duration);
     }
 
-    private static DateTime TimeOfDay(int hour) => new(1899, 12, 30, hour, 0, 0);
+    private static string TimeOfDay(int hour) => new TimeOnly(hour, 0).ToString("t", CultureInfo.CurrentCulture);
 
-    private static void Confirm(bool success, string operation)
+    private static void Confirm(object? result, string operation)
     {
-        if (!success) throw new InvalidOperationException($"{operation} did not complete in Project.");
+        if (result is not true) throw new InvalidOperationException($"{operation} did not complete in Project.");
     }
 
     public void Dispose()
     {
         try
         {
-            _application.FileCloseAllEx(Save: NoSave);
+            Call(_application, "FileCloseAllEx", NoSave);
         }
         finally
         {
-            try { _application.Quit(NoSave); }
-            finally { Marshal.FinalReleaseComObject((object)_application); }
+            try { Call(_application, "Quit", NoSave); }
+            finally { Marshal.FinalReleaseComObject(_application); }
         }
     }
 }
