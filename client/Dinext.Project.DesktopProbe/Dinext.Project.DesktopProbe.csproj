@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Dinext.Project.Tests" />
+    <PackageReference Include="OpenMcdf" Version="3.4.0" />
   </ItemGroup>
 </Project>

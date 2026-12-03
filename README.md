@@ -90,7 +90,13 @@ python tools/verify_desktop_matrix.py --edition 2019 pair-2019-2019.json
 python tools/verify_desktop_matrix.py pair-*.json
 ```
 
-Actual Project compatibility, M02 format diagnostics, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
+### Read-only MPP inspection M02
+
+Run `Dinext.Project.DesktopProbe.exe inspect 2019 source.mpp inspection.json` in the interactive Project session. The probe identifies a renamed format, damaged container, unsupported MPP format or password protection before asking Project to open the file. Exit code 3 means the probe rejected the source. The report records the reason.
+
+For a candidate, the probe opens a read-only temporary copy with automatic calculation disabled and records task dates before and after an explicit calculation. The local JSON report leaves the authoring edition undetermined and asks for compatibility review.
+
+Project compatibility, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
 
 ### Dinext development rules
 

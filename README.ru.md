@@ -90,7 +90,13 @@ python tools/verify_desktop_matrix.py --edition 2019 pair-2019-2019.json
 python tools/verify_desktop_matrix.py pair-*.json
 ```
 
-Фактическая совместимость Project, диагностика M02, защита ввода в VSTO и прикладные сценарии ведутся в центральном [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
+### Проверка входного MPP по M02
+
+Запустите `Dinext.Project.DesktopProbe.exe inspect 2019 source.mpp inspection.json` в интерактивной сессии Project. До открытия инструмент определяет подмену формата, повреждение контейнера, неподдерживаемый формат MPP или защиту паролем. Код выхода 3 означает, что файл отклонён. Причина записана в отчёте.
+
+Подходящий файл инструмент открывает во временной копии только для чтения и с отключённым автоматическим расчётом. Локальный JSON-отчёт сохраняет даты задач при открытии и после явного пересчёта, указывает неопределённую редакцию автора и требует проверки совместимости.
+
+Совместимость Project, защита ввода в VSTO и прикладные сценарии ведутся в центральном [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
 
 ### Правила разработки Dinext
 

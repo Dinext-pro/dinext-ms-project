@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -17,10 +19,11 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2019 or 2021 or 2024) ||
-            !((args[0] == "write" && args.Length == 4) || (args[0] == "verify" && args.Length == 5)))
+            !((args[0] is "write" or "inspect" && args.Length == 4) || (args[0] == "verify" && args.Length == 5)))
         {
             Console.Error.WriteLine("Usage: write <2019|2021|2024> <fixture.mpp> <writer.json>");
             Console.Error.WriteLine("       verify <2019|2021|2024> <fixture.mpp> <writer.json> <pair.json>");
+            Console.Error.WriteLine("       inspect <2019|2021|2024> <source.mpp> <inspection.json>");
             return 2;
         }
         if (!OperatingSystem.IsWindows())
@@ -31,8 +34,7 @@ internal static class Program
 
         try
         {
-            Run(args, edition);
-            return 0;
+            return Run(args, edition);
         }
         catch (Exception error)
         {
@@ -42,14 +44,16 @@ internal static class Program
     }
 
     [SupportedOSPlatform("windows")]
-    private static void Run(string[] args, int edition)
+    private static int Run(string[] args, int edition)
     {
         var mpp = Path.GetFullPath(args[2]);
         var writerReport = Path.GetFullPath(args[3]);
         if (!string.Equals(Path.GetExtension(mpp), ".mpp", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Provide an .mpp path.");
         if (!string.Equals(Path.GetExtension(writerReport), ".json", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Provide a .json path for writer evidence.");
+            throw new ArgumentException("Provide a .json report path.");
+        if (args[0] == "inspect")
+            return Inspect(mpp, writerReport, edition);
         if (args[0] == "write")
         {
             RequireNew(mpp);
@@ -62,7 +66,7 @@ internal static class Program
             }
             ConfirmObservation($"Confirm the Project {edition} edition shown under File → Account on this station [y/N].");
             Save(writerReport, new WriterReport(1, writer with { EditionConfirmed = true }, Digest(mpp)));
-            return;
+            return 0;
         }
 
         var result = Path.GetFullPath(args[4]);
@@ -105,6 +109,54 @@ internal static class Program
                 CleanDesktopConfirmed = true,
                 NoRecoveryOrConversionConfirmed = true,
             });
+        }
+        finally
+        {
+            scratch.Delete(recursive: true);
+        }
+        return 0;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static int Inspect(string source, string result, int edition)
+    {
+        RequireNew(result);
+        var scratch = Directory.CreateTempSubdirectory("dinext-mpp-inspect-");
+        try
+        {
+            var copy = Path.Combine(scratch.FullName, "inspection.mpp");
+            File.Copy(source, copy);
+            MppInput input;
+            using (var file = File.OpenRead(copy))
+                input = MppFileInspector.Inspect(file);
+            var sourceSha256 = Digest(copy);
+            if (input.Status != "candidate")
+            {
+                Save(result, new { input.Status, input.Format, SourceSha256 = sourceSha256 });
+                return 3;
+            }
+
+            using var desktop = ProjectDesktop.Start();
+            var reader = desktop.Version(edition);
+            try
+            {
+                var (onOpen, recalculated) = desktop.InspectDates(copy);
+                Save(result, new
+                {
+                    Status = "compatibility_review_required", input.Format, SourceSha256 = sourceSha256,
+                    AuthorVersion = (string?)null, Reader = reader, OnOpen = onOpen, Recalculated = recalculated,
+                });
+                return 0;
+            }
+            catch (TargetInvocationException error) when (error.InnerException is COMException comError)
+            {
+                Save(result, new
+                {
+                    Status = "desktop_open_failed", input.Format, SourceSha256 = sourceSha256,
+                    Reader = reader, HResult = $"0x{comError.HResult:X8}",
+                });
+                return 3;
+            }
         }
         finally
         {

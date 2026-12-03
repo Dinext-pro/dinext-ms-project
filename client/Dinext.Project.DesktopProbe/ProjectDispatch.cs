@@ -7,8 +7,11 @@ internal static class ProjectDispatch
 {
     // Some Project installations expose IDispatch without the type information required by dynamic.
     public static object Get(object target, string name, params object[] arguments) =>
-        target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, arguments)
+        GetNullable(target, name, arguments)
         ?? throw new InvalidOperationException($"Project did not return {name}.");
+
+    public static object? GetNullable(object target, string name, params object[] arguments) =>
+        target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, arguments);
 
     public static void Set(object target, string name, object value) =>
         target.GetType().InvokeMember(name, BindingFlags.SetProperty, null, target, [value]);

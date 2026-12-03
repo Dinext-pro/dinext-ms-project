@@ -7,6 +7,8 @@ using static Dinext.Project.DesktopProbe.ProjectDispatch;
 
 namespace Dinext.Project.DesktopProbe;
 
+internal sealed record TaskDates(int UniqueId, DateTime? Start, DateTime? Finish);
+
 [SupportedOSPlatform("windows")]
 internal sealed class ProjectDesktop : IDisposable
 {
@@ -14,6 +16,7 @@ internal sealed class ProjectDesktop : IDisposable
     private const string SuccessorName = "Проверка";
     private const int NativeMpp = 0;
     private const int NoSave = 0;
+    private const int ManualCalculation = 0;
     private const int FinishToStart = 1;
     private const int DailyException = 1;
     private readonly object _application;
@@ -132,6 +135,56 @@ internal sealed class ProjectDesktop : IDisposable
         return ScheduleProbe.ReadNativeFormat(_application, path);
     }
 
+    public (TaskDates[] OnOpen, TaskDates[] Recalculated) InspectDates(string copyPath)
+    {
+        var calculationMode = Get(_application, "Calculation");
+        Set(_application, "Calculation", ManualCalculation);
+        try
+        {
+            Confirm(CallNamed(_application, "FileOpenEx", [copyPath, true, true, true],
+                ["Name", "ReadOnly", "NoAuto", "DoNotLoadFromEnterprise"]), "Open read-only MPP");
+            try
+            {
+                ScheduleProbe.ReadNativeFormat(_application, copyPath);
+                var onOpen = ReadTaskDates();
+                Recalculate();
+                return (onOpen, ReadTaskDates());
+            }
+            finally
+            {
+                Close();
+            }
+        }
+        finally
+        {
+            Set(_application, "Calculation", calculationMode);
+        }
+    }
+
+    private TaskDates[] ReadTaskDates()
+    {
+        var tasks = Get(Get(_application, "ActiveProject"), "Tasks");
+        var count = (int)Get(tasks, "Count");
+        var dates = new List<TaskDates>(count);
+        for (var index = 1; index <= count; index++)
+        {
+            if (GetNullable(tasks, "Item", index) is { } task)
+            {
+                dates.Add(new TaskDates((int)Get(task, "UniqueID"),
+                    ReadDate(GetNullable(task, "Start")), ReadDate(GetNullable(task, "Finish"))));
+            }
+        }
+        return dates.ToArray();
+    }
+
+    private static DateTime? ReadDate(object? value)
+    {
+        if (value is DateTime date)
+            return date;
+        return value is string text && DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out date)
+            ? date : null;
+    }
+
     public void Close() => Confirm(Call(_application, "FileCloseEx", NoSave), "Close");
 
     public void Recalculate() => Confirm(Call(_application, "CalculateProject"), "Recalculate");
@@ -176,14 +229,7 @@ internal sealed class ProjectDesktop : IDisposable
 
     public void Dispose()
     {
-        try
-        {
-            Call(_application, "FileCloseAllEx", NoSave);
-        }
-        finally
-        {
-            try { Call(_application, "Quit", NoSave); }
-            finally { Marshal.FinalReleaseComObject(_application); }
-        }
+        try { Call(_application, "Quit", NoSave); }
+        finally { Marshal.FinalReleaseComObject(_application); }
     }
 }
