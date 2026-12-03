@@ -3,13 +3,14 @@
 import json
 import re
 from dataclasses import asdict
+from typing import TypedDict
 from uuid import uuid4
 
 import frappe
 
-from dinext_msproject import profiles
+from dinext_msproject import profiles, rules
 from dinext_msproject.exchange import ExchangeError, _digest, _identifier, _uuid
-from dinext_msproject.frappe_profile_fields import task_fields
+from dinext_msproject.frappe_profile_fields import catalog_code_fields, catalog_snapshot, sample_checks, task_fields
 from dinext_msproject.frappe_store import FrappeExchangeStore
 from dinext_msproject.profile_document import save_profile_document
 
@@ -19,6 +20,17 @@ ACTIVATION = "MS Project Profile Activation"
 EDITOR = "MS Project Profile Editor"
 PUBLISHER = "MS Project Profile Publisher"
 _PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+class EffectiveProfileResponse(TypedDict):
+    projectId: str
+    profileId: str
+    profileVersion: int
+    templateVersion: int
+    profileHash: str
+    rulesVersion: str
+    profile: dict
+    catalogs: dict[str, rules.CatalogSnapshot]
 
 
 def authorize(*allowed: str) -> set[str]:
@@ -33,10 +45,15 @@ def authorize(*allowed: str) -> set[str]:
 def catalog() -> dict:
     roles = authorize(EDITOR, PUBLISHER)
     meta = frappe.get_meta("Task")
+    fields = task_fields()
+    linked = sorted({field.link_to for field in fields.values() if field.link_to})
     return {
         "templates": [{"id": purpose, "version": 1} for purpose in profiles.TEMPLATES],
         "fields": [{"name": name, "label": meta.get_label(name), **asdict(field)}
-                   for name, field in task_fields().items()],
+                   for name, field in fields.items()],
+        "catalogSources": [{"doctype": doctype, "codeFields": code_fields}
+                           for doctype in linked if (code_fields := catalog_code_fields(doctype))],
+        "ruleOperators": [{"id": operator, "version": 1} for operator in rules.RULE_CATALOG],
         "columns": profiles.project_columns(),
         "canEdit": EDITOR in roles,
         "canPublish": PUBLISHER in roles,
@@ -118,8 +135,11 @@ def save_draft(profile_id: str, draft: dict | str, expected_draft_revision: str 
             draft = json.loads(draft)
         except (ValueError, RecursionError) as error:
             raise ExchangeError("invalid_draft", 422) from error
-    if not isinstance(draft, dict) or set(draft) != {"label", "projectType", "isDefault", "profile"}:
+    fields = {"label", "projectType", "isDefault", "profile"}
+    if not isinstance(draft, dict) or not fields <= draft.keys() or draft.keys() - (fields | {"catalogBindings"}):
         raise ExchangeError("invalid_draft", 422)
+    if not profiles.valid_catalog_bindings(draft.get("catalogBindings", {})):
+        raise ExchangeError("invalid_catalog_bindings", 422)
     _identifier(draft["label"], "invalid_label")
     draft = {**draft, "projectType": _project_type_name(draft["projectType"])}
     if type(draft["isDefault"]) is not bool:
@@ -156,19 +176,29 @@ def _default_key(purpose: str, project_type: str | None) -> str:
     return _digest(["default", purpose, project_type])
 
 
-def _effective(profile: dict, fields: dict[str, profiles.TaskField]) -> profiles.ProfilePreview:
-    report = profiles.preview(profile, fields.get)
-    if not report["issues"]:
-        report["issues"] = [{"key": item["key"], "code": "unbound_catalog"}
-                            for item in profile["mappings"] if "transform" in item]
-        if report["issues"]:
+def _effective(payload: dict, fields: dict[str, profiles.TaskField]) -> tuple[
+    profiles.ProfilePreview, dict[str, rules.CatalogSnapshot]
+]:
+    profile = payload["profile"]
+    bindings = payload.get("catalogBindings", {})
+    report = profiles.preview(profile, fields.get, catalog_bindings=bindings)
+    snapshots = {}
+    if report["issues"]:
+        return report, snapshots
+    by_source = {}
+    for alias, binding in profiles.used_catalog_bindings(profile, bindings).items():
+        source = (binding["doctype"], binding["codeField"])
+        try:
+            if source not in by_source:
+                by_source[source] = catalog_snapshot(binding)
+            snapshots[alias] = by_source[source]
+        except ExchangeError as error:
+            report["issues"].append({"key": alias, "code": error.code})
             report["profileHash"] = None
-    return report
+    return report, snapshots
 
 
-def _mapping_changes(before: dict, after: dict) -> list[dict]:
-    old = {item["key"]: item for item in before.get("mappings", [])}
-    new = {item["key"]: item for item in after["mappings"]}
+def _changes(old: dict, new: dict) -> list[dict]:
     return [{"key": key, "before": old.get(key), "after": new.get(key)}
             for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key)]
 
@@ -195,23 +225,36 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
     _project_type_name(payload["projectType"])
     active = json.loads(_version(row.name, row.active_version, lock=lock).payload_json) if row.active_version else None
     fields = task_fields()
-    report = _effective(payload["profile"], fields)
+    profile = payload["profile"]
+    report, snapshots = _effective(payload, fields)
     key = _default_key(row.purpose, payload["projectType"])
     if payload["isDefault"] and frappe.db.get_value(PROFILE, {"default_key": key}) not in (None, row.name):
         report["issues"].append({"key": "", "code": "default_exists"})
         report["profileHash"] = None
     sample = _sample(sample_project_id, lock=lock)
+    if sample is not None and not report["issues"] and (snapshots or profile.get("rules")):
+        sample["catalogAndRuleChecks"] = sample_checks(sample["projectId"], profile, fields, snapshots)
     active_revision = row.active_revision or None
+    catalog_versions = {key: snapshot["version"] for key, snapshot in snapshots.items()}
     token = None
     if not report["issues"]:
         relevant_fields = {item["source"]["field"] for item in payload["profile"]["mappings"]}
-        token = _digest([
+        inputs = [
             row.name, row.draft_revision if rollback_version is None else rollback_version,
             active_revision, payload, sample, {name: asdict(fields[name]) for name in relevant_fields},
-        ])
+        ]
+        if catalog_versions:
+            inputs.append(catalog_versions)
+        token = _digest(inputs)
+    previous_profile = active["profile"] if active else {}
     return {
         **report, "previewToken": token, "activeRevision": active_revision, "activeVersion": row.active_version or None,
-        "changes": _mapping_changes(active["profile"] if active else {}, payload["profile"]),
+        "changes": _changes({item["key"]: item for item in previous_profile.get("mappings", [])},
+                            {item["key"]: item for item in profile["mappings"]}),
+        "ruleChanges": _changes({item["id"]: item for item in previous_profile.get("rules", [])},
+                                {item["id"]: item for item in profile.get("rules", [])}),
+        "catalogChanges": _changes((active or {}).get("catalogBindings", {}), payload.get("catalogBindings", {})),
+        "catalogVersions": catalog_versions,
         "previousScope": _scope(active) if active else None, "scope": _scope(payload), "sample": sample,
     }
 
@@ -280,7 +323,7 @@ def activate(profile_id: str, request_id: str, preview_token: str, expected_acti
     return result
 
 
-def resolve(project_id: str, purpose: str, profile_id: str | None) -> dict:
+def resolve(project_id: str, purpose: str, profile_id: str | None, *, lock: bool = False) -> EffectiveProfileResponse:
     project = FrappeExchangeStore().read_project(project_id)
     if purpose not in profiles.TEMPLATES:
         raise ExchangeError("unsupported_template", 422)
@@ -290,19 +333,20 @@ def resolve(project_id: str, purpose: str, profile_id: str | None) -> dict:
         filters["name"] = _validate_id(profile_id)
     else:
         filters["default_key"] = _default_key(purpose, project_type)
-    selected = frappe.db.get_value(PROFILE, filters, ["name", "active_version"], as_dict=True)
+    selected = frappe.db.get_value(PROFILE, filters, ["name", "active_version"], as_dict=True, for_update=lock)
     if not selected and profile_id is None and project_type is not None:
         filters["default_key"] = _default_key(purpose, None)
-        selected = frappe.db.get_value(PROFILE, filters, ["name", "active_version"], as_dict=True)
+        selected = frappe.db.get_value(PROFILE, filters, ["name", "active_version"], as_dict=True, for_update=lock)
     if not selected:
         raise ExchangeError("profile_not_available", 404)
-    record = _version(selected.name, selected.active_version)
+    record = _version(selected.name, selected.active_version, lock=lock)
     payload = json.loads(record.payload_json)
     if payload["projectType"] not in (None, project_type):
         raise ExchangeError("profile_not_available", 404)
     profile = payload["profile"]
-    report = _effective(profile, task_fields())
+    report, snapshots = _effective(payload, task_fields())
     if report["profileHash"] != record.profile_hash:
         raise ExchangeError("profile_incompatible", 409)
     return {**_pin(selected.name, selected.active_version, profile, record.profile_hash),
-            "projectId": project.name, "profile": profile}
+            "projectId": project.name, "profile": profile, "catalogs": snapshots,
+            "rulesVersion": rules.rules_version(profile.get("rules", []))}

@@ -3,23 +3,43 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
   const detail = $('<div class="mt-4">').appendTo(page.main);
   const diagnostics = {
     active_profile_changed: __('The active profile changed. Preview again.'),
+    catalog_ambiguous: __('Catalog codes must identify a single record.'),
+    catalog_binding_unavailable: __('Select a readable catalog and a unique code field.'),
+    catalog_source_mismatch: __('Select the DocType linked by the Dinext field.'),
+    catalog_too_large: __('The catalog exceeds the supported snapshot size.'),
     default_exists: __('This scope already has a default profile.'),
     draft_changed: __('The draft changed. Reopen it to see the current values.'),
     field_type_mismatch: __('The Dinext field and Project column have different types.'),
     invalid_direction: __('This direction is unavailable for the selected template.'),
+    invalid_catalog_bindings: __('Enter unique catalog aliases in the form catalog.name.'),
+    invalid_catalog_value: __('The catalog has an invalid identifier or code.'),
     invalid_mapping: __('Enter a logical key in the form task.fieldName and select the mapping direction.'),
     invalid_profile_id: __('Use up to 64 lowercase letters, digits, hyphens, or underscores for the profile ID.'),
+    invalid_rule: __('Enter a rule ID, logical field, operator, and severity.'),
+    invalid_rule_parameters: __('Enter the supported parameters for this rule.'),
+    invalid_rule_value: __('The rule parameter and its mapped field must have matching types.'),
+    invalid_step: __('Value does not match the configured step.'),
+    invalid_rules: __('The profile has too many rules.'),
+    duplicate_rule: __('Each rule ID must be unique.'),
     invalid_source: __('Select a Dinext field.'),
     invalid_target: __('Select a Project column.'),
     preview_changed: __('The draft or sample changed. Preview again.'),
     private_source: __('This field cannot be included in a contractor profile.'),
+    outside_range: __('Value is outside the configured range.'),
     profile_busy: __('Another request is updating profiles. Retry this action.'),
     read_only_source: __('This Dinext field is read only.'),
+    required: __('The rule requires a value.'),
+    rule_context_missing: __('Values needed to evaluate the rule are unavailable.'),
+    sample_fields_unavailable: __('The sample project fields are unavailable.'),
     target_conflict: __('A logical key or mapping destination occurs more than once.'),
     unbound_catalog: __('The catalog alias has no available binding.'),
+    unknown_catalog_value: __('The catalog has no matching code.'),
     unknown_source: __('Select a readable field on this site.'),
+    unknown_rule_field: __('Select a logical key from the field mappings.'),
+    unsupported_rule: __('The rule operator or version is unsupported.'),
     unsupported_transform: __('The selected transform is unsupported.'),
     unverified_external_transform: __('This lookup is unavailable for contractor profiles.'),
+    value_not_allowed: __('Value is outside the allowed list.'),
   };
   const purposeLabels = {
     'managed-plan': __('Managed plan'),
@@ -51,6 +71,23 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
 
   const catalog = await call('catalog');
   if (!catalog) return;
+  const operatorLabels = {
+    requiredWhen: __('Required when'),
+    range: __('Numeric range'),
+    step: __('Numeric step'),
+    oneOf: __('Allowed values'),
+    requiresOnline: __('Requires an online check'),
+  };
+  const bindingValue = (doctype, codeField) => encodeURIComponent(JSON.stringify([doctype, codeField]));
+  const bindingSources = new Map();
+  for (const source of catalog.catalogSources || []) {
+    for (const codeField of source.codeFields) {
+      bindingSources.set(bindingValue(source.doctype, codeField), {doctype: source.doctype, codeField});
+    }
+  }
+  const sourcesAsOptions = bindings => ['', ...Array.from(bindings, ([value, {doctype, codeField}]) => ({
+    value, label: frappe.utils.escape_html(`${__(doctype)} · ${codeField}`),
+  }))];
   const selection = page.add_field({fieldtype: 'Select', fieldname: 'profile', label: __('Profile')});
   const sample = page.add_field({fieldtype: 'Link', fieldname: 'sample_project', label: __('Sample project'), options: 'Project'});
   selection.$input.on('change', () => show(selection.get_value()));
@@ -115,6 +152,13 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
     for (const row of data) {
       if (!sources.some(field => field.value === row.source)) sources.push({value: row.source, label: row.source});
     }
+    const localSources = new Map(bindingSources);
+    const localBindings = Object.entries(state?.catalogBindings || {}).map(([alias, binding]) => {
+      const source = bindingValue(binding.doctype, binding.codeField);
+      localSources.set(source, binding);
+      return {alias, source};
+    });
+    const ruleRows = (config?.rules || []).map(rule => ({...rule, parameters: JSON.stringify(rule.parameters)}));
     const dialog = new frappe.ui.Dialog({
       title: state ? __('Edit draft') : __('New profile'),
       size: 'extra-large',
@@ -136,21 +180,62 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
             {fieldname: 'direction', fieldtype: 'Select', label: __('Direction'), options: directions, default: 'both', in_list_view: 1, columns: 2},
             {fieldname: 'catalog', fieldtype: 'Data', label: __('Catalog alias'), in_list_view: 1, columns: 2},
           ]},
+        {fieldname: 'catalog_settings', fieldtype: 'Section Break', label: __('Catalog bindings and rules'), collapsible: 1},
+        {fieldname: 'catalog_bindings', fieldtype: 'Table', label: __('Catalog bindings'), in_place_edit: true,
+          data: localBindings, fields: [
+            {fieldname: 'alias', fieldtype: 'Data', label: __('Catalog alias'), in_list_view: 1, columns: 4},
+            {fieldname: 'source', fieldtype: 'Select', label: __('DocType and code field'),
+              options: sourcesAsOptions(localSources), in_list_view: 1, columns: 6},
+          ]},
+        {fieldname: 'rules', fieldtype: 'Table', label: __('Profile rules'), in_place_edit: true,
+          data: ruleRows, fields: [
+            {fieldname: 'id', fieldtype: 'Data', label: __('Rule ID'), in_list_view: 1, columns: 2},
+            {fieldname: 'field', fieldtype: 'Data', label: __('Logical key'), in_list_view: 1, columns: 2},
+            {fieldname: 'operator', fieldtype: 'Select', label: __('Operator'), in_list_view: 1, columns: 2,
+              options: ['', ...(catalog.ruleOperators || []).map(operator => ({
+                value: operator.id, label: operatorLabels[operator.id] || operator.id,
+              }))]},
+            {fieldname: 'severity', fieldtype: 'Select', label: __('Severity'), in_list_view: 1, columns: 2,
+              options: [{value: 'block', label: __('Block')}, {value: 'warning', label: __('Warning')}], default: 'block'},
+            {fieldname: 'parameters', fieldtype: 'Small Text', label: __('Parameters JSON'),
+              in_list_view: 1, columns: 2, default: '{}'},
+          ]},
       ],
       primary_action_label: __('Save draft'),
       async primary_action(values) {
         const template = config?.template || catalog.templates.find(item => item.id === values.purpose);
         if (!template) return;
-        const mappings = values.mappings.map(row => {
+        const mappings = (values.mappings || []).map(row => {
           const mapping = {key: row.key, source: {doctype: 'Task', field: row.source},
             target: {entity: 'Task', field: row.target}, direction: row.direction};
           if (row.catalog) mapping.transform = {id: 'lookupByCode', version: 1, catalog: row.catalog};
           return mapping;
         });
-        await save(dialog, state?.profileId || values.profile_id, state?.draftRevision, {
-          label: values.profile_label, projectType: values.project_type || null, isDefault: Boolean(values.is_default),
-          profile: {schemaVersion: 1, template, mappings},
-        });
+        const bindings = new Map();
+        for (const {alias, source} of values.catalog_bindings || []) {
+          if (bindings.has(alias) || !localSources.has(source)) {
+            frappe.msgprint(diagnostics.invalid_catalog_bindings);
+            return;
+          }
+          bindings.set(alias, localSources.get(source));
+        }
+        let rules;
+        try {
+          rules = (values.rules || []).map(row => ({
+            id: row.id, field: row.field, operator: row.operator, version: 1,
+            severity: row.severity, parameters: JSON.parse(row.parameters || '{}'),
+          }));
+        } catch {
+          frappe.msgprint(diagnostics.invalid_rule_parameters);
+          return;
+        }
+        const profile = {schemaVersion: 1, template, mappings};
+        if (rules.length) profile.rules = rules;
+        const payload = {
+          label: values.profile_label, projectType: values.project_type || null, isDefault: Boolean(values.is_default), profile,
+        };
+        if (bindings.size) payload.catalogBindings = Object.fromEntries(bindings);
+        await save(dialog, state?.profileId || values.profile_id, state?.draftRevision, payload);
       },
     });
     dialog.show();
@@ -176,6 +261,15 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
     }
     $('<p>').text(`${describeScope(report.previousScope)} → ${describeScope(report.scope)}`).appendTo(body);
     if (report.sample) $('<p>').text(__('Visible tasks in sample {0}', [report.sample.taskCount])).appendTo(body);
+    if (report.sample?.catalogAndRuleChecks?.length) {
+      const checks = $('<ul data-profile-sample-checks>').appendTo(body);
+      for (const check of report.sample.catalogAndRuleChecks) {
+        $('<li>').text([
+          check.key, check.ruleId, check.severity === 'block' ? __('Block') : __('Warning'),
+          diagnostics[check.code] || check.code, __('Tasks {0}', [check.taskCount]),
+        ].filter(Boolean).join(' · ')).appendTo(checks);
+      }
+    }
     const issues = $('<ul data-profile-issues>').appendTo(body);
     for (const issue of report.issues) {
       $('<li>').text([issue.key, diagnostics[issue.code] || issue.code].filter(Boolean).join(' · ')).appendTo(issues);
@@ -188,6 +282,18 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
       $('<li>').text(`${change.key} · ${describe(change.before)} → ${describe(change.after)}`).appendTo(changes);
     }
     if (!report.changes.length) $('<p>').text(__('Field mappings are unchanged.')).appendTo(body);
+    for (const [label, items, describe] of [
+      [__('Catalog bindings'), report.catalogChanges, binding => binding ? `${__(binding.doctype)} · ${binding.codeField}` : '—'],
+      [__('Profile rules'), report.ruleChanges,
+        rule => rule ? `${rule.field} · ${operatorLabels[rule.operator]} · ${rule.severity === 'block' ? __('Block') : __('Warning')} · ${JSON.stringify(rule.parameters)}` : '—'],
+    ]) {
+      if (!items?.length) continue;
+      $('<h6>').text(label).appendTo(body);
+      const list = $('<ul>').appendTo(body);
+      for (const change of items) {
+        $('<li>').text(`${change.key} · ${describe(change.before)} → ${describe(change.after)}`).appendTo(list);
+      }
+    }
     if (report.previewToken && catalog.canPublish) {
       const requestId = crypto.randomUUID();
       const label = rollbackVersion ? __('Restore version {0}', [rollbackVersion]) : __('Publish');

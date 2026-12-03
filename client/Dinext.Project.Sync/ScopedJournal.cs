@@ -1,0 +1,390 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace Dinext.Project.Sync;
+
+public sealed partial class ScopedJournal
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private readonly string _scope;
+    private readonly string _connectionString;
+
+    public ScopedJournal(string databasePath, PlanScope scope)
+    {
+        _scope = (scope ?? throw new ArgumentNullException(nameof(scope))).Key;
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.GetFullPath(databasePath),
+            ForeignKeys = true,
+            Pooling = false,
+        }.ToString();
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        using var version = connection.CreateCommand();
+        version.Transaction = transaction;
+        version.CommandText = "PRAGMA user_version";
+        var storedVersion = Convert.ToInt32(version.ExecuteScalar());
+        if (storedVersion == 0)
+            Execute(connection, transaction, Schema);
+        else if (storedVersion != 1)
+            throw new JournalException("journal_schema_unsupported");
+        transaction.Commit();
+    }
+
+    internal bool IsForScope(PlanScope scope) => _scope == scope.Key;
+
+    public void Initialize(PlanCheckpoint checkpoint) => Write((connection, transaction) =>
+    {
+        Execute(connection, transaction, """
+            INSERT INTO plans (scope, checkpoint) VALUES ($scope, $checkpoint) ON CONFLICT(scope) DO NOTHING
+            """, ("$checkpoint", Pack(checkpoint)));
+        if (!ReadPlan(connection, transaction).Checkpoint.Matches(checkpoint))
+            throw new JournalException("checkpoint_mismatch");
+        return true;
+    });
+
+    public void StoreSnapshot(OfflineSnapshot snapshot)
+    {
+        EnsureCompatibleSnapshot(snapshot);
+        Write((connection, transaction) => Execute(connection, transaction, """
+            INSERT INTO snapshots (scope, payload) VALUES ($scope, $payload)
+            ON CONFLICT(scope) DO UPDATE SET payload = excluded.payload
+            """, ("$payload", Pack(snapshot))));
+    }
+
+    public void InvalidateSnapshot() => Write((connection, transaction) =>
+        Execute(connection, transaction, "DELETE FROM snapshots WHERE scope = $scope"));
+
+    public OfflineSnapshot? ReadSnapshot()
+    {
+        using var connection = Open();
+        return ReadSnapshot(connection, null);
+    }
+
+    public IReadOnlyList<JournalEdit> ReadEdits()
+    {
+        using var connection = Open();
+        using var command = Command(connection, null, """
+            SELECT edits.payload, edits.snapshot, edits.state, edits.batch_id,
+                   edits.before_fingerprint, edits.after_fingerprint, batches.state
+            FROM edits
+            LEFT JOIN batches ON batches.scope = edits.scope AND batches.batch_id = edits.batch_id
+            WHERE edits.scope = $scope ORDER BY edits.sequence
+            """);
+        using var reader = command.ExecuteReader();
+        var edits = new List<JournalEdit>();
+        while (reader.Read())
+            edits.Add(ParseEdit(reader, reader.IsDBNull(6) ? null : (BatchState)reader.GetInt32(6)));
+        return edits.AsReadOnly();
+    }
+
+    public void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
+        DateTimeOffset? verifiedServerTime)
+    {
+        JournalValue.Required(sessionId, nameof(sessionId));
+        JournalValue.Required(beforeFingerprint, nameof(beforeFingerprint));
+        JournalValue.Required(expectedAfterFingerprint, nameof(expectedAfterFingerprint));
+        Write((connection, transaction) =>
+        {
+            var plan = ReadPlan(connection, transaction);
+            EnsureNoPendingSave(plan);
+            var policy = ValidatePolicy(connection, transaction, verifiedServerTime);
+            CheckFields(policy, change);
+            var last = LastDraft(connection, transaction);
+            if (last is { } draft)
+            {
+                if (draft.SessionId != sessionId)
+                    throw new JournalException("session_conflict");
+                if (draft.State != EditState.Applied)
+                    throw new JournalException("edit_not_applied");
+            }
+            if (beforeFingerprint != (last?.AfterFingerprint ?? plan.Checkpoint.Fingerprint))
+                throw new JournalException("checkpoint_mismatch");
+
+            if (Execute(connection, transaction, """
+                INSERT INTO edits (scope, op_id, session_id, before_fingerprint, after_fingerprint, payload, snapshot, state)
+                VALUES ($scope, $op, $session, $before, $after, $payload, $snapshot, $prepared)
+                ON CONFLICT(scope, op_id) DO NOTHING
+                """, ("$op", Id(change.OpId)), ("$session", Id(sessionId)), ("$before", beforeFingerprint),
+                ("$after", expectedAfterFingerprint),
+                ("$payload", Pack(change)), ("$snapshot", Pack(policy)), ("$prepared", EditState.Prepared)) != 1)
+                throw new JournalException("operation_exists");
+            return true;
+        });
+    }
+
+    public void MarkApplied(Guid sessionId, Guid opId, string observedAfterFingerprint) => Write((connection, transaction) =>
+    {
+        EnsureNoPendingSave(ReadPlan(connection, transaction));
+        using var command = Command(connection, transaction, """
+            SELECT session_id, after_fingerprint, state FROM edits WHERE scope = $scope AND op_id = $op
+            """, ("$op", Id(opId)));
+        using var reader = command.ExecuteReader();
+        if (!reader.Read())
+            throw new JournalException("edit_missing");
+        if (reader.GetString(0) != Id(sessionId))
+            throw new JournalException("session_conflict");
+        if (reader.GetString(1) != observedAfterFingerprint)
+            throw new JournalException("checkpoint_mismatch");
+        var state = (EditState)reader.GetInt32(2);
+        if (state is not (EditState.Prepared or EditState.Applied))
+            throw new JournalException("edit_transition_invalid");
+        reader.Close();
+        return Execute(connection, transaction, """
+            UPDATE edits SET state = $applied WHERE scope = $scope AND op_id = $op
+            """, ("$applied", EditState.Applied), ("$op", Id(opId)));
+    });
+
+    public PlanCheckpoint BeginSave(Guid sessionId, string observedFingerprint) => Write((connection, transaction) =>
+    {
+        var plan = ReadPlan(connection, transaction);
+        if (plan.Pending is { } pending)
+        {
+            if (plan.PendingSession != sessionId)
+                throw new JournalException("session_conflict");
+            if (pending.Fingerprint != observedFingerprint)
+                throw new JournalException("checkpoint_mismatch");
+            return pending;
+        }
+
+        if (LastDraft(connection, transaction) is not { } draft)
+        {
+            if (plan.Checkpoint.Fingerprint != observedFingerprint)
+                throw new JournalException("checkpoint_mismatch");
+            return plan.Checkpoint;
+        }
+        if (draft.SessionId != sessionId)
+            throw new JournalException("session_conflict");
+        if (draft.State != EditState.Applied)
+            throw new JournalException("edit_not_applied");
+        if (draft.AfterFingerprint != observedFingerprint)
+            throw new JournalException("checkpoint_mismatch");
+
+        var checkpoint = new PlanCheckpoint(Guid.NewGuid(), observedFingerprint);
+        Execute(connection, transaction, """
+            UPDATE plans SET pending_checkpoint = $checkpoint, pending_session = $session WHERE scope = $scope
+            """, ("$checkpoint", Pack(checkpoint)), ("$session", Id(sessionId)));
+        return checkpoint;
+    });
+
+    public void CompleteSave(Guid sessionId, PlanCheckpoint persistedCheckpoint) => Write((connection, transaction) =>
+    {
+        var plan = ReadPlan(connection, transaction);
+        if (plan.Pending is null && plan.Checkpoint.Matches(persistedCheckpoint))
+            return true;
+        if (plan.Pending is null || !plan.Pending.Matches(persistedCheckpoint))
+            throw new JournalException("checkpoint_mismatch");
+        if (plan.PendingSession != sessionId)
+            throw new JournalException("session_conflict");
+        ConfirmSave(connection, transaction, persistedCheckpoint, sessionId);
+        return true;
+    });
+
+    // The caller must hold the managed file open exclusively and read the checkpoint from disk.
+    public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => Write((connection, transaction) =>
+    {
+        var plan = ReadPlan(connection, transaction);
+        if (plan.Pending is { } pending && pending.Matches(persistedCheckpoint))
+        {
+            ConfirmSave(connection, transaction, pending, plan.PendingSession!.Value);
+            return RecoveryResult.SaveCompleted;
+        }
+        if (!plan.Checkpoint.Matches(persistedCheckpoint))
+            return RecoveryResult.ReconciliationRequired;
+
+        var discarded = DiscardDraft(connection, transaction, null);
+        ClearPendingSave(connection, transaction);
+        return discarded == 0 ? RecoveryResult.Unchanged : RecoveryResult.UnsavedDiscarded;
+    });
+
+    public int DiscardUnsaved(Guid sessionId) => Write((connection, transaction) =>
+    {
+        EnsureNoPendingSave(ReadPlan(connection, transaction));
+        return DiscardDraft(connection, transaction, sessionId);
+    });
+
+    private (PlanCheckpoint Checkpoint, PlanCheckpoint? Pending, Guid? PendingSession) ReadPlan(
+        SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using var command = Command(connection, transaction, """
+            SELECT checkpoint, pending_checkpoint, pending_session FROM plans WHERE scope = $scope
+            """);
+        using var reader = command.ExecuteReader();
+        if (!reader.Read())
+            throw new JournalException("plan_unbound");
+        return (Unpack<PlanCheckpoint>(reader.GetString(0)),
+            reader.IsDBNull(1) ? null : Unpack<PlanCheckpoint>(reader.GetString(1)),
+            reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2)));
+    }
+
+    private (Guid SessionId, EditState State, string AfterFingerprint)? LastDraft(
+        SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using var command = Command(connection, transaction, """
+            SELECT session_id, state, after_fingerprint FROM edits
+            WHERE scope = $scope AND state IN ($prepared, $applied) ORDER BY sequence DESC LIMIT 1
+            """, ("$prepared", EditState.Prepared), ("$applied", EditState.Applied));
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? (Guid.Parse(reader.GetString(0)), (EditState)reader.GetInt32(1), reader.GetString(2)) : null;
+    }
+
+    private static void EnsureNoPendingSave((PlanCheckpoint Checkpoint, PlanCheckpoint? Pending, Guid? PendingSession) plan)
+    {
+        if (plan.Pending is not null)
+            throw new JournalException("save_pending");
+    }
+
+    private void ConfirmSave(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint, Guid session)
+    {
+        Execute(connection, transaction, """
+            UPDATE edits SET state = $saved WHERE scope = $scope AND session_id = $session AND state = $applied;
+            UPDATE plans SET checkpoint = $checkpoint, pending_checkpoint = NULL, pending_session = NULL WHERE scope = $scope
+            """, ("$saved", EditState.Saved), ("$session", Id(session)), ("$applied", EditState.Applied),
+            ("$checkpoint", Pack(checkpoint)));
+    }
+
+    private void ClearPendingSave(SqliteConnection connection, SqliteTransaction transaction) =>
+        Execute(connection, transaction,
+            "UPDATE plans SET pending_checkpoint = NULL, pending_session = NULL WHERE scope = $scope");
+
+    private int DiscardDraft(SqliteConnection connection, SqliteTransaction transaction, Guid? session) =>
+        Execute(connection, transaction, """
+            UPDATE edits SET state = $discarded WHERE scope = $scope AND state IN ($prepared, $applied)
+              AND ($session IS NULL OR session_id = $session)
+            """, ("$discarded", EditState.Discarded), ("$prepared", EditState.Prepared), ("$applied", EditState.Applied),
+            ("$session", session is { } id ? Id(id) : null));
+
+    private OfflineSnapshot? ReadSnapshot(SqliteConnection connection, SqliteTransaction? transaction)
+    {
+        using var command = Command(connection, transaction, "SELECT payload FROM snapshots WHERE scope = $scope");
+        return command.ExecuteScalar() is string payload ? Unpack<OfflineSnapshot>(payload) : null;
+    }
+
+    private OfflineSnapshot ValidatePolicy(SqliteConnection connection, SqliteTransaction transaction, DateTimeOffset? time)
+    {
+        var snapshot = ReadSnapshot(connection, transaction) ?? throw new JournalException("snapshot_missing");
+        EnsureCompatibleSnapshot(snapshot);
+        if (!time.HasValue)
+            throw new JournalException("clock_unverified");
+        if (time.Value < snapshot.ValidFrom)
+            throw new JournalException("snapshot_not_yet_valid");
+        if (time.Value >= snapshot.ValidUntil)
+            throw new JournalException("snapshot_expired");
+        return snapshot;
+    }
+
+    private void EnsureCompatibleSnapshot(OfflineSnapshot snapshot)
+    {
+        if (snapshot.Scope.Key != _scope)
+            throw new JournalException("snapshot_scope_mismatch");
+        if (!snapshot.Complete)
+            throw new JournalException("snapshot_incomplete");
+        if (snapshot.SchemaVersion != 1)
+            throw new JournalException("snapshot_schema_unsupported");
+    }
+
+    private static void CheckFields(OfflineSnapshot policy, LocalChange change)
+    {
+        if (change.Fields.Any(field => !policy.EditableFields.Contains(field.FieldKey, StringComparer.Ordinal)))
+            throw new JournalException("offline_edit_forbidden");
+    }
+
+    private static JournalEdit ParseEdit(SqliteDataReader reader, BatchState? batchState = null) =>
+        new(Unpack<LocalChange>(reader.GetString(0)), Unpack<OfflineSnapshot>(reader.GetString(1)),
+            (EditState)reader.GetInt32(2), reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3)),
+            reader.GetString(4), reader.GetString(5), batchState);
+
+    private SqliteConnection Open()
+    {
+        var connection = new SqliteConnection(_connectionString);
+        try
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA synchronous = FULL";
+            command.ExecuteNonQuery();
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    private T Write<T>(Func<SqliteConnection, SqliteTransaction, T> action)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        var result = action(connection, transaction);
+        transaction.Commit();
+        return result;
+    }
+
+    private int Execute(SqliteConnection connection, SqliteTransaction transaction, string sql,
+        params (string Name, object? Value)[] parameters)
+    {
+        using var command = Command(connection, transaction, sql, parameters);
+        return command.ExecuteNonQuery();
+    }
+
+    private SqliteCommand Command(SqliteConnection connection, SqliteTransaction? transaction, string sql,
+        params (string Name, object? Value)[] parameters)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        command.Parameters.AddWithValue("$scope", _scope);
+        foreach (var (name, value) in parameters)
+            command.Parameters.AddWithValue(name, value is Enum number ? (object)Convert.ToInt32(number) : value ?? DBNull.Value);
+        return command;
+    }
+
+    private static string Id(Guid value) => value.ToString("D");
+    private static string Pack<T>(T value) => JsonSerializer.Serialize(value, Json);
+    private static T Unpack<T>(string json) => JsonSerializer.Deserialize<T>(json, Json) ?? throw new JournalException("journal_corrupt");
+
+    private const string Schema = """
+        CREATE TABLE plans (
+            scope TEXT PRIMARY KEY,
+            checkpoint TEXT NOT NULL,
+            pending_checkpoint TEXT,
+            pending_session TEXT
+        );
+        CREATE TABLE snapshots (
+            scope TEXT PRIMARY KEY REFERENCES plans(scope),
+            payload TEXT NOT NULL
+        );
+        CREATE TABLE batches (
+            scope TEXT NOT NULL REFERENCES plans(scope),
+            batch_id TEXT NOT NULL,
+            state INTEGER NOT NULL,
+            operation_ids TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            receipt_json TEXT,
+            conflict_code TEXT,
+            PRIMARY KEY (scope, batch_id)
+        );
+        CREATE TABLE edits (
+            sequence INTEGER PRIMARY KEY,
+            scope TEXT NOT NULL REFERENCES plans(scope),
+            op_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            before_fingerprint TEXT NOT NULL,
+            after_fingerprint TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            snapshot TEXT NOT NULL,
+            state INTEGER NOT NULL,
+            batch_id TEXT,
+            UNIQUE (scope, op_id),
+            FOREIGN KEY (scope, batch_id) REFERENCES batches(scope, batch_id)
+        );
+        CREATE INDEX edits_scope_state ON edits (scope, state, sequence);
+        CREATE INDEX edits_scope_batch ON edits (scope, batch_id);
+        PRAGMA user_version = 1;
+        """;
+}

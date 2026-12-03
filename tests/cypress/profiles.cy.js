@@ -84,4 +84,49 @@ describe('MS Project profiles in Desk', () => {
     publish();
     cy.get('[data-active-version]').should('contain.text', 'Active version 1');
   });
+
+  it('binds a site catalog and edits a rule before publishing', () => {
+    const id = `catalog-${Date.now()}`;
+    const draft = {label: 'Task type catalog', projectType: null, isDefault: false, profile: {
+      schemaVersion: 1, template: {id: 'managed-plan', version: 1},
+      mappings: [{
+        key: 'task.type', source: {doctype: 'Task', field: 'type'}, target: {entity: 'Task', field: 'pjTaskText8'},
+        direction: 'both', transform: {id: 'lookupByCode', version: 1, catalog: 'catalog.taskType'},
+      }],
+      rules: [{
+        id: 'allowed-types', field: 'task.type', operator: 'oneOf', version: 1, severity: 'block',
+        parameters: {values: ['Design']},
+      }],
+    }};
+    const grid = name => dialog().find(`.frappe-control[data-fieldname="${name}"]`);
+    const cell = (table, name) => grid(table).find(`.grid-row[data-idx="1"] .grid-static-col[data-fieldname="${name}"]:visible`);
+    login('admin');
+    cy.request('POST', api + 'save_draft', {profile_id: id, draft});
+    cy.visit(url);
+    profile().select(id);
+    cy.contains('button', 'Edit draft').click();
+    dialog().find('[data-fieldname="catalog_settings"] .section-body').then(body => {
+      if (!body.is(':visible')) dialog().find('[data-fieldname="catalog_settings"] .section-head').click();
+    });
+    grid('catalog_bindings').contains('button', 'Add Row').click();
+    cell('catalog_bindings', 'alias').click();
+    grid('catalog_bindings').find('input[data-fieldname="alias"]:visible').type('catalog.taskType');
+    cell('catalog_bindings', 'source').click();
+    grid('catalog_bindings').find('select[data-fieldname="source"]:visible')
+      .select(encodeURIComponent(JSON.stringify(['Task Type', 'name'])));
+    cell('rules', 'parameters').click();
+    grid('rules').find('textarea[data-fieldname="parameters"]:visible').clear()
+      .type('{"values":["Implementation"]}', {parseSpecialCharSequences: false});
+    cy.intercept('POST', '**/dinext_msproject.api.profiles.save_draft').as('bindCatalog');
+    dialog().contains('button', 'Save draft').click();
+    cy.wait('@bindCatalog').its('response.statusCode').should('eq', 200);
+    publish();
+    cy.request({url: api + 'resolve', qs: {project_id: project, purpose: 'managed-plan', profile_id: id}})
+      .its('body.message').should(result => {
+        expect(result.catalogs['catalog.taskType'].version).to.match(/^[0-9a-f]{64}$/);
+        expect(result.profile.rules[0].parameters).to.deep.eq({values: ['Implementation']});
+      });
+    cy.request({url: api + 'export_draft', qs: {profile_id: id}})
+      .its('body.message').should('not.have.property', 'catalogBindings');
+  });
 });

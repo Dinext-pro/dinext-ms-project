@@ -1,11 +1,12 @@
 """Validate field mappings against the site's metadata and supported Project columns."""
 
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TypedDict
 
-from dinext_msproject.exchange import _digest
+from dinext_msproject.exchange import _digest, _valid_line
+from dinext_msproject.rules import rule_error
 
 TEMPLATES = ("managed-plan", "initial-import", "internal-export", "contractor-export")
 _PROJECT_FIELDS = {"Text": ("text", 30), "Number": ("number", 20), "Flag": ("flag", 20), "Date": ("date", 10)}
@@ -20,6 +21,12 @@ class TaskField:
     kind: str
     can_write: bool
     external: bool
+    link_to: str | None = None
+
+
+class CatalogBinding(TypedDict):
+    doctype: str
+    codeField: str
 
 
 class ProfileIssue(TypedDict):
@@ -84,7 +91,8 @@ def _mapping_syntax_error(item: object, template: str) -> str | None:
 
 
 def _mapping_error(
-    item: dict, template: str, source_field: Callable[[str], TaskField | None], occupied: Collection[str]
+    item: dict, template: str, source_field: Callable[[str], TaskField | None], occupied: Collection[str],
+    catalog_bindings: Mapping[str, CatalogBinding],
 ) -> str | None:
     source, target = item["source"], item["target"]
     direction = item["direction"]
@@ -101,15 +109,21 @@ def _mapping_error(
     if "transform" in item:
         if template == "contractor-export":
             return "unverified_external_transform"
-        if kind != "text" or metadata.kind not in ("text", "code"):
+        if kind != "text" or metadata.kind != "code":
             return "field_type_mismatch"
+        binding = catalog_bindings.get(item["transform"]["catalog"])
+        if binding is None:
+            return "unbound_catalog"
+        if metadata.link_to != binding["doctype"]:
+            return "catalog_source_mismatch"
     elif metadata.kind != kind:
         return "field_type_mismatch"
     return None
 
 
 def draft_issues(profile: object) -> list[ProfileIssue]:
-    if not _object(profile, {"schemaVersion", "template", "mappings"}):
+    required = {"schemaVersion", "template", "mappings"}
+    if not isinstance(profile, dict) or not required <= profile.keys() or profile.keys() - (required | {"rules"}):
         return [{"key": "", "code": "invalid_profile"}]
     if type(profile["schemaVersion"]) is not int or profile["schemaVersion"] != 1:
         return [{"key": "", "code": "schema_unsupported"}]
@@ -131,21 +145,53 @@ def draft_issues(profile: object) -> list[ProfileIssue]:
         error = _mapping_syntax_error(item, template["id"])
         if error:
             issues.append({"key": key if _matches(_KEY, key) else "", "code": error})
+    rules = profile.get("rules", [])
+    if not isinstance(rules, list) or len(rules) > 256:
+        return [*issues, {"key": "", "code": "invalid_rules"}]
+    rule_ids: set[str] = set()
+    for rule in rules:
+        key = rule.get("field") if isinstance(rule, dict) else None
+        error = rule_error(rule)
+        if error:
+            issues.append({"key": key if _matches(_KEY, key) else "", "code": error})
+        elif rule["id"] in rule_ids:
+            issues.append({"key": rule["field"], "code": "duplicate_rule"})
+        else:
+            rule_ids.add(rule["id"])
     return issues
 
 
+def valid_catalog_bindings(value: object) -> bool:
+    return isinstance(value, dict) and len(value) <= 32 and all(
+        _matches(_CATALOG, alias)
+        and _object(binding, {"doctype", "codeField"})
+        and _valid_line(binding["doctype"])
+        and _matches(_FIELD, binding["codeField"])
+        for alias, binding in value.items()
+    )
+
+
+def used_catalog_bindings(profile: dict, bindings: Mapping[str, CatalogBinding]) -> dict[str, CatalogBinding]:
+    aliases = {item["transform"]["catalog"] for item in profile["mappings"] if "transform" in item}
+    return {alias: bindings[alias] for alias in sorted(aliases) if alias in bindings}
+
+
 def preview(
-    profile: dict, source_field: Callable[[str], TaskField | None], *, occupied: Collection[str] = ()
+    profile: dict, source_field: Callable[[str], TaskField | None], *, occupied: Collection[str] = (),
+    catalog_bindings: Mapping[str, CatalogBinding] | None = None,
 ) -> ProfilePreview:
     issues = draft_issues(profile)
     if issues:
         return {"profileHash": None, "issues": issues}
     template = profile["template"]
     mappings = profile["mappings"]
+    catalog_bindings = {} if catalog_bindings is None else catalog_bindings
+    if not valid_catalog_bindings(catalog_bindings):
+        return {"profileHash": None, "issues": [{"key": "", "code": "invalid_catalog_bindings"}]}
     used: set[tuple[str, str]] = set()
     for item in mappings:
         key = item["key"]
-        error = _mapping_error(item, template["id"], source_field, occupied)
+        error = _mapping_error(item, template["id"], source_field, occupied, catalog_bindings)
         if error:
             issues.append({"key": key, "code": error})
             continue
@@ -158,7 +204,17 @@ def preview(
             issues.append({"key": key, "code": "target_conflict"})
         else:
             used.update(destinations)
+    if not issues:
+        field_kinds = {item["key"]: _column_kind(item["target"]["field"]) for item in mappings}
+        for rule in profile.get("rules", []):
+            if error := rule_error(rule, field_kinds):
+                issues.append({"key": rule["field"], "code": error})
     if issues:
         return {"profileHash": None, "issues": issues}
     effective = {**profile, "mappings": sorted(mappings, key=lambda item: item["key"])}
-    return {"profileHash": _digest(effective), "issues": []}
+    rules = effective.pop("rules", [])
+    if rules:
+        effective["rules"] = sorted(rules, key=lambda rule: rule["id"])
+    bindings = used_catalog_bindings(profile, catalog_bindings)
+    payload = {"profile": effective, "catalogBindings": bindings} if bindings else effective
+    return {"profileHash": _digest(payload), "issues": []}

@@ -16,8 +16,9 @@ _TASK_LIMIT = 5000
 
 
 class FrappeExchangeStore:
-    def __init__(self) -> None:
+    def __init__(self, *, plan_id: str | None = None) -> None:
         self.actor = frappe.session.user
+        self.plan_id = plan_id
         self._editable: dict[str, Document] = {}
         self._writing = False
 
@@ -103,12 +104,18 @@ class FrappeExchangeStore:
         return TaskRecord(task.name, task.subject, str(task.modified))
 
     def save_title(self, task: TaskRecord, title: str) -> None:
-        document = self._editable[task.task_id]
+        document = self.editable_document(task)
         document.subject = title
         document.save()
 
+    def editable_document(self, task: TaskRecord) -> Document:
+        return self._editable[task.task_id]
+
     def _key(self, project_id: str, identifier: str) -> str:
-        return _digest([self.actor, project_id, identifier])
+        scope = [self.actor, project_id]
+        if self.plan_id is not None:
+            scope.append(self.plan_id)
+        return _digest([*scope, identifier])
 
     def find_receipt(self, project_id: str, batch_id: str) -> tuple[str, Receipt] | None:
         # A waiter can have a consistent-read snapshot from before the first request committed.

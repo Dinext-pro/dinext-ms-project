@@ -55,4 +55,5 @@ public sealed class BatchReceipt
     public Guid BatchId { get; set; }
     public string Revision { get; set; } = "";
     public int Applied { get; set; }
+    public string? RequestSha256 { get; set; }
 }

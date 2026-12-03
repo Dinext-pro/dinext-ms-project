@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -11,7 +12,9 @@ public sealed class EffectiveProfile
     public int ProfileVersion { get; set; }
     public int TemplateVersion { get; set; }
     public string ProfileHash { get; set; } = "";
+    public string RulesVersion { get; set; } = "";
     public ProfileDefinition Profile { get; set; } = null!;
+    public IReadOnlyDictionary<string, CatalogSnapshot> Catalogs { get; set; } = new Dictionary<string, CatalogSnapshot>();
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -20,6 +23,7 @@ public sealed class ProfileDefinition
     public int SchemaVersion { get; set; }
     public ProfileTemplate Template { get; set; } = null!;
     public IReadOnlyList<ProfileMapping> Mappings { get; set; } = null!;
+    public IReadOnlyList<ProfileRule> Rules { get; set; } = Array.Empty<ProfileRule>();
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -37,6 +41,11 @@ public sealed class ProfileMapping
     public ProjectColumn Target { get; set; } = null!;
     public string Direction { get; set; } = "";
     public JsonElement Transform { get; set; }
+
+    [JsonIgnore]
+    public string? CatalogAlias => Transform.ValueKind == JsonValueKind.Object &&
+        Transform.TryGetProperty("catalog", out var catalog) && catalog.ValueKind == JsonValueKind.String
+        ? catalog.GetString() : null;
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

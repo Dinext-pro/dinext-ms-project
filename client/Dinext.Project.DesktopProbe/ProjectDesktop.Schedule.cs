@@ -1,0 +1,121 @@
+using System.Globalization;
+using static Dinext.Project.DesktopProbe.ProjectDispatch;
+
+namespace Dinext.Project.DesktopProbe;
+
+internal sealed partial class ProjectDesktop
+{
+    private static DesktopSchedule ReadSchedule(object project, object[] tasks, object[] resources,
+        (string Name, object Calendar)[] calendars)
+    {
+        var dependencies = new HashSet<DesktopDependency>();
+        var assignments = new List<DesktopAssignment>();
+        foreach (var task in tasks)
+        {
+            foreach (var dependency in CollectionItems(Get(task, "TaskDependencies")))
+            {
+                dependencies.Add(new DesktopDependency(
+                    Number(Get(dependency, "From"), "UniqueID"),
+                    Number(Get(dependency, "To"), "UniqueID"),
+                    Number(dependency, "Type"),
+                    Convert.ToDouble(Get(dependency, "Lag"), CultureInfo.InvariantCulture),
+                    Number(dependency, "LagType")));
+            }
+            foreach (var assignment in CollectionItems(Get(task, "Assignments")))
+            {
+                assignments.Add(new DesktopAssignment(
+                    Number(assignment, "UniqueID"),
+                    Number(task, "UniqueID"),
+                    Number(Get(assignment, "Resource"), "UniqueID"),
+                    Convert.ToDouble(Get(assignment, "Units"), CultureInfo.InvariantCulture),
+                    Number(assignment, "Work"),
+                    Number(assignment, "ActualWork")));
+            }
+        }
+
+        var resourceRows = resources.Select(resource =>
+            new DesktopResource(Number(resource, "UniqueID"), (string)Get(resource, "Name"),
+                (string)Get(resource, "BaseCalendar"))).ToArray();
+        var calendarDays = calendars.SelectMany(calendar => ReadWeekdays(calendar.Calendar, calendar.Name)).ToArray();
+        var exceptions = calendars.SelectMany(calendar => ReadCalendarExceptions(calendar.Calendar, calendar.Name)).ToArray();
+        return new DesktopSchedule(
+            Date(project, "StatusDate"),
+            tasks.Select(ReadScheduleTask).ToArray(),
+            dependencies.OrderBy(link => link.FromUniqueId).ThenBy(link => link.ToUniqueId).ToArray(),
+            assignments.OrderBy(item => item.UniqueId).ToArray(),
+            resourceRows,
+            calendarDays,
+            exceptions);
+    }
+
+    private static DesktopTask ReadScheduleTask(object task)
+    {
+        var manual = (bool)Get(task, "Manual");
+        var summary = (bool)Get(task, "Summary");
+        var calendar = GetNullable(task, "Calendar") as string;
+        return new DesktopTask(
+            Number(task, "UniqueID"), (string)Get(task, "Name"), (string)Get(task, "WBS"),
+            Number(task, "OutlineLevel"), manual, summary, (bool)Get(task, "Milestone"),
+            summary ? null : Number(task, "Type"), summary ? null : (bool)Get(task, "EffortDriven"),
+            calendar is null or "" or "None" ? null : calendar,
+            new DesktopTaskSchedule(Date(task, "Start"), Date(task, "Finish"), ReadNumber(task, "Duration"),
+                manual ? null : (bool)Get(task, "Critical"),
+                manual ? null : ReadNumber(task, "TotalSlack"),
+                manual ? null : ReadNumber(task, "FreeSlack")),
+            new DesktopBaseline(Date(task, "BaselineStart"), Date(task, "BaselineFinish"), ReadNumber(task, "BaselineWork")),
+            new DesktopProgress(ReadNumber(task, "Work"), ReadNumber(task, "ActualWork"), ReadNumber(task, "PercentComplete"),
+                ReadNumber(task, "PercentWorkComplete")),
+            new DesktopConstraint(summary ? null : Number(task, "ConstraintType"),
+                summary ? null : Date(task, "ConstraintDate"), summary ? null : Date(task, "Deadline")));
+    }
+
+    private static IEnumerable<DesktopWeekday> ReadWeekdays(object calendar, string name)
+    {
+        var weekdays = Get(calendar, "WeekDays");
+        for (var day = 1; day <= 7; day++)
+        {
+            var weekday = Get(weekdays, "Item", day);
+            var first = Get(weekday, "Shift1");
+            var second = Get(weekday, "Shift2");
+            yield return new DesktopWeekday(name, day, (bool)Get(weekday, "Working"),
+                Time(first, "Start"), Time(first, "Finish"), Time(second, "Start"), Time(second, "Finish"));
+        }
+    }
+
+    private static IEnumerable<DesktopCalendarException> ReadCalendarExceptions(object calendar, string name) =>
+        CollectionItems(Get(calendar, "Exceptions")).Select(exception => new DesktopCalendarException(
+            name, (string)Get(exception, "Name"),
+            Date(exception, "Start") ?? throw new InvalidDataException("Project calendar exception has no start."),
+            Date(exception, "Finish") ?? throw new InvalidDataException("Project calendar exception has no finish.")));
+
+    private static IEnumerable<object> CollectionItems(object items)
+    {
+        var count = Number(items, "Count");
+        for (var index = 1; index <= count; index++)
+        {
+            if (GetNullable(items, "Item", index) is { } item)
+                yield return item;
+        }
+    }
+
+    private static int Number(object item, string property) =>
+        Convert.ToInt32(Get(item, property), CultureInfo.InvariantCulture);
+
+    private static int? ReadNumber(object item, string property)
+    {
+        var value = GetNullable(item, property);
+        return value is null or string ? null : Convert.ToInt32(value, CultureInfo.InvariantCulture);
+    }
+
+    private static DateTime? Date(object item, string property)
+    {
+        var value = ReadDate(GetNullable(item, property));
+        return value is { } date ? date.AddTicks(-(date.Ticks % TimeSpan.TicksPerMinute)) : null;
+    }
+
+    private static int? Time(object item, string property)
+    {
+        var value = ReadDate(GetNullable(item, property));
+        return value is { } date ? date.Hour * 60 + date.Minute : null;
+    }
+}

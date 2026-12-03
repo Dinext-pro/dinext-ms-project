@@ -11,7 +11,7 @@ internal sealed record DesktopVersion(
     int Edition, string Version, string Build, string Architecture, bool EditionConfirmed = false);
 internal sealed record WriterReport(int ProtocolVersion, DesktopVersion Writer, string SourceSha256);
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -19,11 +19,16 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2019 or 2021 or 2024) ||
-            !((args[0] is "write" or "inspect" && args.Length == 4) || (args[0] == "verify" && args.Length == 5)))
+            !((args[0] is "write" or "write-f14" or "inspect" or "extract" && args.Length == 4) ||
+              (args[0] is "verify" or "verify-f14" or "write-draft" && args.Length == 5)))
         {
             Console.Error.WriteLine("Usage: write <2019|2021|2024> <fixture.mpp> <writer.json>");
             Console.Error.WriteLine("       verify <2019|2021|2024> <fixture.mpp> <writer.json> <pair.json>");
+            Console.Error.WriteLine("       write-f14 <2019|2021|2024> <fixture.mpp> <writer.json>");
+            Console.Error.WriteLine("       verify-f14 <2019|2021|2024> <fixture.mpp> <writer.json> <pair.json>");
             Console.Error.WriteLine("       inspect <2019|2021|2024> <source.mpp> <inspection.json>");
+            Console.Error.WriteLine("       extract <2019|2021|2024> <source.mpp> <preview.json>");
+            Console.Error.WriteLine("       write-draft <2019|2021|2024> <manifest.json> <fresh.mpp> <report.json>");
             return 2;
         }
         if (!OperatingSystem.IsWindows())
@@ -46,6 +51,8 @@ internal static class Program
     [SupportedOSPlatform("windows")]
     private static int Run(string[] args, int edition)
     {
+        if (args[0] == "write-draft")
+            return WriteDraft(Path.GetFullPath(args[2]), Path.GetFullPath(args[3]), Path.GetFullPath(args[4]), edition);
         var mpp = Path.GetFullPath(args[2]);
         var writerReport = Path.GetFullPath(args[3]);
         if (!string.Equals(Path.GetExtension(mpp), ".mpp", StringComparison.OrdinalIgnoreCase))
@@ -54,6 +61,12 @@ internal static class Program
             throw new ArgumentException("Provide a .json report path.");
         if (args[0] == "inspect")
             return Inspect(mpp, writerReport, edition);
+        if (args[0] == "extract")
+            return Extract(mpp, writerReport, edition);
+        if (args[0] == "write-f14")
+            return WriteF14(mpp, writerReport, edition);
+        if (args[0] == "verify-f14")
+            return VerifyF14(mpp, writerReport, Path.GetFullPath(args[4]), edition);
         if (args[0] == "write")
         {
             RequireNew(mpp);

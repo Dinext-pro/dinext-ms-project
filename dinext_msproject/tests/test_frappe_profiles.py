@@ -126,6 +126,47 @@ class TestFrappeProfiles(FrappeTestCase):
         self.assertEqual(result["code"], "unsupported_transform")
         self.assertEqual(self.api.get_profile(profile_id)["draftRevision"], saved["draftRevision"])
 
+    def test_publishes_bound_catalog_without_putting_site_bindings_in_portable_draft(self):
+        doc = frappe.get_doc({"doctype": "Task Type", "name": f"MSP-{uuid4().hex}"}).insert()
+        item = mapping(key="task.type", field="type")
+        item["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.taskType"}
+        profile = draft(item)
+        profile["rules"] = [{
+            "id": "known-type", "field": "task.type", "operator": "oneOf", "version": 1,
+            "severity": "block", "parameters": {"values": [doc.name]},
+        }]
+        payload = {"label": "Task type lookup", "projectType": None, "isDefault": False, "profile": profile,
+                   "catalogBindings": {"catalog.taskType": {"doctype": "Task Type", "codeField": "name"}}}
+        profile_id = uuid4().hex
+        saved = self.api.save_draft(profile_id, payload)
+        self.assertIn("catalogBindings", saved)
+        self.assertEqual(self.api.export_draft(profile_id), profile)
+        frappe.get_doc({"doctype": "Task", "subject": "Catalog test",
+                        "project": self.project.name, "type": doc.name}).insert()
+        sample = self.api.preview(profile_id, sample_project_id=self.project.name)["sample"]
+        self.assertEqual(sample["catalogAndRuleChecks"], [])
+        published = self.publish(saved)
+        effective = self.api.resolve(self.project.name, "managed-plan", profile_id)
+        self.assertEqual(effective["profileHash"], published["profileHash"])
+        self.assertEqual(effective["profile"], profile)
+        self.assertNotIn("catalogBindings", effective)
+        catalog = effective["catalogs"]["catalog.taskType"]
+        self.assertIn({"id": doc.name, "code": doc.name}, catalog["entries"])
+        self.assertEqual(len(catalog["version"]), 64)
+        self.assertEqual(len(effective["rulesVersion"]), 64)
+
+        frappe.get_doc({"doctype": "Task Type", "name": f"MSP-{uuid4().hex}"}).insert()
+        next_read = self.api.resolve(self.project.name, "managed-plan", profile_id)
+        self.assertNotEqual(next_read["catalogs"]["catalog.taskType"]["version"], catalog["version"])
+        self.assertEqual(next_read["profileHash"], published["profileHash"])
+
+        profile["rules"][0]["parameters"]["values"] = ["Another type"]
+        self.api.save_draft(profile_id, payload, saved["draftRevision"])
+        sample = self.api.preview(profile_id, sample_project_id=self.project.name)["sample"]
+        self.assertEqual(sample["catalogAndRuleChecks"], [{
+            "key": "task.type", "ruleId": "known-type", "code": "value_not_allowed", "severity": "block", "taskCount": 1,
+        }])
+
     def test_editor_publisher_and_reader_have_distinct_permissions(self):
         def user(role):
             return frappe.get_doc({

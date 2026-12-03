@@ -36,6 +36,7 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - run: dotnet test tests/Dinext.Project.Tests --configuration Release --nologo
+      - run: dotnet test tests/Dinext.Project.Sync.Tests --configuration Release --nologo
       - run: python3 -B -m unittest discover -s tests -p 'test_desktop_matrix.py'
       - name: Build portable Windows M01 packages
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')

@@ -1,0 +1,58 @@
+<Project ToolsVersion="Current" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props"
+          Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <ProjectGuid>{9B3C15C8-EF98-46E0-BC9C-BCF2271E050B}</ProjectGuid>
+    <ProjectTypeGuids>{BAA0C2D2-18E2-41B9-852F-F413020CAA33};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">AnyCPU</Platform>
+    <OutputType>Library</OutputType>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <LangVersion>8.0</LangVersion>
+    <AssemblyName>Dinext.Project.AddIn</AssemblyName>
+    <RootNamespace>Dinext.Project.AddIn</RootNamespace>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <OfficeApplication>Project</OfficeApplication>
+    <LoadBehavior>3</LoadBehavior>
+    <FriendlyName>Dinext Project</FriendlyName>
+    <Description>Dinext project schedule integration</Description>
+    <ApplicationVersion>0.1.0.0</ApplicationVersion>
+    <VSToolsPath Condition="'$(VSToolsPath)' == ''">$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)</VSToolsPath>
+    <VstoTargets Condition="'$(VstoTargets)' == ''">$(VSToolsPath)\OfficeTools\Microsoft.VisualStudio.Tools.Office.targets</VstoTargets>
+    <VstoReferenceDirectory Condition="'$(VstoReferenceDirectory)' == ''">$(MSBuildExtensionsPath32)\..\Common7\IDE\ReferenceAssemblies\v4.0</VstoReferenceDirectory>
+    <VstoUtilitiesPath Condition="'$(VstoUtilitiesPath)' == ''">$(VstoReferenceDirectory)\Microsoft.Office.Tools.Common.v4.0.Utilities.dll</VstoUtilitiesPath>
+    <SignManifests Condition="'$(SignManifests)' == ''">false</SignManifests>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="Microsoft.Office.Interop.MSProject, Version=15.0.0.0, Culture=neutral, PublicKeyToken=71e9bce111e9429c">
+      <HintPath Condition="'$(ProjectInteropPath)' != ''">$(ProjectInteropPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Office.Tools">
+      <HintPath>$(VstoReferenceDirectory)\Microsoft.Office.Tools.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Office.Tools.Common">
+      <HintPath>$(VstoReferenceDirectory)\Microsoft.Office.Tools.Common.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Office.Tools.Common.v4.0.Utilities">
+      <HintPath Condition="'$(VstoUtilitiesPath)' != ''">$(VstoUtilitiesPath)</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Microsoft.VisualStudio.Tools.Applications.Runtime">
+      <HintPath>$(VstoReferenceDirectory)\Microsoft.VisualStudio.Tools.Applications.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="ProjectEventTrace.cs" />
+    <Compile Include="ThisAddIn.cs" />
+    <Compile Include="TraceScenario.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Import Project="$(VstoTargets)" />
+</Project>

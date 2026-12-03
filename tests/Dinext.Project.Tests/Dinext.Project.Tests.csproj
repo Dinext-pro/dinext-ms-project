@@ -15,4 +15,10 @@
     <ProjectReference Include="../../client/Dinext.Project.Protocol/Dinext.Project.Protocol.csproj" />
     <ProjectReference Include="../../client/Dinext.Project.DesktopProbe/Dinext.Project.DesktopProbe.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../client/Dinext.Project.AddIn/TraceScenario.cs" Link="TraceScenario.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../dinext_msproject/tests/data/profile-rule-vectors.json" Link="profile-rule-vectors.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

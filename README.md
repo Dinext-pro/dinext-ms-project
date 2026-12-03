@@ -94,6 +94,23 @@ python tools/verify_desktop_matrix.py pair-*.json
 
 Run `Dinext.Project.DesktopProbe.exe inspect 2019 source.mpp inspection.json` in the interactive Project session. The probe identifies a renamed format, damaged container, unsupported MPP format or password protection before asking Project to open the file. Exit code 3 means the probe rejected the source. The report records the reason.
 
+### Project 2019 development checks
+
+`write-f14` creates the synthetic schedule used to check links, signed minute lags, calendars, constraints, resources and progress. `verify-f14` opens a copy and records dates before calculation, after calculation and after editing and reopening. It reports derived fields that differ before calculation.
+
+```powershell
+Dinext.Project.DesktopProbe.exe write-f14 2019 f14.mpp f14-writer.json
+Dinext.Project.DesktopProbe.exe verify-f14 2019 f14.mpp f14-writer.json f14-reader.json
+Dinext.Project.DesktopProbe.exe extract 2019 f14.mpp f14-preview.json
+Dinext.Project.DesktopProbe.exe write-draft 2019 frozen-draft.json draft.mpp draft-report.json
+```
+
+`extract` produces the review input for `api.mpp.preview_import`. The server binds confirmation to the source hash, current permissions and the published profile. The current commit path accepts flat tasks with blank source schedules in an empty draft. If the site supplies default dates, the review shows the dates and requires explicit confirmation with `accept_default_dates`. It reports unsupported features before task creation. `api.mpp_export.start_draft_export` freezes the title projection from an explicitly confirmed unscheduled internal draft and returns its JSON and SHA-256. The native writer checks its saved output in Project before publishing it to the requested local path.
+
+Build `client/Dinext.Project.AddIn` with the Office/SharePoint Visual Studio tools, .NET Framework 4.8 targeting references and a development signing certificate. The diagnostic add-in reads `DINEXT_PROJECT_TRACE_CONFIG` from the test process. Run [Run-VstoTrace.ps1](tests/windows/Run-VstoTrace.ps1) with a signed local manifest, the native trace driver built from [InteropTraceSmoke.cs](tests/windows/InteropTraceSmoke.cs) and a synthetic plan. The script creates a temporary user registration and removes it after the run.
+
+Run the SQLite journal and managed transport tests with `dotnet test tests/Dinext.Project.Sync.Tests --configuration Release`.
+
 For a candidate, the probe opens a read-only temporary copy with automatic calculation disabled and records task dates before and after an explicit calculation. The local JSON report leaves the authoring edition undetermined and asks for compatibility review.
 
 Project compatibility, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).

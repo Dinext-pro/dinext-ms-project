@@ -1,0 +1,140 @@
+"""Synthetic managed-plan tests against the site's native Project permissions."""
+
+import hashlib
+import json
+import unittest
+from datetime import datetime
+from uuid import uuid4
+
+from dinext_msproject.tests.test_profiles import draft, mapping
+
+try:
+    import frappe
+    from frappe.tests.utils import FrappeTestCase
+except ImportError:
+    frappe = None
+    FrappeTestCase = unittest.TestCase
+
+
+@unittest.skipUnless(frappe is not None, "requires a Frappe test site")
+class TestManagedPlan(FrappeTestCase):
+    def setUp(self):
+        from dinext_msproject.tests.fixtures import make_project
+
+        frappe.set_user("Administrator")
+        self.project = make_project()
+
+    def test_creates_one_binding_without_editing_the_native_project(self):
+        from dinext_msproject.api.managed import bind
+
+        modified = frappe.db.get_value("Project", self.project.name, "modified")
+        first = bind(self.project.name)
+        self.assertEqual(first["projectId"], self.project.name)
+        self.assertEqual(bind(self.project.name), first)
+        self.assertEqual(bind(self.project.name, first["planId"]), first)
+        self.assertEqual(bind(self.project.name, str(uuid4())), {"code": "plan_binding_mismatch"})
+        self.assertEqual(frappe.db.count("MS Project Plan Binding", {"project": self.project.name}), 1)
+        self.assertEqual(frappe.db.get_value("Project", self.project.name, "modified"), modified)
+
+    def test_does_not_disclose_binding_to_a_guest(self):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        binding = bind(self.project.name)
+        frappe.set_user("Guest")
+        try:
+            self.assertEqual(bind(self.project.name), {"code": "forbidden"})
+            self.assertEqual(plan_snapshot(self.project.name, binding["planId"]), {"code": "forbidden"})
+        finally:
+            frappe.set_user("Administrator")
+
+    def test_snapshot_needs_a_current_profile_and_the_bound_plan(self):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        binding = bind(self.project.name)
+        self.assertEqual(plan_snapshot(self.project.name, str(uuid4())), {"code": "plan_binding_mismatch"})
+        self.assertEqual(plan_snapshot(self.project.name, binding["planId"], uuid4().hex),
+                         {"code": "profile_not_available"})
+
+    def publish_title_profile(self, profile_id=None, revision=None, only_title=None):
+        from dinext_msproject.api import profiles
+
+        profile_id = profile_id or uuid4().hex
+        profile = draft(mapping("task.title", "subject"))
+        if only_title is not None:
+            profile["rules"] = [{
+                "id": "title-option", "field": "task.title", "operator": "oneOf", "version": 1,
+                "severity": "block", "parameters": {"values": [only_title]},
+            }]
+        saved = profiles.save_draft(profile_id, {
+            "label": "Managed title test", "projectType": None, "isDefault": False, "profile": profile,
+        }, revision)
+        self.assertIn("draftRevision", saved, saved)
+        preview = profiles.preview(profile_id)
+        self.assertEqual(preview["issues"], [])
+        published = profiles.publish(profile_id, str(uuid4()), preview["previewToken"], preview["activeRevision"])
+        self.assertIn("profileVersion", published, published)
+        return profile_id, saved["draftRevision"]
+
+    def test_snapshot_pins_identity_policy_and_server_time(self):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        plan_id = bind(self.project.name)["planId"]
+        profile_id, _ = self.publish_title_profile()
+        result = plan_snapshot(self.project.name, plan_id, profile_id)
+        self.assertEqual((result["siteId"], result["userId"], result["planId"]),
+                         (frappe.local.site, "Administrator", plan_id))
+        self.assertEqual(result["snapshot"]["projectId"], self.project.name)
+        self.assertEqual(result["effectiveProfile"]["profileId"], profile_id)
+        self.assertTrue(result["canWriteProject"])
+        self.assertLess(datetime.fromisoformat(result["serverTime"]), datetime.fromisoformat(result["validUntil"]))
+
+    def start_title_exchange(self, only_title=None):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        task = frappe.get_doc({"doctype": "Task", "project": self.project.name, "subject": "Before"}).insert()
+        plan_id = bind(self.project.name)["planId"]
+        profile_id, revision = self.publish_title_profile(only_title=only_title)
+        result = plan_snapshot(self.project.name, plan_id, profile_id)
+        profile = result["effectiveProfile"]
+        base = result["snapshot"]
+        batch = {
+            "planId": plan_id, "siteId": result["siteId"], "userId": result["userId"],
+            "schemaVersion": 1, "baseRevision": base["revision"], "batchId": str(uuid4()),
+            "profileId": profile_id, "profileVersion": profile["profileVersion"],
+            "templateVersion": profile["templateVersion"], "profileHash": profile["profileHash"],
+            "rulesVersion": profile["rulesVersion"], "catalogVersions": {},
+            "operations": [{
+                "opId": str(uuid4()), "taskId": task.name, "expectedVersion": base["tasks"][0]["version"],
+                "title": "After",
+            }],
+        }
+        return task.name, batch, revision
+
+    def test_managed_batch_replays_with_immutable_scope_after_policy_changes(self):
+        from dinext_msproject.api.managed import apply_batch, receipt
+
+        task_id, batch, revision = self.start_title_exchange()
+        frozen = json.dumps(batch, ensure_ascii=False, indent=2)
+        first = apply_batch(self.project.name, frozen)
+        self.assertEqual(first["applied"], 1)
+        self.assertEqual(first["requestSha256"], hashlib.sha256(frozen.encode("utf-8")).hexdigest())
+        self.assertEqual(frappe.db.get_value("Task", task_id, "subject"), "After")
+        self.publish_title_profile(batch["profileId"], revision, only_title="Different")
+        self.assertEqual(apply_batch(self.project.name, frozen), first)
+        self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), first)
+        self.assertEqual(apply_batch(self.project.name, batch), {"code": "batch_id_reused"})
+        revised_request = {**batch, "rulesVersion": "0" * 64}
+        self.assertEqual(apply_batch(self.project.name, revised_request), {"code": "batch_id_reused"})
+        self.assertEqual(apply_batch(self.project.name, {**batch, "userId": "Other"}), {"code": "forbidden"})
+        version = str(frappe.db.get_value("Task", task_id, "modified"))
+        fresh = {**batch, "batchId": str(uuid4()), "baseRevision": first["revision"],
+                 "operations": [{**batch["operations"][0], "opId": str(uuid4()), "expectedVersion": version}]}
+        self.assertEqual(apply_batch(self.project.name, fresh), {"code": "policy_changed"})
+
+    def test_managed_batch_checks_published_title_rules_before_saving(self):
+        from dinext_msproject.api.managed import apply_batch, receipt
+
+        task_id, batch, _ = self.start_title_exchange(only_title="Allowed")
+        self.assertEqual(apply_batch(self.project.name, batch), {"code": "profile_rule_blocked"})
+        self.assertEqual(frappe.db.get_value("Task", task_id, "subject"), "Before")
+        self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), {"code": "receipt_missing"})

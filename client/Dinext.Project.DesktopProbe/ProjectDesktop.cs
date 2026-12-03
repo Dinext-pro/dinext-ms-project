@@ -10,7 +10,7 @@ namespace Dinext.Project.DesktopProbe;
 internal sealed record TaskDates(int UniqueId, DateTime? Start, DateTime? Finish);
 
 [SupportedOSPlatform("windows")]
-internal sealed class ProjectDesktop : IDisposable
+internal sealed partial class ProjectDesktop : IDisposable
 {
     private const string PredecessorName = "Монтаж";
     private const string SuccessorName = "Проверка";
@@ -87,6 +87,25 @@ internal sealed class ProjectDesktop : IDisposable
 
     public void Create(string path)
     {
+        var project = CreatePlan();
+        var tasks = Get(project, "Tasks");
+        var before = Call(tasks, "Add", PredecessorName)!;
+        var after = Call(tasks, "Add", SuccessorName)!;
+        Set(before, "Manual", false);
+        Set(after, "Manual", false);
+        Set(before, "Duration", ScheduleProbe.InitialDuration);
+        Set(after, "Duration", ScheduleProbe.InitialDuration);
+        Call(Get(after, "TaskDependencies"), "Add", before, FinishToStart, 0);
+        var resource = Call(Get(project, "Resources"), "Add", "Probe resource")!;
+        Call(Get(before, "Assignments"), "Add", Get(before, "ID"), Get(resource, "ID"), 1.0);
+
+        Recalculate();
+        CheckSchedule(afterEdit: false);
+        SaveNative(path);
+    }
+
+    private object CreatePlan()
+    {
         Confirm(Call(_application, "FileNew"), "Create");
         var project = Get(_application, "ActiveProject");
         Set(project, "ScheduleFromStart", true);
@@ -111,20 +130,11 @@ internal sealed class ProjectDesktop : IDisposable
         }
         var holiday = new DateTime(2027, 3, 8);
         Call(Get(calendar, "Exceptions"), "Add", DailyException, holiday, holiday, 1, "Probe holiday");
+        return project;
+    }
 
-        var tasks = Get(project, "Tasks");
-        var before = Call(tasks, "Add", PredecessorName)!;
-        var after = Call(tasks, "Add", SuccessorName)!;
-        Set(before, "Manual", false);
-        Set(after, "Manual", false);
-        Set(before, "Duration", ScheduleProbe.InitialDuration);
-        Set(after, "Duration", ScheduleProbe.InitialDuration);
-        Call(Get(after, "TaskDependencies"), "Add", before, FinishToStart, 0);
-        var resource = Call(Get(project, "Resources"), "Add", "Probe resource")!;
-        Call(Get(before, "Assignments"), "Add", Get(before, "ID"), Get(resource, "ID"), 1.0);
-
-        Recalculate();
-        CheckSchedule(afterEdit: false);
+    private void SaveNative(string path)
+    {
         Confirm(CallNamed(_application, "FileSaveAs", [path, NativeMpp, "MSProject.mpp"],
             ["Name", "Format", "FormatID"]), "Write MPP");
     }

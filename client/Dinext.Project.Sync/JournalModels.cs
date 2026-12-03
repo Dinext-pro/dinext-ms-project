@@ -1,0 +1,241 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Linq;
+using System.Text.Json;
+
+namespace Dinext.Project.Sync;
+
+public sealed class PlanScope
+{
+    public string Site { get; }
+    public string User { get; }
+    public string ProjectId { get; }
+    public string PlanId { get; }
+
+    public PlanScope(string site, string user, string projectId, string planId)
+    {
+        Site = JournalValue.Required(site, nameof(site));
+        User = JournalValue.Required(user, nameof(user));
+        ProjectId = JournalValue.Required(projectId, nameof(projectId));
+        PlanId = JournalValue.Required(planId, nameof(planId));
+    }
+
+    internal string Key => JsonSerializer.Serialize(new[] { Site, User, ProjectId, PlanId });
+}
+
+public sealed class ProfileStamp
+{
+    public string ProfileId { get; }
+    public int ProfileVersion { get; }
+    public int TemplateVersion { get; }
+    public string ProfileHash { get; }
+
+    public ProfileStamp(string profileId, int profileVersion, int templateVersion, string profileHash)
+    {
+        if (profileVersion < 1)
+            throw new ArgumentOutOfRangeException(nameof(profileVersion));
+        if (templateVersion < 1)
+            throw new ArgumentOutOfRangeException(nameof(templateVersion));
+
+        ProfileId = JournalValue.Required(profileId, nameof(profileId));
+        ProfileVersion = profileVersion;
+        TemplateVersion = templateVersion;
+        ProfileHash = JournalValue.Required(profileHash, nameof(profileHash));
+    }
+
+    internal bool Matches(ProfileStamp other) =>
+        ProfileId == other.ProfileId && ProfileVersion == other.ProfileVersion &&
+        TemplateVersion == other.TemplateVersion && ProfileHash == other.ProfileHash;
+}
+
+public sealed class OfflineSnapshot
+{
+    public PlanScope Scope { get; }
+    public int SchemaVersion { get; }
+    public string Revision { get; }
+    public string RulesVersion { get; }
+    public ProfileStamp Profile { get; }
+    public DateTimeOffset ValidFrom { get; }
+    public DateTimeOffset ValidUntil { get; }
+    public bool Complete { get; }
+    public IReadOnlyList<string> EditableFields { get; }
+    public IReadOnlyDictionary<string, string> CatalogVersions { get; }
+
+    public OfflineSnapshot(PlanScope scope, int schemaVersion, string revision, string rulesVersion, ProfileStamp profile,
+        DateTimeOffset validFrom, DateTimeOffset validUntil, bool complete, IReadOnlyList<string> editableFields,
+        IReadOnlyDictionary<string, string> catalogVersions)
+    {
+        if (validFrom >= validUntil)
+            throw new ArgumentOutOfRangeException(nameof(validUntil));
+
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        SchemaVersion = schemaVersion;
+        Revision = JournalValue.Required(revision, nameof(revision));
+        RulesVersion = JournalValue.Required(rulesVersion, nameof(rulesVersion));
+        Profile = profile ?? throw new ArgumentNullException(nameof(profile));
+        ValidFrom = validFrom;
+        ValidUntil = validUntil;
+        Complete = complete;
+        EditableFields = Array.AsReadOnly(editableFields.ToArray());
+        CatalogVersions = new ReadOnlyDictionary<string, string>(
+            catalogVersions.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
+    }
+
+    internal bool SamePolicy(OfflineSnapshot other) =>
+        Profile.Matches(other.Profile) && RulesVersion == other.RulesVersion &&
+        CatalogVersions.Count == other.CatalogVersions.Count &&
+        CatalogVersions.All(pair => other.CatalogVersions.TryGetValue(pair.Key, out var version) && version == pair.Value);
+}
+
+public sealed class FieldChange
+{
+    public string FieldKey { get; }
+    public string? OriginalJson { get; }
+    public string ProposedJson { get; }
+
+    public FieldChange(string fieldKey, string? originalJson, string proposedJson)
+    {
+        FieldKey = JournalValue.Required(fieldKey, nameof(fieldKey));
+        if (originalJson is not null)
+            using (JsonDocument.Parse(originalJson)) { }
+        using (JsonDocument.Parse(proposedJson)) { }
+        OriginalJson = originalJson;
+        ProposedJson = proposedJson;
+    }
+}
+
+public sealed class LocalChange
+{
+    public Guid OpId { get; }
+    public string EntityType { get; }
+    public string EntityId { get; }
+    public string? ExpectedEntityVersion { get; }
+    public IReadOnlyList<FieldChange> Fields { get; }
+
+    public LocalChange(Guid opId, string entityType, string entityId, string? expectedEntityVersion,
+        IReadOnlyList<FieldChange> fields)
+    {
+        OpId = JournalValue.Required(opId, nameof(opId));
+        EntityType = JournalValue.Required(entityType, nameof(entityType));
+        EntityId = JournalValue.Required(entityId, nameof(entityId));
+        ExpectedEntityVersion = expectedEntityVersion;
+        Fields = Array.AsReadOnly(fields.ToArray());
+        if (Fields.Count == 0 || Fields.Any(change => change is null) ||
+            Fields.Select(change => change.FieldKey).Distinct(StringComparer.Ordinal).Count() != Fields.Count)
+            throw new ArgumentException("An operation requires distinct field changes.", nameof(fields));
+    }
+}
+
+public sealed class PlanCheckpoint
+{
+    public Guid Id { get; }
+    public string Fingerprint { get; }
+
+    public PlanCheckpoint(Guid id, string fingerprint)
+    {
+        Id = JournalValue.Required(id, nameof(id));
+        Fingerprint = JournalValue.Required(fingerprint, nameof(fingerprint));
+    }
+
+    internal bool Matches(PlanCheckpoint other) => Id == other.Id && Fingerprint == other.Fingerprint;
+}
+
+public enum EditState { Prepared, Applied, Saved, Queued, Acknowledged, Discarded }
+public enum BatchState { Pending, ReceiptStored, Acknowledged, Conflict }
+public enum RecoveryResult { Unchanged, SaveCompleted, UnsavedDiscarded, ReconciliationRequired }
+
+public sealed class JournalEdit
+{
+    public LocalChange Change { get; }
+    public OfflineSnapshot Snapshot { get; }
+    public EditState State { get; }
+    public Guid? BatchId { get; }
+    public BatchState? FrozenBatchState { get; }
+    public string BeforeFingerprint { get; }
+    public string ExpectedAfterFingerprint { get; }
+
+    internal JournalEdit(LocalChange change, OfflineSnapshot snapshot, EditState state, Guid? batchId,
+        string beforeFingerprint, string expectedAfterFingerprint, BatchState? batchState)
+    {
+        Change = change;
+        Snapshot = snapshot;
+        State = state;
+        BatchId = batchId;
+        FrozenBatchState = batchState;
+        BeforeFingerprint = beforeFingerprint;
+        ExpectedAfterFingerprint = expectedAfterFingerprint;
+    }
+}
+
+public sealed class FrozenBatch
+{
+    public Guid BatchId { get; }
+    public BatchState State { get; }
+    public IReadOnlyList<Guid> OperationIds { get; }
+    public string RequestJson { get; }
+    public string? ReceiptJson { get; }
+    public string? ConflictCode { get; }
+
+    internal FrozenBatch(Guid batchId, BatchState state, Guid[] operationIds, string requestJson, string? receiptJson,
+        string? conflictCode)
+    {
+        BatchId = batchId;
+        State = state;
+        OperationIds = Array.AsReadOnly(operationIds);
+        RequestJson = requestJson;
+        ReceiptJson = receiptJson;
+        ConflictCode = conflictCode;
+    }
+}
+
+public sealed class JournalException : InvalidOperationException
+{
+    public string Code { get; }
+
+    internal JournalException(string code) : base(code) => Code = code;
+}
+
+public sealed class VerifiedServerClock
+{
+    private readonly object _gate = new();
+    private DateTimeOffset? _anchor;
+    private readonly Stopwatch _elapsed = new();
+
+    public DateTimeOffset? UtcNow
+    {
+        get
+        {
+            lock (_gate)
+                return _anchor?.Add(_elapsed.Elapsed);
+        }
+    }
+
+    public void SetServerTime(DateTimeOffset verifiedServerTime)
+    {
+        lock (_gate)
+        {
+            _anchor = verifiedServerTime.ToUniversalTime();
+            _elapsed.Restart();
+        }
+    }
+
+    public void Invalidate()
+    {
+        lock (_gate)
+        {
+            _anchor = null;
+            _elapsed.Reset();
+        }
+    }
+}
+
+internal static class JournalValue
+{
+    public static string Required(string value, string parameter) =>
+        string.IsNullOrWhiteSpace(value) ? throw new ArgumentException("A value is required.", parameter) : value;
+
+    public static Guid Required(Guid value, string parameter) =>
+        value == Guid.Empty ? throw new ArgumentException("A nonempty ID is required.", parameter) : value;
+}

@@ -62,3 +62,39 @@ Profile JSON,JSON профиля
 Enter valid profile JSON.,Введите корректный JSON профиля.
 Use the MS Project Profiles page to change profiles.,Изменяйте профили на странице «Профили MS Project».
 MS Project profiles and their history are retained.,Профили MS Project и их история сохраняются.
+Allowed values,Допустимые значения
+Block,Блокировать
+Catalog bindings,Привязки справочников
+Catalog bindings and rules,Справочники и правила
+Catalog codes must identify a single record.,Каждый код справочника должен определять одну запись.
+DocType and code field,DocType и поле кода
+Each rule ID must be unique.,У каждого правила должен быть свой идентификатор.
+"Enter a rule ID, logical field, operator, and severity.","Укажите идентификатор правила, логическое поле, оператор и режим."
+Enter the supported parameters for this rule.,"Укажите параметры, предусмотренные для этого правила."
+Enter unique catalog aliases in the form catalog.name.,Укажите уникальные ключи справочников в формате catalog.name.
+Numeric range,Числовой диапазон
+Numeric step,Числовой шаг
+Operator,Оператор
+Parameters JSON,Параметры JSON
+Profile rules,Правила профиля
+Required when,Обязательно при условии
+Requires an online check,Требуется проверка на сервере
+Rule ID,Идентификатор правила
+Select a logical key from the field mappings.,Выберите логический ключ из сопоставлений.
+Select a readable catalog and a unique code field.,Выберите доступный справочник и уникальное поле кода.
+Select the DocType linked by the Dinext field.,"Выберите DocType, указанный в поле Dinext."
+Severity,Режим проверки
+The catalog exceeds the supported snapshot size.,Справочник превышает допустимый размер снимка.
+The catalog has an invalid identifier or code.,В справочнике есть недопустимый идентификатор или код.
+The profile has too many rules.,Профиль содержит слишком много правил.
+The rule operator or version is unsupported.,Оператор или версия правила недоступны.
+The rule parameter and its mapped field must have matching types.,Тип параметра правила должен совпадать с типом поля.
+Warning,Предупреждать
+The catalog has no matching code.,Справочник не содержит соответствующий код.
+The rule requires a value.,Для этого правила требуется значение.
+The sample project fields are unavailable.,Поля проекта-образца недоступны.
+Value does not match the configured step.,Значение не соответствует заданному шагу.
+Value is outside the allowed list.,Значение отсутствует в списке допустимых.
+Value is outside the configured range.,Значение выходит за пределы заданного диапазона.
+Values needed to evaluate the rule are unavailable.,Данные для проверки правила недоступны.
+Tasks {0},Задач · {0}

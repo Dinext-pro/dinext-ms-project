@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol, TypedDict, TypeGuard
@@ -39,7 +40,11 @@ class Snapshot(TypedDict):
     tasks: list[TaskValue]
 
 
-class Receipt(TypedDict):
+class _ReceiptProof(TypedDict, total=False):
+    requestSha256: str
+
+
+class Receipt(_ReceiptProof):
     batchId: str
     revision: str
     applied: int
@@ -154,18 +159,19 @@ def snapshot(store: ExchangeStore, project_id: str) -> Snapshot:
     }
 
 
-def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt:
+def apply_batch(
+    store: ExchangeStore, project_id: str, payload: dict, *, context: dict | None = None,
+    validate: Callable[[list[tuple[TaskRecord, str]]], None] | None = None,
+) -> Receipt:
     store.authorize_project(project_id)
     batch = _batch(payload)
-    fingerprint = _digest(payload)
+    fingerprint = _digest(payload if context is None else {**payload, **context})
+    if previous := _matched_receipt(store, project_id, batch.batch_id, fingerprint):
+        return previous
     with store.write_scope(project_id):
         current_revision = store.revision(project_id)
-        previous = store.find_receipt(project_id, batch.batch_id)
-        if previous:
-            previous_fingerprint, response = previous
-            if previous_fingerprint != fingerprint:
-                raise ExchangeError("batch_id_reused", 409)
-            return response
+        if previous := _matched_receipt(store, project_id, batch.batch_id, fingerprint):
+            return previous
         op_ids = [item["opId"] for item in batch.operations]
         if store.previously_applied(project_id, op_ids):
             raise ExchangeError("operation_already_applied", 409)
@@ -177,6 +183,8 @@ def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt
             if task.version != item["expectedVersion"]:
                 raise ExchangeError("stale_task", 409)
             pending.append((task, item["title"]))
+        if validate is not None:
+            validate(pending)
         for task, title in pending:
             if title != task.title:
                 store.save_title(task, title)
@@ -185,8 +193,20 @@ def apply_batch(store: ExchangeStore, project_id: str, payload: dict) -> Receipt
             "revision": store.revision(project_id),
             "applied": len(batch.operations),
         }
+        if context is not None and "requestSha256" in context:
+            response["requestSha256"] = context["requestSha256"]
         store.save_receipt(project_id, batch.batch_id, fingerprint, response, op_ids)
         return response
+
+
+def _matched_receipt(store: ExchangeStore, project_id: str, batch_id: str, fingerprint: str) -> Receipt | None:
+    previous = store.find_receipt(project_id, batch_id)
+    if previous is None:
+        return None
+    previous_fingerprint, response = previous
+    if previous_fingerprint != fingerprint:
+        raise ExchangeError("batch_id_reused", 409)
+    return response
 
 
 def receipt(store: ExchangeStore, project_id: str, batch_id: str) -> Receipt | None:

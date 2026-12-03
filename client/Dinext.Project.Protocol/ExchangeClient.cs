@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,6 +18,7 @@ public sealed class ExchangeClient
     private static readonly Regex ProfileDigest = new(@"\A[0-9a-f]{64}\z");
     private static readonly Regex ProfileIdentifier = new(@"\A[a-z0-9][a-z0-9_-]{0,63}\z");
     private static readonly Regex LogicalKey = new(@"\Atask\.[a-zA-Z][a-zA-Z0-9_.]{0,61}\z");
+    private static readonly Regex CatalogAlias = new(@"\Acatalog\.[a-zA-Z][a-zA-Z0-9_.]{0,61}\z");
     private static readonly Regex FieldName = new(@"\A[a-zA-Z][a-zA-Z0-9_]{0,63}\z");
     private static readonly Regex ProjectSlot = new(@"\ApjTask(?:Text(?:[1-9]|[12][0-9]|30)|(?:Number|Flag)(?:[1-9]|1[0-9]|20)|Date(?:[1-9]|10))\z");
     private readonly HttpClient _http;
@@ -24,10 +26,12 @@ public sealed class ExchangeClient
 
     public ExchangeClient(HttpClient authenticatedClient, Uri site)
     {
-        if (site is null || !site.IsAbsoluteUri || site.Scheme != Uri.UriSchemeHttps ||
+        if (site is null || !site.IsAbsoluteUri ||
+            (site.Scheme != Uri.UriSchemeHttps && (site.Scheme != Uri.UriSchemeHttp || !site.IsLoopback)) ||
             site.UserInfo.Length != 0 || site.Query.Length != 0 || site.Fragment.Length != 0)
         {
-            throw new ArgumentException("Enter the HTTPS site address without credentials or query parameters.", nameof(site));
+            throw new ArgumentException("Enter an HTTPS site or a loopback HTTP site without credentials or query parameters.",
+                nameof(site));
         }
         _http = authenticatedClient ?? throw new ArgumentNullException(nameof(authenticatedClient));
         _endpoint = new Uri(site.AbsoluteUri.TrimEnd('/') + "/api/method/dinext_msproject.api.");
@@ -37,6 +41,47 @@ public sealed class ExchangeClient
     {
         var result = await SendAsync<ProjectSnapshot>(
             HttpMethod.Get, "v1.snapshot?project_id=" + Encode(projectId), null, token).ConfigureAwait(false);
+        return CheckSnapshot(result, projectId);
+    }
+
+    public async Task<PlanBinding> BindPlanAsync(string projectId, Guid? planId = null, CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || planId == Guid.Empty)
+            throw new ArgumentException("A project and a valid existing plan ID are required.");
+        var body = new Dictionary<string, object> { ["project_id"] = projectId };
+        if (planId is not null)
+            body["plan_id"] = planId.Value;
+        var result = await SendAsync<PlanBinding>(HttpMethod.Post, "managed.bind", body, token).ConfigureAwait(false);
+        if (result.ProjectId != projectId || result.PlanId == Guid.Empty || (planId is not null && result.PlanId != planId))
+            throw new ExchangeException(502, "invalid_plan_binding");
+        return result;
+    }
+
+    public async Task<ManagedPlanSnapshot> GetManagedSnapshotAsync(string projectId, Guid planId,
+        string? profileId = null, CancellationToken token = default)
+    {
+        if (planId == Guid.Empty)
+            throw new ArgumentException("Plan ID is required.", nameof(planId));
+        var query = "managed.plan_snapshot?project_id=" + Encode(projectId) + "&plan_id=" + planId.ToString("D");
+        if (profileId is not null)
+            query += "&profile_id=" + Encode(profileId);
+        var result = await SendAsync<ManagedPlanSnapshot>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
+        if (result.PlanId != planId || string.IsNullOrWhiteSpace(result.SiteId) ||
+            string.IsNullOrWhiteSpace(result.UserId) || result.ValidFrom == default ||
+            result.ServerTime < result.ValidFrom || result.ServerTime >= result.ValidUntil ||
+            result.Snapshot is null || result.EffectiveProfile is null)
+        {
+            throw new ExchangeException(502, "invalid_managed_snapshot");
+        }
+        CheckSnapshot(result.Snapshot, projectId);
+        CheckProfile(result.EffectiveProfile, projectId, "managed-plan", profileId);
+        if (!ProfileDigest.IsMatch(result.EffectiveProfile.RulesVersion))
+            throw new ExchangeException(502, "invalid_managed_snapshot");
+        return result;
+    }
+
+    private static ProjectSnapshot CheckSnapshot(ProjectSnapshot result, string projectId)
+    {
         if (result.SchemaVersion != SchemaVersion)
             throw new ExchangeException(409, "schema_unsupported");
         if (result.ProjectId != projectId || string.IsNullOrWhiteSpace(result.Revision) || result.Tasks is null ||
@@ -58,6 +103,11 @@ public sealed class ExchangeClient
         if (profileId is not null)
             query += "&profile_id=" + Encode(profileId);
         var result = await SendAsync<EffectiveProfile>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
+        return CheckProfile(result, projectId, purpose, profileId);
+    }
+
+    private static EffectiveProfile CheckProfile(EffectiveProfile result, string projectId, string purpose, string? profileId)
+    {
         if (result.ProjectId != projectId || (profileId is not null && result.ProfileId != profileId) ||
             !ProfileIdentifier.IsMatch(result.ProfileId ?? "") || result.ProfileVersion < 1 ||
             !ProfileDigest.IsMatch(result.ProfileHash ?? "") || result.Profile?.Template?.Id != purpose)
@@ -75,10 +125,58 @@ public sealed class ExchangeClient
         {
             throw new ExchangeException(502, "invalid_profile");
         }
-        if (result.Profile.Mappings.Any(mapping => mapping.Transform.ValueKind != JsonValueKind.Undefined))
-            throw new ExchangeException(409, "profile_transform_unsupported");
+        var aliases = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var mapping in result.Profile.Mappings.Where(mapping => mapping.Transform.ValueKind != JsonValueKind.Undefined))
+        {
+            var transform = mapping.Transform;
+            var alias = mapping.CatalogAlias;
+            if (purpose == "contractor-export" || !mapping.Target.Field.StartsWith("pjTaskText", StringComparison.Ordinal) ||
+                transform.ValueKind != JsonValueKind.Object || transform.EnumerateObject().Count() != 3 ||
+                !transform.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != "lookupByCode" ||
+                !transform.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number ||
+                !version.TryGetInt32(out var supported) || supported != 1 || alias is null || !CatalogAlias.IsMatch(alias))
+            {
+                throw new ExchangeException(409, "profile_transform_unsupported");
+            }
+            aliases.Add(alias);
+        }
+        if (result.Catalogs is null || !aliases.SetEquals(result.Catalogs.Keys) ||
+            result.Catalogs.Values.Any(catalog => !ValidCatalog(catalog)))
+        {
+            throw new ExchangeException(502, "invalid_profile_catalogs");
+        }
+        if (result.Profile.Rules is null || result.Profile.Rules.Count > 256 ||
+            (result.RulesVersion != "" && !ProfileDigest.IsMatch(result.RulesVersion ?? "")) ||
+            (result.Profile.Rules.Count != 0 && result.RulesVersion == ""))
+        {
+            throw new ExchangeException(502, "invalid_profile_rules");
+        }
+        var kinds = result.Profile.Mappings.ToDictionary(mapping => mapping.Key, mapping => ColumnKind(mapping.Target.Field));
+        var rules = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rule in result.Profile.Rules)
+        {
+            var issue = ProfileRuleEvaluator.RuleError(rule, kinds);
+            if (issue == "unsupported_rule")
+                throw new ExchangeException(409, "profile_rule_unsupported");
+            if (issue is not null || !rules.Add(rule.Id))
+                throw new ExchangeException(502, "invalid_profile_rules");
+        }
         return result;
     }
+
+    private static string ColumnKind(string column)
+    {
+        if (column.StartsWith("pjTaskText", StringComparison.Ordinal)) return "text";
+        if (column.StartsWith("pjTaskNumber", StringComparison.Ordinal)) return "number";
+        return column.StartsWith("pjTaskFlag", StringComparison.Ordinal) ? "flag" : "date";
+    }
+
+    private static bool ValidCatalog(CatalogSnapshot catalog) =>
+        catalog is not null && ProfileDigest.IsMatch(catalog.Version ?? "") &&
+        catalog.Entries is not null && catalog.Entries.Count <= 5000 &&
+        catalog.Entries.All(entry => entry is not null && CatalogSnapshot.ValidValue(entry.Id) && CatalogSnapshot.ValidValue(entry.Code)) &&
+        catalog.Entries.Select(entry => entry.Id).Distinct(StringComparer.Ordinal).Count() == catalog.Entries.Count &&
+        catalog.Entries.Select(entry => entry.Code).Distinct(StringComparer.Ordinal).Count() == catalog.Entries.Count;
 
     private static bool ValidMapping(ProfileMapping mapping, string purpose) =>
         mapping is not null && LogicalKey.IsMatch(mapping.Key ?? "") &&
@@ -104,12 +202,85 @@ public sealed class ExchangeClient
         return CheckReceipt(result, batch.BatchId);
     }
 
+    public static string PrepareManagedTitleBatch(ManagedPlanSnapshot plan, TitleBatch batch)
+    {
+        if (plan is null)
+            throw new ArgumentNullException(nameof(plan));
+        if (batch is null)
+            throw new ArgumentNullException(nameof(batch));
+        var profile = plan.EffectiveProfile;
+        if (plan.PlanId == Guid.Empty || string.IsNullOrWhiteSpace(plan.SiteId) || string.IsNullOrWhiteSpace(plan.UserId) ||
+            profile is null || !ProfileDigest.IsMatch(profile.RulesVersion) ||
+            batch.BatchId == Guid.Empty || string.IsNullOrWhiteSpace(batch.BaseRevision) ||
+            batch.Operations.Count is < 1 or > 100)
+        {
+            throw new ArgumentException("A pinned plan and a non-empty title batch are required.");
+        }
+        return JsonSerializer.Serialize(new
+        {
+            batch.SchemaVersion,
+            batch.BaseRevision,
+            batch.BatchId,
+            batch.Operations,
+            plan.PlanId,
+            plan.SiteId,
+            plan.UserId,
+            profile.ProfileId,
+            profile.ProfileVersion,
+            profile.TemplateVersion,
+            profile.ProfileHash,
+            profile.RulesVersion,
+            CatalogVersions = profile.Catalogs.ToDictionary(entry => entry.Key, entry => entry.Value.Version),
+        }, Json);
+    }
+
+    public async Task<BatchReceipt> ApplyManagedAsync(string projectId, Guid planId, Guid batchId, string frozenBatch,
+        CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || planId == Guid.Empty || batchId == Guid.Empty)
+            throw new ArgumentException("Project, plan and batch IDs are required.");
+        using var batch = JsonDocument.Parse(frozenBatch);
+        var root = batch.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !HasId(root, "planId", planId) || !HasId(root, "batchId", batchId) ||
+            !root.TryGetProperty("operations", out var operations) || operations.ValueKind != JsonValueKind.Array ||
+            operations.GetArrayLength() is < 1 or > 100)
+        {
+            throw new ArgumentException("The frozen batch does not match the requested plan and batch.", nameof(frozenBatch));
+        }
+        var request = new Dictionary<string, string> { ["project_id"] = projectId, ["batch"] = frozenBatch };
+        var receipt = await SendAsync<BatchReceipt>(HttpMethod.Post, "managed.apply_batch", request, token)
+            .ConfigureAwait(false);
+        if (receipt.Applied != operations.GetArrayLength())
+            throw new ExchangeException(502, "invalid_receipt");
+        return CheckManagedReceipt(receipt, batchId, frozenBatch);
+    }
+
+    private static bool HasId(JsonElement value, string name, Guid expected) =>
+        value.TryGetProperty(name, out var id) && id.ValueKind == JsonValueKind.String &&
+        id.TryGetGuid(out var parsed) && parsed == expected;
+
+    public async Task<BatchReceipt?> GetManagedReceiptAsync(string projectId, Guid planId, Guid batchId, string frozenBatch,
+        CancellationToken token = default)
+    {
+        if (planId == Guid.Empty || batchId == Guid.Empty)
+            throw new ArgumentException("Plan and batch IDs are required.");
+        var path = "managed.receipt?project_id=" + Encode(projectId) + "&plan_id=" + planId.ToString("D") +
+            "&batch_id=" + batchId.ToString("D");
+        var receipt = await ReadReceiptAsync(path, batchId, token).ConfigureAwait(false);
+        return receipt is null ? null : CheckManagedReceipt(receipt, batchId, frozenBatch);
+    }
+
     public async Task<BatchReceipt?> GetReceiptAsync(string projectId, Guid batchId, CancellationToken token = default)
+    {
+        var path = "v1.receipt?project_id=" + Encode(projectId) + "&batch_id=" + batchId.ToString("D");
+        return await ReadReceiptAsync(path, batchId, token).ConfigureAwait(false);
+    }
+
+    private async Task<BatchReceipt?> ReadReceiptAsync(string path, Guid batchId, CancellationToken token)
     {
         try
         {
-            var result = await SendAsync<BatchReceipt>(HttpMethod.Get,
-                "v1.receipt?project_id=" + Encode(projectId) + "&batch_id=" + batchId.ToString("D"), null, token)
+            var result = await SendJsonAsync<BatchReceipt>(HttpMethod.Get, path, null, token)
                 .ConfigureAwait(false);
             return CheckReceipt(result, batchId);
         }
@@ -126,15 +297,36 @@ public sealed class ExchangeClient
         return result;
     }
 
-    private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken token) where T : class
+    private static BatchReceipt CheckManagedReceipt(BatchReceipt result, Guid batchId, string frozenBatch)
+    {
+        CheckReceipt(result, batchId);
+        if (!ProfileDigest.IsMatch(result.RequestSha256 ?? ""))
+            throw new ExchangeException(502, "invalid_receipt");
+        using var sha256 = SHA256.Create();
+        var expected = BitConverter.ToString(sha256.ComputeHash(Encoding.UTF8.GetBytes(frozenBatch)))
+            .Replace("-", "").ToLowerInvariant();
+        if (!StringComparer.Ordinal.Equals(result.RequestSha256, expected))
+            throw new ExchangeException(409, "receipt_payload_mismatch");
+        return result;
+    }
+
+    private Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken token) where T : class =>
+        SendJsonAsync<T>(method, path, body is null ? null : JsonSerializer.Serialize(body, Json), token);
+
+    private async Task<T> SendJsonAsync<T>(HttpMethod method, string path, string? body, CancellationToken token) where T : class
     {
         using var request = new HttpRequestMessage(method, new Uri(_endpoint.AbsoluteUri + path));
         if (body is not null)
-            request.Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json");
+            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var response = await _http.SendAsync(request, token).ConfigureAwait(false);
         var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         var statusCode = (int)response.StatusCode;
+        var retryAfter = response.Headers.RetryAfter?.Delta;
+        if (retryAfter is null && response.Headers.RetryAfter?.Date is { } retryDate)
+            retryAfter = retryDate - DateTimeOffset.UtcNow;
+        if (retryAfter < TimeSpan.Zero)
+            retryAfter = TimeSpan.Zero;
         try
         {
             using var document = JsonDocument.Parse(json);
@@ -143,16 +335,16 @@ public sealed class ExchangeClient
                 data.ValueKind == JsonValueKind.Object)
             {
                 if (data.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String)
-                    throw new ExchangeException(statusCode, code.GetString()!);
+                    throw new ExchangeException(statusCode, code.GetString()!, retryAfter, hasServerCode: true);
                 if (response.IsSuccessStatusCode && data.Deserialize<T>(Json) is { } result)
                     return result;
             }
         }
         catch (JsonException)
         {
-            throw new ExchangeException(response.IsSuccessStatusCode ? 502 : statusCode, "invalid_response");
+            throw new ExchangeException(response.IsSuccessStatusCode ? 502 : statusCode, "invalid_response", retryAfter);
         }
-        throw new ExchangeException(response.IsSuccessStatusCode ? 502 : statusCode, "exchange_failed");
+        throw new ExchangeException(response.IsSuccessStatusCode ? 502 : statusCode, "exchange_failed", retryAfter);
     }
 
     private static string Encode(string value)
@@ -167,10 +359,15 @@ public sealed class ExchangeException : Exception
 {
     public int StatusCode { get; }
     public string Code { get; }
+    public TimeSpan? RetryAfter { get; }
+    public bool HasServerCode { get; }
 
-    public ExchangeException(int statusCode, string code) : base($"Dinext exchange failed ({statusCode}, {code}).")
+    public ExchangeException(int statusCode, string code, TimeSpan? retryAfter = null, bool hasServerCode = false)
+        : base($"Dinext exchange failed ({statusCode}, {code}).")
     {
         StatusCode = statusCode;
         Code = code;
+        RetryAfter = retryAfter;
+        HasServerCode = hasServerCode;
     }
 }

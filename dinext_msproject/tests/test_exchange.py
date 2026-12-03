@@ -1,6 +1,7 @@
 import copy
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 from uuid import UUID
 
 from dinext_msproject.exchange import ExchangeError, TaskRecord, apply_batch, receipt, snapshot
@@ -115,6 +116,11 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(applied, self.apply())
         self.assertEqual(applied, receipt(self.store, "P-1", BATCH))
         self.assertEqual(self.store.save_count, 1)
+
+    def test_receipt_replay_does_not_require_a_current_revision(self):
+        applied = self.apply()
+        with patch.object(self.store, "revision", side_effect=ExchangeError("project_too_large", 422)):
+            self.assertEqual(self.apply(), applied)
 
     def test_replay_with_other_content_conflicts(self):
         self.apply()

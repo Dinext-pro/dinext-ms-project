@@ -92,3 +92,38 @@ class ProfileTests(unittest.TestCase):
         report = self.preview({**draft(mapping()), "schemaVersion": 3})
         self.assertIsNone(report["profileHash"])
         self.assertEqual(report["issues"], [{"key": "", "code": "schema_unsupported"}])
+
+    def test_catalog_binding_targets_the_task_link_and_pins_site_configuration(self):
+        item = mapping(field="custom_lookup")
+        item["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.workZone"}
+        self.fields["custom_lookup"] = TaskField("code", can_write=True, external=False, link_to="Work Zone")
+        self.assertEqual(self.preview(draft(item))["issues"], [{"key": "task.zone", "code": "unbound_catalog"}])
+
+        bindings = {"catalog.workZone": {"doctype": "Work Zone", "codeField": "code"}}
+        report = preview(draft(item), self.fields.get, catalog_bindings=bindings)
+        self.assertEqual(report["issues"], [])
+        bindings["catalog.workZone"]["codeField"] = "name"
+        self.assertNotEqual(report["profileHash"], preview(draft(item), self.fields.get, catalog_bindings=bindings)["profileHash"])
+        bindings["catalog.workZone"]["doctype"] = "Other Records"
+        mismatched = preview(draft(item), self.fields.get, catalog_bindings=bindings)
+        self.assertEqual(mismatched["issues"], [{"key": "task.zone", "code": "catalog_source_mismatch"}])
+
+    def test_unknown_rule_fields_and_operators_prevent_publication(self):
+        valid_rule = {"id": "bounded-effort", "field": "task.effort", "operator": "range", "version": 1,
+                      "severity": "block", "parameters": {"min": 0, "max": 8}}
+        profile = {**draft(mapping("task.effort", "custom_cost", "pjTaskNumber8")), "rules": [valid_rule]}
+        report = self.preview(profile)
+        self.assertEqual(report["issues"], [])
+        self.assertIsNotNone(report["profileHash"])
+        self.assertEqual(
+            self.preview({**profile, "rules": [{**valid_rule, "field": "task.hidden"}]})["issues"],
+            [{"key": "task.hidden", "code": "unknown_rule_field"}],
+        )
+        self.assertEqual(
+            self.preview({**profile, "rules": [{**valid_rule, "version": 2}]})["issues"],
+            [{"key": "task.effort", "code": "unsupported_rule"}],
+        )
+
+    def test_empty_rules_preserve_legacy_profile_identity(self):
+        legacy = draft(mapping())
+        self.assertEqual(self.preview(legacy)["profileHash"], self.preview({**legacy, "rules": []})["profileHash"])

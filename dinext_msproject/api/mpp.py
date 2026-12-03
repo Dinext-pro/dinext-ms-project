@@ -1,0 +1,219 @@
+"""Preview and confirm the supported initial import into an existing draft Project."""
+
+import hmac
+import json
+import re
+
+import frappe
+from frappe.model import get_permitted_fields
+from frappe.model.workflow import get_workflow, get_workflow_name
+from frappe.utils import getdate
+from frappe.utils.file_manager import get_max_file_size
+
+from dinext_msproject import mpp_import, profile_service
+from dinext_msproject.api.v1 import _error
+from dinext_msproject.exchange import ExchangeError, _digest, _uuid
+from dinext_msproject.frappe_store import FrappeExchangeStore
+
+_IMPORT = "MS Project Initial Import"
+_TASK_FIELDS = ("subject", "project", "status")
+_GANTT_DATE_HOOK = "dinext_project_tasks_gantt.task_dates.handlers.before_validate_task"
+_GANTT_DATE_DEFAULTS = "dinext_project_tasks_gantt.task_dates.preventive.apply_duration_date_defaults"
+
+
+def _authorize(project_id: str, *, lock: bool = False):
+    project = FrappeExchangeStore().read_project(project_id)
+    if lock:
+        project = frappe.get_doc("Project", project.name, for_update=True)
+    if not (project.has_permission("read") and project.has_permission("write") and frappe.has_permission("Task", "create")):
+        raise ExchangeError("forbidden", 403)
+    return project
+
+
+def _target_issue(project, *, lock: bool = False) -> str | None:
+    if project.docstatus != 0 or project.status not in (None, "", "Open"):
+        return "target_not_draft"
+    if get_workflow_name("Project"):
+        workflow = get_workflow("Project")
+        if not workflow.states or project.get(workflow.workflow_state_field) != workflow.states[0].state:
+            return "target_not_draft"
+    if frappe.db.get_value("Task", {"project": project.name}, "name", for_update=lock):
+        return "target_not_empty"
+    writable = set(get_permitted_fields("Task", permission_type="write"))
+    fields = frappe.get_meta("Task")
+    if any(name not in writable or not (field := fields.get_field(name)) or field.read_only for name in _TASK_FIELDS):
+        return "task_fields_not_writable"
+    if not frappe.has_permission("File", "create"):
+        return "source_attachment_permission_denied"
+    return None
+
+
+def _worker_access(worker_id: str) -> bool:
+    if not frappe.db.exists("DocType", "Worker"):
+        return False
+    try:
+        worker = frappe.get_doc("Worker", worker_id)
+    except frappe.DoesNotExistError:
+        frappe.clear_last_message()
+        return False
+    return worker.has_permission("read")
+
+
+def _input(source_name: str, source_base64: str, extraction: dict, worker_bindings: dict | None,
+           profile_id: str | None, compatibility_confirmed: bool, accept_default_dates: bool) -> tuple[bytes, dict, str]:
+    if not isinstance(extraction, dict):
+        raise ExchangeError("invalid_mpp_extraction", 422)
+    bindings = {} if worker_bindings is None else worker_bindings
+    if not mpp_import.valid_worker_bindings(bindings):
+        raise ExchangeError("invalid_worker_bindings", 422)
+    if type(compatibility_confirmed) is not bool:
+        raise ExchangeError("invalid_compatibility_confirmation", 422)
+    if type(accept_default_dates) is not bool:
+        raise ExchangeError("invalid_default_dates_confirmation", 422)
+    source = mpp_import.decode_source(source_base64, source_name, extraction.get("sourceSha256"),
+                                      max_bytes=get_max_file_size())
+    request = mpp_import.request_hash(extraction, source_name, profile_id, bindings, compatibility_confirmed,
+                                      accept_default_dates=accept_default_dates)
+    return source, bindings, request
+
+
+def _token(project, request: str, profile: dict, target_dates: dict) -> str:
+    secret = frappe.conf.get("encryption_key") or frappe.conf.get("db_password")
+    if not isinstance(secret, str) or not secret:
+        raise ExchangeError("import_signing_unavailable", 409)
+    scope = [frappe.local.site, frappe.session.user, project.name, str(project.modified)]
+    return mpp_import.preview_token(secret.encode("utf-8"), scope, request, profile, target_dates)
+
+
+def _task_dates(task) -> dict[str, str | None]:
+    return {key: getdate(value).isoformat() if value else None
+            for key, value in (("start", task.exp_start_date), ("finish", task.exp_end_date))}
+
+
+def _expected_task_dates(project_id: str) -> dict[str, str | None]:
+    task = frappe.new_doc("Task", project=project_id, status="Open")
+    hooks = frappe.get_doc_hooks().get("Task", {}).get("before_validate", [])
+    if _GANTT_DATE_HOOK in hooks:
+        frappe.get_attr(_GANTT_DATE_DEFAULTS)(task)
+    return _task_dates(task)
+
+
+def _report(project, source: bytes, extraction: dict, bindings: dict, profile: dict,
+            compatibility_confirmed: bool, target_issue: str | None, target_dates: dict,
+            accept_default_dates: bool) -> tuple[dict, dict]:
+    report, tasks = mpp_import.review(extraction, profile, bindings, compatibility_confirmed=compatibility_confirmed,
+                                      worker_access=_worker_access)
+    if not mpp_import.has_native_header(source) and report["status"] != "wrong_format":
+        report["issues"].append(mpp_import._issue("wrong_format", "source"))
+    if target_issue:
+        report["issues"].append(mpp_import._issue(target_issue, "project", project.name))
+    when_unscheduled = bool(tasks) and not any(issue["severity"] == "block" for issue in report["issues"])
+    if when_unscheduled:
+        report["targetDefaultDates"] = target_dates
+        if any(target_dates.values()):
+            for uid in tasks:
+                code = "native_task_default_dates" if accept_default_dates else "default_dates_not_confirmed"
+                issue = mpp_import._issue(code, "task", uid, field="expected_dates",
+                                          source={"start": None, "finish": None}, expected=target_dates)
+                if accept_default_dates:
+                    issue["severity"] = "warning"
+                report["issues"].append(issue)
+    report.update({"projectId": project.name, "sourceSha256": extraction["sourceSha256"],
+                   "profile": mpp_import.profile_pin(profile), "canCommit": bool(tasks) and not any(
+                       issue["severity"] == "block" for issue in report["issues"]), "previewToken": None})
+    return report, tasks
+
+
+@frappe.whitelist(methods=["POST"])
+def preview_import(project_id: str, source_name: str, source_base64: str, extraction: dict,
+                   worker_bindings: dict | None = None, profile_id: str | None = None,
+                   compatibility_confirmed: bool = False, accept_default_dates: bool = False):
+    try:
+        project = _authorize(project_id)
+        source, bindings, request = _input(source_name, source_base64, extraction, worker_bindings, profile_id,
+                                           compatibility_confirmed, accept_default_dates)
+        profile = profile_service.resolve(project.name, "initial-import", profile_id)
+        target_issue = ("project_already_imported" if frappe.db.exists(_IMPORT, {"project": project.name})
+                        else _target_issue(project))
+        target_dates = _expected_task_dates(project.name)
+        report, _tasks = _report(project, source, extraction, bindings, profile, compatibility_confirmed, target_issue,
+                                 target_dates, accept_default_dates)
+        if report["canCommit"]:
+            report["previewToken"] = _token(project, request, profile, target_dates)
+        return report
+    except ExchangeError as error:
+        return _error(error)
+
+
+def _insert_tasks(project_id: str, tasks: dict[int, dict], target_dates: dict) -> dict[str, str]:
+    result = {}
+    for uid, fields in tasks.items():
+        task = frappe.get_doc({"doctype": "Task", "project": project_id, "status": "Open", **fields}).insert()
+        task.reload()
+        if not task.has_permission("read"):
+            raise ExchangeError("task_not_readable", 403)
+        if (task.project != project_id or task.subject != fields["subject"] or task.status != "Open"
+                or _task_dates(task) != target_dates or task.docstatus != 0):
+            raise ExchangeError("native_task_changed", 422)
+        result[str(uid)] = task.name
+    return result
+
+
+@frappe.whitelist(methods=["POST"])
+def commit_import(project_id: str, source_name: str, source_base64: str, extraction: dict, preview_token: str,
+                  request_id: str, worker_bindings: dict | None = None, profile_id: str | None = None,
+                  compatibility_confirmed: bool = False, accept_default_dates: bool = False):
+    savepoint = "dinext_msproject_initial_import"
+    frappe.db.savepoint(savepoint)
+    attachment = None
+    try:
+        _authorize(project_id)
+        source, bindings, request = _input(source_name, source_base64, extraction, worker_bindings, profile_id,
+                                           compatibility_confirmed, accept_default_dates)
+        request_id = _uuid(request_id)
+        if not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token):
+            raise ExchangeError("invalid_preview_token", 422)
+        fingerprint = _digest([request, preview_token])
+        project = _authorize(project_id, lock=True)
+        existing = frappe.db.get_value(_IMPORT, {"project": project.name},
+                                       ["owner", "request_id", "fingerprint", "response_json"],
+                                       as_dict=True, for_update=True)
+        if existing:
+            if existing.owner != frappe.session.user or existing.request_id != request_id:
+                raise ExchangeError("project_already_imported", 409)
+            if existing.fingerprint != fingerprint:
+                raise ExchangeError("request_id_reused", 409)
+            return json.loads(existing.response_json)
+        profile = profile_service.resolve(project.name, "initial-import", profile_id, lock=True)
+        target_dates = _expected_task_dates(project.name)
+        if not hmac.compare_digest(_token(project, request, profile, target_dates), preview_token):
+            raise ExchangeError("preview_changed", 409)
+        target_issue = _target_issue(project, lock=True)
+        report, tasks = _report(project, source, extraction, bindings, profile, compatibility_confirmed, target_issue,
+                                target_dates, accept_default_dates)
+        if not report["canCommit"]:
+            raise ExchangeError(target_issue or "mpp_import_blocked", 409 if target_issue else 422)
+        task_ids = _insert_tasks(project.name, tasks, target_dates)
+        attachment = frappe.get_doc({"doctype": "File", "file_name": source_name, "is_private": 1, "content": source,
+                                     "attached_to_doctype": "Project", "attached_to_name": project.name})
+        attachment.insert()
+        if not attachment.is_private or attachment.attached_to_name != project.name:
+            raise ExchangeError("source_attachment_failed", 422)
+        result = {"status": "draft", "requestId": request_id, "projectId": project.name, "taskIds": task_ids,
+                  "sourceSha256": extraction["sourceSha256"], "sourceFileId": attachment.name, "profile": report["profile"]}
+        frappe.get_doc({"doctype": _IMPORT, "project": project.name, "request_id": request_id, "fingerprint": fingerprint,
+                        "response_json": json.dumps(result, ensure_ascii=False),
+                        "review_json": json.dumps(report, ensure_ascii=False)}).insert(ignore_permissions=True)
+        return result
+    except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+        frappe.db.rollback()
+        return _error(ExchangeError("import_busy", 409))
+    except (ExchangeError, frappe.PermissionError, frappe.ValidationError) as error:
+        frappe.db.rollback(save_point=savepoint)
+        if attachment is not None:
+            attachment.on_rollback()
+        if not isinstance(error, ExchangeError):
+            frappe.clear_last_message()
+            error = (ExchangeError("forbidden", 403) if isinstance(error, frappe.PermissionError)
+                     else ExchangeError("native_import_validation_failed", 422))
+        return _error(error)

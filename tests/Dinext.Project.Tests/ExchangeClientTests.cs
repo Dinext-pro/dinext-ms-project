@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Dinext.Project.Protocol;
@@ -33,6 +34,21 @@ public sealed class ExchangeClientTests
         Assert.Equal("pjTaskText12", Assert.Single(result.Profile.Mappings).Target.Field);
         Assert.Equal("/tenant/api/method/dinext_msproject.api.profiles.resolve", handler.Uri?.AbsolutePath);
         Assert.Equal("?project_id=P%20%2F%20001&purpose=managed-plan&profile_id=site-default", handler.Uri?.Query);
+    }
+
+    [Fact]
+    public async Task ResolvesVersionedLookupWithPublishedCatalog()
+    {
+        var published = PublishedProfile
+            .Replace("\"direction\":\"both\"", "\"direction\":\"both\",\"transform\":{\"id\":\"lookupByCode\",\"version\":1,\"catalog\":\"catalog.workZone\"}")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"catalogs\":{{\"catalog.workZone\":{{\"version\":\"{new string('b', 64)}\",\"entries\":[{{\"id\":\"work-zone-1\",\"code\":\"A\"}}]}}}},\"profile\":");
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, published)));
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+
+        var result = await client.GetEffectiveProfileAsync("P / 001", "managed-plan", "site-default");
+
+        Assert.Equal(new string('a', 64), result.RulesVersion);
+        Assert.Equal("work-zone-1", result.Catalogs["catalog.workZone"].Lookup("A", importToDinext: true));
     }
 
     [Theory]
@@ -71,6 +87,103 @@ public sealed class ExchangeClientTests
         Assert.Equal("Монтаж", Assert.Single(snapshot.Tasks).Title);
         Assert.Equal("revision-17", snapshot.Revision);
         Assert.Equal("?project_id=P%20%2F%20001", handler.Uri?.Query);
+    }
+
+    [Fact]
+    public async Task ReadsADinextSnapshotForTheBoundPlanOnLocalhost()
+    {
+        var plan = Guid.Parse("0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9");
+        var published = PublishedProfile.Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        using var profile = JsonDocument.Parse(published);
+        var effective = profile.RootElement.GetProperty("message").GetRawText();
+        var response = """
+            {"message":{"planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9","siteId":"localhost",
+              "userId":"reader@example.test","serverTime":"2026-12-03T08:00:00+00:00",
+              "validFrom":"2026-12-03T08:00:00+00:00","validUntil":"2026-12-03T09:00:00+00:00",
+              "canWriteProject":true,"snapshot":{"schemaVersion":1,"projectId":"P / 001","revision":"r17","tasks":[]},
+              "effectiveProfile":PROFILE}}
+            """.Replace("PROFILE", effective);
+        var handler = new Transport(_ => Reply(HttpStatusCode.OK, response));
+        using var http = new HttpClient(handler);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var snapshot = await client.GetManagedSnapshotAsync("P / 001", plan, "site-default");
+
+        Assert.Equal("r17", snapshot.Snapshot.Revision);
+        Assert.Equal(3, snapshot.EffectiveProfile.ProfileVersion);
+        Assert.Equal("reader@example.test", snapshot.UserId);
+        Assert.Equal(TimeSpan.FromHours(1), snapshot.ValidUntil - snapshot.ServerTime);
+        Assert.Equal("/api/method/dinext_msproject.api.managed.plan_snapshot", handler.Uri?.AbsolutePath);
+        var error = await Assert.ThrowsAsync<ExchangeException>(() => client.GetManagedSnapshotAsync("P / 001",
+            Guid.NewGuid()));
+        Assert.Equal("invalid_managed_snapshot", error.Code);
+    }
+
+    [Fact]
+    public async Task BindsAndChecksTheExistingPlanUnderTheSameProject()
+    {
+        var plan = Guid.Parse("0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9");
+        var handler = new Transport(_ => Reply(HttpStatusCode.OK, """
+            {"message":{"projectId":"P-1","planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9"}}
+            """));
+        using var http = new HttpClient(handler);
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+
+        var binding = await client.BindPlanAsync("P-1", plan);
+
+        Assert.Equal(plan, binding.PlanId);
+        Assert.Equal(HttpMethod.Post, handler.Method);
+        Assert.Equal("/api/method/dinext_msproject.api.managed.bind", handler.Uri?.AbsolutePath);
+        using var request = JsonDocument.Parse(handler.Body!);
+        Assert.Equal(plan, request.RootElement.GetProperty("plan_id").GetGuid());
+    }
+
+    [Fact]
+    public async Task SendsTheFrozenManagedBatchVerbatimAndLooksUpItsScopedReceipt()
+    {
+        var plan = Guid.NewGuid();
+        var batchId = Guid.NewGuid();
+        var operationId = Guid.NewGuid();
+        var published = PublishedProfile.Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        using var profile = JsonDocument.Parse(published);
+        var snapshot = new ManagedPlanSnapshot
+        {
+            PlanId = plan, SiteId = "localhost", UserId = "manager@example.test",
+            Snapshot = new ProjectSnapshot { Revision = "r1" },
+            EffectiveProfile = profile.RootElement.GetProperty("message").Deserialize<EffectiveProfile>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!,
+        };
+        var frozen = ExchangeClient.PrepareManagedTitleBatch(snapshot,
+            new TitleBatch(batchId, "r1", new[] { new RenameTask(operationId, "T-1", "v3", "Монтаж") }));
+        using var request = JsonDocument.Parse(frozen);
+        Assert.Equal("manager@example.test", request.RootElement.GetProperty("userId").GetString());
+        Assert.Equal(new string('a', 64), request.RootElement.GetProperty("rulesVersion").GetString());
+        Assert.Equal(3, request.RootElement.GetProperty("profileVersion").GetInt32());
+        Assert.Equal(operationId, request.RootElement.GetProperty("operations")[0].GetProperty("opId").GetGuid());
+
+        var sameBytes = frozen.Insert(1, "\n  ");
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sameBytes))).ToLowerInvariant();
+        var handler = new Transport(_ => Reply(HttpStatusCode.OK,
+            $$"""{"message":{"batchId":"{{batchId:D}}","revision":"r2","applied":1,"requestSha256":"{{hash}}"} }"""));
+        using var http = new HttpClient(handler);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        var receipt = await client.ApplyManagedAsync("P / 001", plan, batchId, sameBytes);
+
+        Assert.Equal(batchId, receipt.BatchId);
+        Assert.Equal("/api/method/dinext_msproject.api.managed.apply_batch", handler.Uri?.AbsolutePath);
+        using var envelope = JsonDocument.Parse(handler.Body!);
+        Assert.Equal("P / 001", envelope.RootElement.GetProperty("project_id").GetString());
+        Assert.Equal(sameBytes, envelope.RootElement.GetProperty("batch").GetString());
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ApplyManagedAsync("P / 001", Guid.NewGuid(),
+            batchId, sameBytes));
+
+        var recovered = await client.GetManagedReceiptAsync("P / 001", plan, batchId, sameBytes);
+        Assert.Equal(receipt.Revision, recovered?.Revision);
+        Assert.Equal("/api/method/dinext_msproject.api.managed.receipt", handler.Uri?.AbsolutePath);
+        Assert.Equal($"?project_id=P%20%2F%20001&plan_id={plan:D}&batch_id={batchId:D}", handler.Uri?.Query);
+        var mismatched = await Assert.ThrowsAsync<ExchangeException>(() =>
+            client.GetManagedReceiptAsync("P / 001", plan, batchId, frozen));
+        Assert.Equal("receipt_payload_mismatch", mismatched.Code);
     }
 
     [Fact]

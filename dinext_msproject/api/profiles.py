@@ -69,5 +69,6 @@ def rollback(profile_id: str, rollback_version: int, request_id: str, preview_to
 
 
 @frappe.whitelist(methods=["GET"])
-def resolve(project_id: str, purpose: str, profile_id: str | None = None):
+def resolve(project_id: str, purpose: str, profile_id: str | None = None) -> service.EffectiveProfileResponse | dict[str, str]:
+    """Return the active profile and the readable catalogs for a project."""
     return _run(service.resolve, project_id, purpose, profile_id)
