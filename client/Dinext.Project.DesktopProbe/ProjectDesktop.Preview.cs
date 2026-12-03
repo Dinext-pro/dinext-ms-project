@@ -143,12 +143,32 @@ internal sealed partial class ProjectDesktop
         }
         foreach (var exception in CollectionItems(Get(calendar, "Exceptions")))
         {
-            if (HasWorkingShift(exception, firstShift: 1) || Number(exception, "Occurrences") != 1 ||
-                Date(exception, "Start")?.Date != Date(exception, "Finish")?.Date)
-            {
-                issues.Add(new("unsupported_calendar_exception", Calendar: name));
-            }
+            if (MppPreview.CheckCalendarException(name, ReadCalendarExceptionEvidence(exception)) is { } issue)
+                issues.Add(issue);
         }
+    }
+
+    private static MppCalendarExceptionEvidence ReadCalendarExceptionEvidence(object exception)
+    {
+        var workingShifts = 0;
+        var incompleteShifts = 0;
+        for (var shift = 1; shift <= 5; shift++)
+        {
+            var interval = Get(exception, $"Shift{shift}");
+            var start = Time(interval, "Start");
+            var finish = Time(interval, "Finish");
+            if (start == finish)
+                continue;
+            if (start is not null && finish is not null)
+                workingShifts++;
+            else
+                incompleteShifts++;
+        }
+
+        var firstDate = Date(exception, "Start")?.Date;
+        var lastDate = Date(exception, "Finish")?.Date;
+        return new(Number(exception, "Index"), Number(exception, "Type"), Number(exception, "Occurrences"),
+            firstDate.HasValue && firstDate == lastDate, workingShifts, incompleteShifts);
     }
 
     private static bool HasWorkingShift(object day, int firstShift)

@@ -1,9 +1,13 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Dinext.Project.DesktopProbe;
 
 internal sealed record MppPreviewIssue(string Code, int? TaskUniqueId = null, int? ResourceUniqueId = null,
-    int? AssignmentUniqueId = null, string? Calendar = null);
+    int? AssignmentUniqueId = null, string? Calendar = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MppCalendarExceptionEvidence? CalendarException = null);
+internal sealed record MppCalendarExceptionEvidence(int Index, int Type, int Occurrences, bool IsSingleDay,
+    int WorkingShiftCount, int IncompleteShiftCount);
 internal sealed record MppScheduleDifference(int TaskUniqueId, string Field, JsonElement Saved, JsonElement Recalculated,
     double? MinutesDelta, bool RequiresReview);
 internal sealed record MppTaskPosition(int TaskUniqueId, int RowId, int? ParentUniqueId);
@@ -16,6 +20,20 @@ internal static class MppPreview
 {
     private const int WorkingMinutes = 3;
     private static readonly DesktopTaskSchedule EmptyTaskSchedule = new(null, null, null, null, null, null);
+
+    public static string? NormalizeTaskCalendar(string? raw, IReadOnlySet<string> baseCalendarNames)
+    {
+        if (string.IsNullOrEmpty(raw) || (raw is "None" or "Нет" && !baseCalendarNames.Contains(raw)))
+            return null;
+        return raw;
+    }
+
+    public static MppPreviewIssue? CheckCalendarException(string calendar, MppCalendarExceptionEvidence evidence)
+    {
+        if (evidence is { Occurrences: 1, IsSingleDay: true, WorkingShiftCount: 0, IncompleteShiftCount: 0 })
+            return null;
+        return new("unsupported_calendar_exception", Calendar: calendar, CalendarException: evidence);
+    }
 
     public static MppScheduleDifference[] CompareSchedules(DesktopSchedule saved, DesktopSchedule recalculated)
     {

@@ -36,11 +36,13 @@ internal sealed partial class ProjectDesktop
         var resourceRows = resources.Select(resource =>
             new DesktopResource(Number(resource, "UniqueID"), (string)Get(resource, "Name"),
                 (string)Get(resource, "BaseCalendar"))).ToArray();
+        var baseCalendarNames = CollectionItems(Get(project, "BaseCalendars"))
+            .Select(calendar => (string)Get(calendar, "Name")).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var calendarDays = calendars.SelectMany(calendar => ReadWeekdays(calendar.Calendar, calendar.Name)).ToArray();
         var exceptions = calendars.SelectMany(calendar => ReadCalendarExceptions(calendar.Calendar, calendar.Name)).ToArray();
         return new DesktopSchedule(
             Date(project, "StatusDate"),
-            tasks.Select(ReadScheduleTask).ToArray(),
+            tasks.Select(task => ReadScheduleTask(task, baseCalendarNames)).ToArray(),
             dependencies.OrderBy(link => link.FromUniqueId).ThenBy(link => link.ToUniqueId).ToArray(),
             assignments.OrderBy(item => item.UniqueId).ToArray(),
             resourceRows,
@@ -48,7 +50,7 @@ internal sealed partial class ProjectDesktop
             exceptions);
     }
 
-    private static DesktopTask ReadScheduleTask(object task)
+    private static DesktopTask ReadScheduleTask(object task, IReadOnlySet<string> baseCalendarNames)
     {
         var manual = (bool)Get(task, "Manual");
         var summary = (bool)Get(task, "Summary");
@@ -57,7 +59,7 @@ internal sealed partial class ProjectDesktop
             Number(task, "UniqueID"), (string)Get(task, "Name"), (string)Get(task, "WBS"),
             Number(task, "OutlineLevel"), manual, summary, (bool)Get(task, "Milestone"),
             summary ? null : Number(task, "Type"), summary ? null : (bool)Get(task, "EffortDriven"),
-            calendar is null or "" or "None" ? null : calendar,
+            MppPreview.NormalizeTaskCalendar(calendar, baseCalendarNames),
             new DesktopTaskSchedule(Date(task, "Start"), Date(task, "Finish"), ReadNumber(task, "Duration"),
                 manual ? null : (bool)Get(task, "Critical"),
                 manual ? null : ReadNumber(task, "TotalSlack"),

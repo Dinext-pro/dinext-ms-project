@@ -90,8 +90,14 @@ namespace Dinext.Project.AddIn
         private void BeforeTaskDelete(MSP.Task task, MSP.EventInfo info) =>
             Before(SingleActivePlan(), "Task.Delete", info, uniqueId: task.UniqueID);
 
-        private void BeforeResourceChange(MSP.Resource resource, MSP.PjField field, object value, MSP.EventInfo info) =>
-            Before(SingleActivePlan(), "Resource.Change", info, (int)field, resource.UniqueID);
+        private void BeforeResourceChange(MSP.Resource resource, MSP.PjField field, object value, MSP.EventInfo info)
+        {
+            var action = field == MSP.PjField.pjResourceBaselineWork || field == MSP.PjField.pjResourceBaselineCost ||
+                field == MSP.PjField.pjResourceBaselineBudgetWork || field == MSP.PjField.pjResourceBaselineBudgetCost
+                ? "Resource.Baseline"
+                : "Resource.Change";
+            Before(SingleActivePlan(), action, info, (int)field, resource.UniqueID);
+        }
 
         private void BeforeResourceNew(MSP.Project project, MSP.EventInfo info) =>
             Before(project, "Resource.New", info);

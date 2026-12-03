@@ -64,6 +64,26 @@ public sealed class DraftMppTests
         }));
     }
 
+    [Fact]
+    public void DraftScheduleRejectionIdentifiesNonemptyFieldsWithoutQuotingDatesOrCustomText()
+    {
+        var manifest = DraftMpp.Parse(Manifest($$"""{"taskId":"{{TaskId}}","name":"Эскиз"}"""));
+        var artifact = Readback();
+        var row = artifact.Model.Tasks[0];
+        var scheduled = row with { Schedule = row.Schedule with { Start = new DateTime(2027, 3, 5), DurationMinutes = 480 } };
+        var fields = artifact.Fields[0] with { StartText = "Текст поля", FinishText = "НД", DurationText = "?" };
+        var error = Assert.Throws<InvalidDataException>(() => DraftMpp.CheckReadback(manifest, artifact with
+        {
+            Model = artifact.Model with { Tasks = [scheduled] },
+            Fields = [fields],
+        }));
+
+        Assert.Contains("Start=set, Finish=unset, DurationMinutes=480", error.Message);
+        Assert.Contains("StartText=nonempty (10 characters), FinishText='НД', DurationText='?'", error.Message);
+        Assert.DoesNotContain("Текст поля", error.Message);
+        Assert.DoesNotContain("2027", error.Message);
+    }
+
     private static byte[] Manifest(string rows, string kind = "draft") =>
         Encoding.UTF8.GetBytes($$"""{"schemaVersion":1,"kind":"{{kind}}","revisionId":"{{Revision}}","tasks":[{{rows}}]}""");
 

@@ -70,6 +70,62 @@ public sealed class MppPreviewTests
             issue => issue.Code == "recalculation_changed_dependencies");
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("None")]
+    [InlineData("Нет")]
+    public void MissingTaskCalendarDoesNotCreateAnUnresolvedReference(string? raw)
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Standard" };
+        Assert.Null(MppPreview.NormalizeTaskCalendar(raw, known));
+    }
+
+    [Theory]
+    [InlineData("None")]
+    [InlineData("Нет")]
+    public void KnownCalendarNamedLikeASentinelIsPreserved(string name)
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        Assert.Equal(name, MppPreview.NormalizeTaskCalendar(name, known));
+    }
+
+    [Fact]
+    public void UnrecognizedCalendarStillBlocksExtraction()
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Standard" };
+        var model = Model();
+        var calendar = MppPreview.NormalizeTaskCalendar("Особый", known);
+        var changed = model with { Tasks = [model.Tasks[0] with { Calendar = calendar }, model.Tasks[1]] };
+
+        Assert.Contains(MppPreview.CheckStructure(changed),
+            issue => issue is { Code: "unresolved_task_calendar", TaskUniqueId: 7, Calendar: "Особый" });
+    }
+
+    [Theory]
+    [InlineData(1, true, 0, 0, false)]
+    [InlineData(2, true, 0, 0, true)]
+    [InlineData(1, false, 0, 0, true)]
+    [InlineData(1, true, 1, 0, true)]
+    [InlineData(1, true, 0, 1, true)]
+    public void CalendarExceptionReportsEachUnsupportedShape(int occurrences, bool isSingleDay,
+        int workingShiftCount, int incompleteShiftCount, bool blocks)
+    {
+        var evidence = new MppCalendarExceptionEvidence(1, 1, occurrences, isSingleDay, workingShiftCount, incompleteShiftCount);
+        var issue = MppPreview.CheckCalendarException("Standard", evidence);
+
+        if (blocks)
+        {
+            Assert.NotNull(issue);
+            Assert.Equal("unsupported_calendar_exception", issue.Code);
+            Assert.Equal(evidence, issue.CalendarException);
+        }
+        else
+        {
+            Assert.Null(issue);
+        }
+    }
+
     private static readonly DateTime Start = new(2027, 3, 5, 9, 0, 0);
 
     private static DesktopSchedule Model()

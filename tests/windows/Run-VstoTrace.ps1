@@ -3,7 +3,10 @@ param(
     [Parameter(Mandatory = $true)][string] $DriverExe,
     [Parameter(Mandatory = $true)][string] $Manifest,
     [Parameter(Mandatory = $true)][string] $Source,
-    [Parameter(Mandatory = $true)][string] $Output
+    [Parameter(Mandatory = $true)][string] $Output,
+    [switch] $BlockResourceChanges,
+    [switch] $BlockResourceBaseline,
+    [switch] $WithoutResources
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,12 +33,15 @@ Copy-Item -LiteralPath $sourcePath -Destination $copy
 $trace = Join-Path $Output "trace.jsonl"
 $configuration = Join-Path $Output "trace-config.json"
 $blockedTitle = "DINEXT E0 blocked title"
+$actions = @("Task.Name", "Task.Change")
+if ($BlockResourceChanges) { $actions += "Resource.Change" }
+if ($BlockResourceChanges -or $BlockResourceBaseline) { $actions += "Resource.Baseline" }
 @{
     PlanPath = $copy
     TracePath = $trace
     CaseId = "E0-VSTO"
     BlockedValue = $blockedTitle
-    BlockedActions = @("Task.Name", "Task.Change")
+    BlockedActions = $actions
 } | ConvertTo-Json | Set-Content -LiteralPath $configuration -Encoding UTF8
 
 $environmentNames = @("DINEXT_PROJECT_TRACE_CONFIG", "VSTO_LOGALERTS", "VSTO_SUPPRESSDISPLAYALERTS")
@@ -56,7 +62,12 @@ try {
     $process = Start-Process -FilePath $program -ArgumentList ('"' + $copy + '"') -PassThru
     $null = $process.WaitForInputIdle(6000)
     "Project build " + $process.MainModule.FileVersionInfo.ProductVersion
-    & $driver --vsto $copy $trace
+    $arguments = @("--vsto", $copy, $trace)
+    if ($WithoutResources) { $arguments += "--without-resources" }
+    if ($BlockResourceBaseline -and !$BlockResourceChanges -and !$WithoutResources) {
+        $arguments += "--verify-resource-name"
+    }
+    & $driver @arguments
     if ($LASTEXITCODE -ne 0) { throw "The native trace smoke test failed with exit code $LASTEXITCODE." }
 } finally {
     foreach ($variable in $environmentNames) {

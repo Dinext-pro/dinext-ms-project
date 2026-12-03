@@ -103,7 +103,11 @@ internal static class DraftMpp
                 !string.IsNullOrEmpty(fields.StartText) || !string.IsNullOrEmpty(fields.FinishText) ||
                 !string.IsNullOrEmpty(fields.DurationText))
             {
-                throw new InvalidDataException($"Draft MPP task {expected.TaskId} has a date, duration, or scheduling text.");
+                throw new InvalidDataException($"Draft MPP task {expected.TaskId} has scheduling values. " +
+                    $"Start={(task.Schedule.Start.HasValue ? "set" : "unset")}, Finish={(task.Schedule.Finish.HasValue ? "set" : "unset")}, " +
+                    $"DurationMinutes={task.Schedule.DurationMinutes?.ToString() ?? "unset"}, " +
+                    $"StartText={DescribeScheduleText(fields.StartText)}, FinishText={DescribeScheduleText(fields.FinishText)}, " +
+                    $"DurationText={DescribeScheduleText(fields.DurationText)}.");
             }
             if (task.Calendar is not null || task.Constraint is not { Type: null or 0, Date: null, Deadline: null } ||
                 task.Baseline is not { Start: null, Finish: null, WorkMinutes: null or 0 } ||
@@ -116,4 +120,12 @@ internal static class DraftMpp
         }
         return bindings.ToArray();
     }
+
+    private static string DescribeScheduleText(string? value) => value switch
+    {
+        null => "null",
+        "" => "empty",
+        "NA" or "N/A" or "НД" or "Н/Д" or "?" => $"'{value}'",
+        _ => $"nonempty ({value.Length} characters)",
+    };
 }

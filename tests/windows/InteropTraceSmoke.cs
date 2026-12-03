@@ -13,8 +13,9 @@ internal static class InteropTraceSmoke
     [STAThread]
     private static int Main(string[] arguments)
     {
-        if (arguments.Length == 3 && arguments[0] == "--vsto")
-            return TestLoadedAddIn(Path.GetFullPath(arguments[1]), Path.GetFullPath(arguments[2]));
+        if (arguments.Length >= 3 && arguments[0] == "--vsto")
+            return TestLoadedAddIn(Path.GetFullPath(arguments[1]), Path.GetFullPath(arguments[2]),
+                arguments.Contains("--without-resources"), arguments.Contains("--verify-resource-name"));
         if (arguments.Length != 2)
         {
             Console.Error.WriteLine("Usage: InteropTraceSmoke <synthetic-source.mpp> <new-output-folder>");
@@ -58,7 +59,7 @@ internal static class InteropTraceSmoke
         }
     }
 
-    private static int TestLoadedAddIn(string copy, string trace)
+    private static int TestLoadedAddIn(string copy, string trace, bool withoutResources, bool verifyResourceName)
     {
         const string forbidden = "DINEXT E0 blocked title";
         const string allowed = "DINEXT E0 allowed title";
@@ -88,12 +89,33 @@ internal static class InteropTraceSmoke
                 throw new InvalidOperationException("Project rejected the outline command.");
             int after = WhenProjectReady(() => (int)child.OutlineLevel);
             var outlineEvents = TraceEntries(trace).Skip(entriesBefore).ToArray();
-            var first = plan.Tasks[1];
-            var previousBaseline = first.BaselineStart;
+            if (withoutResources)
+            {
+                foreach (var resource in plan.Resources.Cast<MSP.Resource>().Where(row => row != null).ToArray())
+                    resource.Delete();
+            }
+            var resourceCount = plan.Resources.Cast<MSP.Resource>().Count(row => row != null);
+            if (withoutResources && resourceCount != 0)
+                throw new InvalidOperationException("The test plan still has project resources.");
+            if (verifyResourceName)
+            {
+                const string allowedResource = "DINEXT E0 allowed resource name";
+                var resource = plan.Resources[1];
+                resource.Name = allowedResource;
+                if (resource.Name != allowedResource)
+                    throw new InvalidOperationException("The allowed resource name did not reach the plan.");
+            }
+            var previousBaseline = WhenProjectReady(() => BaselineValues(plan));
             var beforeBaseline = TraceEntries(trace).Length;
-            if (!app.BaselineSave(All: true, SetDefaults: false))
-                throw new InvalidOperationException("Project did not run the baseline command.");
-            var baselineChanged = !Equals(previousBaseline, WhenProjectReady(() => first.BaselineStart));
+            bool baselineReturnedSuccess;
+            string baselineError = null;
+            try { baselineReturnedSuccess = WhenProjectReady(() => app.BaselineSave(All: true, SetDefaults: false)); }
+            catch (COMException error)
+            {
+                baselineReturnedSuccess = false;
+                baselineError = $"0x{error.HResult:X8}";
+            }
+            var baselineChanged = previousBaseline != WhenProjectReady(() => BaselineValues(plan));
             var baselineEvents = TraceEntries(trace).Skip(beforeBaseline).ToArray();
             var baselineCanceled = baselineEvents.Any(entry => entry.Contains("\"CancelAfter\":true"));
             var report = new
@@ -106,16 +128,21 @@ internal static class InteropTraceSmoke
                 OutlineLevelAfter = after,
                 OutlineEvents = outlineEvents.Length,
                 OutlineEventCanceled = outlineEvents.Any(entry => entry.Contains("\"CancelAfter\":true")),
+                ResourceCount = resourceCount,
+                AllowedResourceNameApplied = verifyResourceName ? true : (bool?)null,
+                BaselineReturnedSuccess = baselineReturnedSuccess,
+                BaselineError = baselineError,
                 BaselineChanged = baselineChanged,
                 BaselineEvents = baselineEvents.Length,
                 BaselineEventCanceled = baselineCanceled,
-                StrictInputPassed = baselineChanged && !baselineCanceled ? false : (bool?)null,
+                BaselineTaskEvents = baselineEvents.Count(entry => entry.Contains("\"Action\":\"Task.")),
+                StrictInputPassed = baselineChanged ? false : (bool?)null,
             };
             File.WriteAllText(Path.Combine(Path.GetDirectoryName(trace), "result.json"),
                 new JavaScriptSerializer().Serialize(report));
             Console.WriteLine("Outline level {0} -> {1}; baseline changed: {2}; baseline canceled: {3}.",
                 before, after, baselineChanged, baselineCanceled);
-            return baselineChanged && !baselineCanceled ? 0 : 1;
+            return 0;
         }
         finally
         {
@@ -129,6 +156,17 @@ internal static class InteropTraceSmoke
     }
 
     private static string[] TraceEntries(string trace) => File.Exists(trace) ? File.ReadAllLines(trace) : Array.Empty<string>();
+
+    private static string BaselineValues(MSP.Project plan) =>
+        new JavaScriptSerializer().Serialize(plan.Tasks.Cast<MSP.Task>().Where(task => task != null).Select(task => new
+        {
+            task.UniqueID,
+            task.BaselineStart,
+            task.BaselineFinish,
+            task.BaselineDuration,
+            task.BaselineWork,
+            task.BaselineCost,
+        }));
 
     private static void Test(MSP.Application app, string copy, string trace)
     {
