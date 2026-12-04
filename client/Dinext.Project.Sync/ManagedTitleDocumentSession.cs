@@ -65,7 +65,7 @@ public sealed class ManagedTitleDocumentState
 public sealed class ManagedTitleDocumentSession
 {
     private readonly Guid _sessionId = Guid.NewGuid();
-    private readonly ManagedTitleWorkflow _workflow;
+    private ManagedTitleWorkflow _workflow;
     private readonly IManagedTitleDocument _document;
     private bool _requiresRecovery;
 
@@ -105,15 +105,74 @@ public sealed class ManagedTitleDocumentSession
     {
         EnsureActive();
         var expected = _workflow.BeginSave(_sessionId, _document.Capture().Fingerprint);
+        return PersistCheckpoint(_workflow, expected);
+    }
 
+    private PlanCheckpoint PersistCheckpoint(ManagedTitleWorkflow workflow, PlanCheckpoint expected)
+    {
         _requiresRecovery = true;
         var persisted = _document.SaveCheckpoint(expected);
         if (persisted is null || !expected.Matches(persisted) || _document.Capture().Fingerprint != expected.Fingerprint)
             throw new JournalException("checkpoint_mismatch");
-        _workflow.CompleteSave(_sessionId, persisted);
+        workflow.CompleteSave(_sessionId, persisted);
         Checkpoint = persisted;
         _requiresRecovery = false;
         return persisted;
+    }
+
+    /// <summary>Shows a rejected batch against a newly accepted authenticated snapshot and the saved document.</summary>
+    public ManagedTitleConflict PreviewConflict(ManagedTitleWorkflow freshWorkflow, Guid rejectedBatchId)
+    {
+        var document = CaptureConflictDocument(freshWorkflow);
+        var preview = freshWorkflow.ReadConflict(rejectedBatchId, Checkpoint);
+        foreach (var entry in preview.Entries)
+        {
+            if (document.TitleOf(entry.TaskId) != entry.LocalTitle)
+                throw new JournalException("title_baseline_mismatch");
+        }
+        return preview;
+    }
+
+    /// <summary>Applies one explicit choice per task and queues outgoing titles after the native save is verified.</summary>
+    public FrozenBatch? ResolveConflict(ManagedTitleWorkflow freshWorkflow, ManagedTitleConflict preview,
+        IReadOnlyList<ManagedTitleConflictChoice> choices)
+    {
+        if (preview is null)
+            throw new ArgumentNullException(nameof(preview));
+        if (choices is null)
+            throw new ArgumentNullException(nameof(choices));
+        var document = CaptureConflictDocument(freshWorkflow);
+        var (checkpoint, resolution) = freshWorkflow.StageConflict(_sessionId, Checkpoint, preview, choices, document);
+
+        _requiresRecovery = true;
+        foreach (var update in resolution.Updates)
+        {
+            if (update.BeforeFingerprint == update.AfterFingerprint)
+                continue;
+            freshWorkflow.VerifyConflictAuthority();
+            _document.Rename(update.TaskId, update.Title);
+            if (_document.Capture().Fingerprint != update.AfterFingerprint)
+                throw new JournalException("checkpoint_mismatch");
+        }
+        freshWorkflow.VerifyConflictAuthority();
+        if (_document.Capture().Fingerprint != checkpoint.Fingerprint)
+            throw new JournalException("checkpoint_mismatch");
+        PersistCheckpoint(freshWorkflow, checkpoint);
+        _workflow = freshWorkflow;
+        return resolution.ReplacementBatchId is { } id ? freshWorkflow.ReadReplacement(id) : null;
+    }
+
+    private ManagedTitleDocumentState CaptureConflictDocument(ManagedTitleWorkflow freshWorkflow)
+    {
+        if (freshWorkflow is null)
+            throw new ArgumentNullException(nameof(freshWorkflow));
+        EnsureActive();
+        if (!freshWorkflow.SharesJournal(_workflow))
+            throw new JournalException("journal_mismatch");
+        var document = _document.Capture();
+        if (document.Fingerprint != Checkpoint.Fingerprint)
+            throw new JournalException("checkpoint_mismatch");
+        return document;
     }
 
     private void EnsureActive()

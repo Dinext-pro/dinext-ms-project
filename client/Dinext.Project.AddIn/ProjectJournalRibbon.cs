@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Office = Microsoft.Office.Core;
+using MSP = Microsoft.Office.Interop.MSProject;
+
+namespace Dinext.Project.AddIn
+{
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.AutoDispatch)]
+    public sealed class ProjectJournalRibbon : Office.IRibbonExtensibility
+    {
+        private readonly Func<MSP.Application> getApplication;
+        private readonly Dictionary<string, ProjectJournalHost> open = new Dictionary<string, ProjectJournalHost>(StringComparer.OrdinalIgnoreCase);
+        private ProjectEventTrace guard;
+        private Timer cleanup;
+        private MSP.Application Application => getApplication();
+
+        internal ProjectJournalRibbon(Func<MSP.Application> getApplication) => this.getApplication = getApplication;
+
+        public string GetCustomUI(string ribbonId) =>
+            @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
+                <ribbon><tabs><tab id=""dinextTab"" label=""Dinext"">
+                  <group id=""dinextJournalGroup"" label=""Обмен с Dinext"">
+                    <button id=""dinextLink"" label=""Привязать MPP"" onAction=""LinkPlan""/>
+                    <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
+                  </group>
+                </tab></tabs></ribbon>
+              </customUI>";
+
+        internal void Start()
+        {
+            if (guard != null)
+                return;
+            guard = new ProjectEventTrace(Application, IsLinked, Cancel);
+            cleanup = new Timer { Interval = 1000 };
+            cleanup.Tick += RemoveClosed;
+        }
+
+        public void LinkPlan(Office.IRibbonControl control) => Run(() =>
+        {
+            var current = Application.ActiveProject;
+            var files = new ProjectJournalFiles(current?.FullName);
+            if (current.ReadOnly || !current.Saved)
+                throw new InvalidOperationException("Сохраните MPP перед привязкой и откройте его для записи.");
+            var previous = files.HasConnection ? files.Load() : null;
+            using var form = new ProjectJournalSetup(previous);
+            if (form.ShowDialog() != DialogResult.OK)
+                return;
+            if (previous == null)
+                files.Save(ProjectJournalConnection.Bind(current, files.PlanPath, form.SiteAddress, form.ProjectId,
+                    form.ProfileId, form.Mapping, form.Token), replace: false);
+            else
+            {
+                using var server = new ProjectJournalServer(previous.Site, form.Token);
+                server.GetSnapshot(previous);
+                previous.Token = form.Token;
+                files.Save(previous, replace: true);
+                ReleaseHost(files.PlanPath);
+            }
+            GetHost(files).Open(offline: false);
+            MessageBox.Show("Журнал привязан к этому MPP.", "Dinext", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        });
+
+        public void ShowJournal(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var host = GetHost(files);
+            using var window = new ProjectJournalWindow(host);
+            window.ShowDialog();
+        });
+
+        internal ProjectJournalHost GetHost(ProjectJournalFiles files)
+        {
+            Start();
+            RemoveClosed(null, EventArgs.Empty);
+            if (!files.HasConnection)
+                throw new InvalidOperationException("Привяжите этот MPP через вкладку Dinext.");
+            if (!open.TryGetValue(files.PlanPath, out var host))
+            {
+                host = new ProjectJournalHost(Application, files.Load(), files);
+                open.Add(files.PlanPath, host);
+            }
+            cleanup.Start();
+            return host;
+        }
+
+        internal void ReleaseHost(string path)
+        {
+            if (!open.TryGetValue(path, out var host))
+                return;
+            open.Remove(path);
+            host.Dispose();
+            if (open.Count == 0)
+                cleanup?.Stop();
+        }
+
+        private void RemoveClosed(object sender, EventArgs args)
+        {
+            try
+            {
+                foreach (var entry in open.ToArray())
+                    if (!entry.Value.OwnsOpenProject && !string.Equals(Application.ActiveProject?.FullName,
+                            entry.Key, StringComparison.OrdinalIgnoreCase))
+                        ReleaseHost(entry.Key);
+            }
+            catch (COMException)
+            {
+                // Project may be between windows during a modal transition.
+            }
+        }
+
+        internal void Stop()
+        {
+            cleanup?.Dispose();
+            cleanup = null;
+            foreach (var path in open.Keys.ToArray())
+                ReleaseHost(path);
+            guard?.Dispose();
+            guard = null;
+        }
+
+        private static bool IsLinked(MSP.Project project)
+        {
+            var path = project.FullName;
+            return ProjectJournalFiles.IsMppPath(path) && new ProjectJournalFiles(path).HasConnection;
+        }
+
+        private bool Cancel(MSP.Project project, string action, int? uid, object value)
+        {
+            if (action == "Project.Close")
+                return false;
+            return !open.TryGetValue(project.FullName, out var host) || !host.Contains(project) ||
+                host.CancelCommand(action, uid, value);
+        }
+
+        private static void Run(Action action)
+        {
+            try { action(); }
+            catch (Exception error)
+            {
+                MessageBox.Show(ProjectJournalWindow.Explain(error), "Dinext", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+    }
+}

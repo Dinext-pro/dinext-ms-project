@@ -34,8 +34,13 @@ public sealed partial class ScopedJournal
             storedVersion = 1;
         }
         if (storedVersion == 1)
+        {
             Execute(connection, transaction, SnapshotAuthorityMigration);
-        else if (storedVersion != 2)
+            storedVersion = 2;
+        }
+        if (storedVersion == 2)
+            Execute(connection, transaction, TitleConflictMigration);
+        else if (storedVersion != 3)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -161,14 +166,19 @@ public sealed partial class ScopedJournal
 
     public void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
         DateTimeOffset? verifiedServerTime) =>
-        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, () => verifiedServerTime, null);
+        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint,
+            (connection, transaction) => ValidatePolicy(connection, transaction, verifiedServerTime));
 
     internal void PrepareManagedTitle(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
-        VerifiedServerClock clock, OfflineSnapshot expectedSnapshot) =>
-        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, () => clock.UtcNow, expectedSnapshot);
+        VerifiedServerClock clock, OfflineSnapshot expectedSnapshot, Guid generation, DateTimeOffset serverTime) =>
+        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, (connection, transaction) =>
+        {
+            ValidateActiveManagedAuthority(connection, transaction, expectedSnapshot, serverTime, generation, clock);
+            return expectedSnapshot;
+        });
 
     private void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
-        Func<DateTimeOffset?> getVerifiedServerTime, OfflineSnapshot? expectedSnapshot)
+        Func<SqliteConnection, SqliteTransaction, OfflineSnapshot> validateAuthority)
     {
         JournalValue.Required(sessionId, nameof(sessionId));
         JournalValue.Required(beforeFingerprint, nameof(beforeFingerprint));
@@ -177,7 +187,7 @@ public sealed partial class ScopedJournal
         {
             var plan = ReadPlan(connection, transaction);
             EnsureNoPendingSave(plan);
-            var policy = ValidatePolicy(connection, transaction, getVerifiedServerTime(), expectedSnapshot);
+            var policy = validateAuthority(connection, transaction);
             CheckFields(policy, change);
             var last = LastDraft(connection, transaction);
             if (last is { } draft)
@@ -190,16 +200,21 @@ public sealed partial class ScopedJournal
             if (beforeFingerprint != (last?.AfterFingerprint ?? plan.Checkpoint.Fingerprint))
                 throw new JournalException("checkpoint_mismatch");
 
-            if (Execute(connection, transaction, """
-                INSERT INTO edits (scope, op_id, session_id, before_fingerprint, after_fingerprint, payload, snapshot, state)
-                VALUES ($scope, $op, $session, $before, $after, $payload, $snapshot, $prepared)
-                ON CONFLICT(scope, op_id) DO NOTHING
-                """, ("$op", Id(change.OpId)), ("$session", Id(sessionId)), ("$before", beforeFingerprint),
-                ("$after", expectedAfterFingerprint),
-                ("$payload", Pack(change)), ("$snapshot", Pack(policy)), ("$prepared", EditState.Prepared)) != 1)
-                throw new JournalException("operation_exists");
+            InsertEdit(connection, transaction, sessionId, change, beforeFingerprint, expectedAfterFingerprint, policy, EditState.Prepared);
             return true;
         });
+    }
+
+    private void InsertEdit(SqliteConnection connection, SqliteTransaction transaction, Guid sessionId, LocalChange change,
+        string beforeFingerprint, string afterFingerprint, OfflineSnapshot snapshot, EditState state)
+    {
+        if (Execute(connection, transaction, """
+            INSERT INTO edits (scope, op_id, session_id, before_fingerprint, after_fingerprint, payload, snapshot, state)
+            VALUES ($scope, $op, $session, $before, $after, $payload, $snapshot, $state)
+            ON CONFLICT(scope, op_id) DO NOTHING
+            """, ("$op", Id(change.OpId)), ("$session", Id(sessionId)), ("$before", beforeFingerprint),
+            ("$after", afterFingerprint), ("$payload", Pack(change)), ("$snapshot", Pack(snapshot)), ("$state", state)) != 1)
+            throw new JournalException("operation_exists");
     }
 
     public void MarkApplied(Guid sessionId, Guid opId, string observedAfterFingerprint) => Write((connection, transaction) =>
@@ -282,13 +297,23 @@ public sealed partial class ScopedJournal
         var plan = ReadPlan(connection, transaction);
         if (plan.Pending is { } pending && pending.Matches(persistedCheckpoint))
         {
-            ConfirmSave(connection, transaction, pending, plan.PendingSession!.Value);
-            return RecoveryResult.SaveCompleted;
+            try
+            {
+                ConfirmSave(connection, transaction, pending, plan.PendingSession!.Value);
+                return RecoveryResult.SaveCompleted;
+            }
+            catch (JournalException error) when (error.Code is "snapshot_invalidated" or "snapshot_changed")
+            {
+                // The file contains the staged choice but the rejected batch must stay open.
+                return RecoveryResult.ReconciliationRequired;
+            }
         }
         if (!plan.Checkpoint.Matches(persistedCheckpoint))
             return RecoveryResult.ReconciliationRequired;
 
         var discarded = DiscardDraft(connection, transaction, null);
+        if (plan.Pending is { } abandoned)
+            discarded += AbandonTitleConflictSave(connection, transaction, abandoned.Id);
         ClearPendingSave(connection, transaction);
         return discarded == 0 ? RecoveryResult.Unchanged : RecoveryResult.UnsavedDiscarded;
     });
@@ -332,6 +357,7 @@ public sealed partial class ScopedJournal
 
     private void ConfirmSave(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint, Guid session)
     {
+        ConfirmTitleConflictSave(connection, transaction, checkpoint, session);
         Execute(connection, transaction, """
             UPDATE edits SET state = $saved WHERE scope = $scope AND session_id = $session AND state = $applied;
             UPDATE plans SET checkpoint = $checkpoint, pending_checkpoint = NULL, pending_session = NULL WHERE scope = $scope

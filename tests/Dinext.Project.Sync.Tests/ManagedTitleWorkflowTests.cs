@@ -97,6 +97,19 @@ public sealed class ManagedTitleWorkflowTests : IDisposable
         AssertCode("snapshot_invalidated", () => workflow.AcceptSnapshot());
     }
 
+    [Fact]
+    public void NewAcceptanceCannotReviveAnInvalidatedWorkflowWithTheSamePolicy()
+    {
+        var old = Open();
+        Journal.InvalidateSnapshot();
+        var refreshed = Authorization();
+        refreshed.ServerTime = Now.AddSeconds(1);
+        var replacement = Open(refreshed);
+
+        AssertCode("snapshot_invalidated", () => Prepare(old));
+        Assert.NotEqual(Guid.Empty, Prepare(replacement));
+    }
+
     [Theory]
     [InlineData("oneOf", "task.caption", "{\"values\":[\"Allowed\"]}", "value_not_allowed")]
     [InlineData("requiredWhen", "task.caption", "{\"field\":\"task.other\",\"equals\":\"x\"}", "rule_context_missing")]

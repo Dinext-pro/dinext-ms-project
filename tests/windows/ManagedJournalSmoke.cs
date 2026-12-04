@@ -42,6 +42,8 @@ internal static class ManagedJournalSmoke
                 RunManaged(app, planPath, proof);
             else if (args[0] == "standalone")
                 RunStandalone(app, planPath, proof);
+            else if (args[0].StartsWith("working-", StringComparison.Ordinal))
+                RunWorking(app, planPath, args[0], proof);
             else
                 throw new ArgumentException("Use managed or standalone.");
 
@@ -160,6 +162,93 @@ internal static class ManagedJournalSmoke
             (string)Call(service, "Open") == "SaveCompleted" && Task(app).Name == "Offline" &&
             (string)Call(service, "States") == "Acknowledged,Discarded,Saved",
             "journal completed interrupted save from actual MPP on reopening", proof);
+    }
+
+    private static void RunWorking(MSP.Application app, string path, string mode, List<string> proof)
+    {
+        var addIn = Ready(() => FindAddIn(app));
+        Check(addIn?.Connect == true, "working VSTO loaded", proof);
+        var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("Working VSTO is absent.");
+        var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+            File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode == "working-online")
+        {
+            if (!app.ActiveProject.Saved)
+                Check(app.FileSave(), "synthetic plan saved before binding", proof);
+            Check((string)Call(service, "Open") == "Unchanged" && Task(app).Name == "Initial",
+                "authenticated snapshot stored for the working MPP", proof);
+            return;
+        }
+        if (mode == "working-copy")
+        {
+            Task(app).Name = "Standalone";
+            Check(app.FileSave(), "separate copy remained editable in Project", proof);
+            Reject("контрольная точка", () => Call(service, "Open"));
+            Check(Task(app).Name == "Standalone", "working journal refused the changed copy", proof);
+            return;
+        }
+
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
+            "no process token supplied at cold start", proof);
+        var expected = mode == "working-offline" ? "Initial" : "Offline";
+        TryNative(() => { Task(app).Name = "Forbidden"; });
+        Check(Task(app).Name == expected, "working gate protected linked MPP before journal opened", proof);
+        if (mode == "working-offline" && (string)config["Choice"] == "UseServer")
+        {
+            var linked = Task(app);
+            var ordinary = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
+            Check(app.FileOpenEx(Name: ordinary, NoAuto: true, DoNotLoadFromEnterprise: true),
+                "ordinary MPP with the same task UID opened beside the linked MPP", proof);
+            Task(app).Name = "Ordinary";
+            TryNative(() => { linked.Name = "Forbidden"; });
+            Check(Task(app).Name == "Ordinary" && linked.Name == expected,
+                "working gate followed the COM owner while another MPP was active", proof);
+            Check(app.FileCloseEx(Save: Discard) && IsActive(app, path), "ordinary MPP closed independently", proof);
+        }
+        Check((string)Call(service, "OpenOffline") == "Unchanged", "cold Project restored the trusted offline snapshot", proof);
+        if (mode == "working-offline")
+        {
+            Reject("value_not_allowed", () => Call(service, "Rename", Uid, "Forbidden"));
+            Check(Task(app).Name == "Initial", "cached rule rejected before changing Project", proof);
+            Call(service, "Rename", Uid, "Offline");
+            Call(service, "Save");
+            Check(Task(app).Name == "Offline" && (string)Call(service, "States") == "Saved",
+                "accepted offline edit saved in native MPP", proof);
+            Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && (string)Call(service, "States") == "Queued",
+                "offline edit queued in SQLite", proof);
+            return;
+        }
+        if (mode != "working-conflict")
+            throw new ArgumentException("Use one of the working journal phases.");
+
+        var rejected = (string)Call(service, "Deliver");
+        Check(rejected == "Conflict/stale_revision" || rejected == "Conflict/stale_task",
+            "localhost rejected a stale package", proof);
+        var entries = new JavaScriptSerializer().Deserialize<Dictionary<string, string>[]>((string)Call(service, "PreviewConflict"));
+        var entry = entries.Single();
+        Check(entry["BaseTitle"] == "Initial" && entry["LocalTitle"] == "Offline" && entry["ServerTitle"] == "Server",
+            "conflict showed base, Project and Dinext titles", proof);
+        var choice = (string)config["Choice"];
+        var replacement = (string)Call(service, "ResolveConflict", entry["TaskId"], choice,
+            choice == "UseCorrected" ? "Merged" : "");
+        if (choice == "UseServer")
+        {
+            Check(replacement == "" && Task(app).Name == "Server" && (string)Call(service, "States") == "Retired",
+                "Dinext title saved to MPP and old operation retired", proof);
+        }
+        else
+        {
+            var title = choice == "UseCorrected" ? "Merged" : "Offline";
+            Check(Guid.TryParse(replacement, out _) && Task(app).Name == title &&
+                (string)Call(service, "States") == "Retired,Queued", "decision saved and a replacement queued", proof);
+            Check((string)Call(service, "Deliver") == "ReceiptStored", "localhost accepted the replacement", proof);
+            Call(service, "Confirm");
+            Check((string)Call(service, "States") == "Retired,Acknowledged",
+                "replacement receipt confirmed against native title", proof);
+        }
+        Check(app.FileCloseEx(Save: Discard) && app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            Task(app).Name == (choice == "UseServer" ? "Server" : choice == "UseCorrected" ? "Merged" : "Offline"),
+            "resolved title reopened from the saved MPP", proof);
     }
 
     private static void RunStandalone(MSP.Application app, string path, List<string> proof)

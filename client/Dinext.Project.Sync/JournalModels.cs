@@ -151,7 +151,7 @@ public sealed class PlanCheckpoint
     internal bool Matches(PlanCheckpoint other) => Id == other.Id && Fingerprint == other.Fingerprint;
 }
 
-public enum EditState { Prepared, Applied, Saved, Queued, Acknowledged, Discarded }
+public enum EditState { Prepared, Applied, Saved, Queued, Acknowledged, Discarded, Retired }
 public enum BatchState { Pending, ReceiptStored, Acknowledged, Conflict }
 public enum RecoveryResult { Unchanged, SaveCompleted, UnsavedDiscarded, ReconciliationRequired }
 
@@ -211,15 +211,27 @@ public sealed class JournalException : InvalidOperationException
 public sealed class VerifiedServerClock
 {
     private readonly object _gate = new();
+    private readonly Func<TimeSpan> _monotonicTime;
     private DateTimeOffset? _anchor;
-    private readonly Stopwatch _elapsed = new();
+    private TimeSpan _anchorTimestamp;
+    private TimeSpan _lastTimestamp;
+
+    public VerifiedServerClock()
+    {
+        var elapsed = Stopwatch.StartNew();
+        _monotonicTime = () => elapsed.Elapsed;
+    }
+
+    /// <summary>Use the same monotonic time source when capturing and restoring a persistent anchor.</summary>
+    public VerifiedServerClock(Func<TimeSpan> monotonicTime) =>
+        _monotonicTime = monotonicTime ?? throw new ArgumentNullException(nameof(monotonicTime));
 
     public DateTimeOffset? UtcNow
     {
         get
         {
             lock (_gate)
-                return _anchor?.Add(_elapsed.Elapsed);
+                return _anchor.HasValue ? ReadTime(_monotonicTime()) : null;
         }
     }
 
@@ -227,24 +239,66 @@ public sealed class VerifiedServerClock
     {
         lock (_gate)
         {
+            var now = _monotonicTime();
+            _anchor = now >= TimeSpan.Zero ? verifiedServerTime.ToUniversalTime() : null;
+            _anchorTimestamp = _lastTimestamp = now;
+        }
+    }
+
+    public bool TryGetAnchorTimestamp(DateTimeOffset verifiedServerTime, out TimeSpan timestamp)
+    {
+        lock (_gate)
+        {
+            timestamp = default;
+            if (_anchor != verifiedServerTime || !ReadTime(_monotonicTime()).HasValue)
+                return false;
+            timestamp = _anchorTimestamp;
+            return true;
+        }
+    }
+
+    /// <summary>The caller must authenticate the anchor and verify that its monotonic source has not restarted.</summary>
+    public bool TryRestoreServerTime(DateTimeOffset verifiedServerTime, TimeSpan anchorTimestamp)
+    {
+        lock (_gate)
+        {
+            var now = _monotonicTime();
+            if (_anchor.HasValue || anchorTimestamp < TimeSpan.Zero || now < anchorTimestamp)
+                return false;
             _anchor = verifiedServerTime.ToUniversalTime();
-            _elapsed.Restart();
+            _anchorTimestamp = _lastTimestamp = anchorTimestamp;
+            return ReadTime(now).HasValue;
         }
     }
 
     internal DateTimeOffset? UtcNowForAnchor(DateTimeOffset serverTime)
     {
         lock (_gate)
-            return _anchor == serverTime ? _anchor?.Add(_elapsed.Elapsed) : null;
+            return _anchor == serverTime ? ReadTime(_monotonicTime()) : null;
     }
 
     public void Invalidate()
     {
         lock (_gate)
+            _anchor = null;
+    }
+
+    private DateTimeOffset? ReadTime(TimeSpan timestamp)
+    {
+        if (timestamp < _lastTimestamp)
         {
             _anchor = null;
-            _elapsed.Reset();
+            return null;
         }
+        var anchor = _anchor!.Value;
+        var elapsed = timestamp - _anchorTimestamp;
+        if (elapsed.Ticks > DateTimeOffset.MaxValue.Ticks - anchor.Ticks)
+        {
+            _anchor = null;
+            return null;
+        }
+        _lastTimestamp = timestamp;
+        return anchor.Add(elapsed);
     }
 }
 

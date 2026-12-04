@@ -94,8 +94,10 @@ public sealed class ScopedJournalTests : IDisposable
         Assert.Equal(second.OpId, reloaded[1].Change.OpId);
     }
 
-    [Fact]
-    public void UpgradingVersionOnePreservesLegacySnapshotEditsAndFrozenReceipt()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void UpgradingLegacyJournalPreservesSnapshotEditsAndFrozenReceipt(int version)
     {
         var journal = Journal;
         Initialize(journal);
@@ -110,17 +112,16 @@ public sealed class ScopedJournalTests : IDisposable
         {
             connection.Open();
             using var command = connection.CreateCommand();
-            command.CommandText = """
-                DROP TABLE IF EXISTS snapshot_authorities;
-                UPDATE snapshots SET payload = json_remove(payload, '$.editableTaskIds');
-                UPDATE edits SET snapshot = json_remove(snapshot, '$.editableTaskIds');
-                PRAGMA user_version = 1;
-                """;
+            command.CommandText = $"DROP TABLE title_conflict_resolutions; PRAGMA user_version = {version};";
             command.ExecuteNonQuery();
-            command.CommandText = "SELECT 1 FROM pragma_table_info('batches') WHERE name = 'rejected_batch_id'";
-            if (command.ExecuteScalar() is not null)
+            if (version == 1)
             {
-                command.CommandText = "ALTER TABLE batches DROP COLUMN rejected_batch_id";
+                command.CommandText = """
+                    DROP TABLE snapshot_authorities;
+                    UPDATE snapshots SET payload = json_remove(payload, '$.editableTaskIds');
+                    UPDATE edits SET snapshot = json_remove(snapshot, '$.editableTaskIds');
+                    ALTER TABLE batches DROP COLUMN rejected_batch_id;
+                    """;
                 command.ExecuteNonQuery();
             }
         }
@@ -135,7 +136,7 @@ public sealed class ScopedJournalTests : IDisposable
         reopened.Open();
         using var takeVersion = reopened.CreateCommand();
         takeVersion.CommandText = "PRAGMA user_version";
-        Assert.Equal(2L, takeVersion.ExecuteScalar());
+        Assert.Equal(3L, takeVersion.ExecuteScalar());
     }
 
     [Fact]

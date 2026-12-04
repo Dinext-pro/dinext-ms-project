@@ -6,7 +6,7 @@ using Dinext.Project.Protocol;
 
 namespace Dinext.Project.Sync;
 
-public sealed class ManagedTitleWorkflow
+public sealed partial class ManagedTitleWorkflow
 {
     private const string TitleField = "task.title";
     private const int MaxTitleCharacters = 140;
@@ -100,7 +100,8 @@ public sealed class ManagedTitleWorkflow
         {
             new FieldChange(TitleField, JsonSerializer.Serialize(originalTitle), JsonSerializer.Serialize(proposedTitle)),
         });
-        _journal.PrepareManagedTitle(sessionId, operation, beforeFingerprint, expectedAfterFingerprint, _clock, Policy);
+        _journal.PrepareManagedTitle(sessionId, operation, beforeFingerprint, expectedAfterFingerprint,
+            _clock, Policy, _snapshotGeneration, _snapshotServerTime);
         return operation.OpId;
     }
 
@@ -203,9 +204,7 @@ public sealed class ManagedTitleWorkflow
 
     private TaskValue CheckProposal(string taskId, string proposedTitle)
     {
-        if (!Policy.EditableFields.Contains(TitleField, StringComparer.Ordinal) ||
-            !Policy.EditableTaskIds!.Contains(taskId, StringComparer.Ordinal) || !_tasks.TryGetValue(taskId, out var task))
-            throw new JournalException("offline_edit_forbidden");
+        var task = EditableTask(taskId);
         if (!IsTitle(proposedTitle))
             throw new JournalException("invalid_title");
 
@@ -228,6 +227,14 @@ public sealed class ManagedTitleWorkflow
         var issue = ProfileRuleEvaluator.Evaluate(availableRules, values, online: false).FirstOrDefault(item => item.Severity == "block");
         if (issue is not null)
             throw new JournalException(issue.Code);
+        return task;
+    }
+
+    private TaskValue EditableTask(string taskId)
+    {
+        if (!Policy.EditableFields.Contains(TitleField, StringComparer.Ordinal) ||
+            !Policy.EditableTaskIds!.Contains(taskId, StringComparer.Ordinal) || !_tasks.TryGetValue(taskId, out var task))
+            throw new JournalException("offline_edit_forbidden");
         return task;
     }
 

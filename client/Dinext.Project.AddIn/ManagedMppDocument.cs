@@ -19,7 +19,7 @@ namespace Dinext.Project.AddIn
 
         private readonly MSP.Application application;
         private readonly MSP.Project project;
-        private readonly TraceScenario scenario;
+        private readonly string planPath;
         private readonly PlanScope scope;
         private readonly string scopeFingerprint;
         private readonly IReadOnlyDictionary<int, string> taskIds;
@@ -31,9 +31,16 @@ namespace Dinext.Project.AddIn
 
         public ManagedMppDocument(MSP.Application application, TraceScenario scenario,
             PlanScope scope, IReadOnlyDictionary<int, string> taskIds)
+            : this(application, scenario.PlanPath, scope, taskIds)
+        {
+            events = new ProjectEventTrace(application, scenario, Contains, CancelCommand);
+        }
+
+        public ManagedMppDocument(MSP.Application application, string path, PlanScope scope,
+            IReadOnlyDictionary<int, string> taskIds)
         {
             this.application = application;
-            this.scenario = scenario;
+            planPath = Path.GetFullPath(path);
             this.scope = scope;
             this.taskIds = taskIds;
             using (var stream = new MemoryStream())
@@ -49,22 +56,25 @@ namespace Dinext.Project.AddIn
             project = application.ActiveProject;
             RequireActive();
             if (taskIds.Count == 0 || taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
-                throw new ArgumentException("The probe requires a one-to-one native task mapping.", nameof(taskIds));
-            events = new ProjectEventTrace(application, scenario, Contains, CancelCommand);
+                throw new ArgumentException("The journal requires a one-to-one native task mapping.", nameof(taskIds));
         }
 
         public bool Contains(MSP.Project candidate) =>
-            ProjectEventTrace.SameComIdentity(project, candidate) && scenario.MatchesPlan(candidate.FullName);
+            ProjectEventTrace.SameComIdentity(project, candidate) &&
+            string.Equals(Path.GetFullPath(candidate.FullName), planPath, StringComparison.OrdinalIgnoreCase);
 
-        public void Dispose() => events.Dispose();
+        public void Dispose() => events?.Dispose();
 
         public ManagedTitleDocumentState Capture()
         {
             RequireActive();
-            // The opt-in native probe handles only flat draft copies. A scheduled
-            // plan can have mutation paths that Project 2019 does not expose here.
+            return CaptureDraft(project, taskIds);
+        }
+
+        internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds)
+        {
             if (project.Resources.Count != 0)
-                throw new InvalidOperationException("The journal probe requires a draft with no resources.");
+                throw new InvalidOperationException("The title journal requires a plan with no resources.");
 
             var titles = new Dictionary<string, string>(StringComparer.Ordinal);
             using var buffer = new MemoryStream();
@@ -76,7 +86,7 @@ namespace Dinext.Project.AddIn
                 var uid = task.UniqueID;
                 if (!taskIds.TryGetValue(uid, out var id) || !(task.Manual is bool manual && manual) || task.OutlineLevel != 1 ||
                     task.Assignments.Count != 0 || !string.IsNullOrEmpty(task.Predecessors))
-                    throw new InvalidOperationException("The journal probe requires mapped manual leaf tasks without links.");
+                    throw new InvalidOperationException("The title journal requires mapped manual leaf tasks without links.");
 
                 titles.Add(id, task.Name);
                 writer.Write(uid);
@@ -96,7 +106,7 @@ namespace Dinext.Project.AddIn
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
             writer.Flush();
-            // This is a digest of the monitored synthetic draft fields.
+            // This is a digest of the fields monitored by the title journal.
             return new ManagedTitleDocumentState(Hash(buffer.ToArray()), titles);
         }
 
@@ -121,7 +131,7 @@ namespace Dinext.Project.AddIn
         public PlanCheckpoint ReadCheckpoint()
         {
             RequireActive();
-            var values = MppCheckpointStorage.ReadProperties(scenario.PlanPath, PropertyNames);
+            var values = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
             if (values.All(value => value == null))
                 return null;
             if (values[0] != scope.PlanId || values[1] != scopeFingerprint ||
@@ -130,6 +140,9 @@ namespace Dinext.Project.AddIn
                 throw new InvalidDataException("The saved MPP checkpoint does not belong to this managed plan.");
             return new PlanCheckpoint(id, values[3]);
         }
+
+        public static bool HasManagedProperties(string path) =>
+            MppCheckpointStorage.ReadProperties(path, PropertyNames).Any(value => value != null);
 
         public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
         {
@@ -162,11 +175,11 @@ namespace Dinext.Project.AddIn
 
         private void RequireActive()
         {
-            if (!Contains(application.ActiveProject) || project.ReadOnly || !File.Exists(scenario.PlanPath))
-                throw new InvalidOperationException("Open the configured writable synthetic MPP in Project.");
+            if (!Contains(application.ActiveProject) || project.ReadOnly || !File.Exists(planPath))
+                throw new InvalidOperationException("Open the linked writable MPP in Project.");
         }
 
-        private bool CancelCommand(string action, int? uid, object value)
+        public bool CancelCommand(string action, int? uid, object value)
         {
             if (action == "Project.Close")
                 return false;

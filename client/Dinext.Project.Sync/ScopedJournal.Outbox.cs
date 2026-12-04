@@ -27,6 +27,7 @@ public sealed partial class ScopedJournal
 
         return Write((connection, transaction) =>
         {
+            EnsureNoPendingSave(ReadPlan(connection, transaction));
             var rejected = ReadBatch(connection, transaction, rejectedId);
             if (rejected is null || rejected.State != BatchState.Conflict ||
                 rejected.ConflictCode is not ("stale_revision" or "stale_task") || rejected.ReceiptJson is not null)
@@ -202,8 +203,10 @@ public sealed partial class ScopedJournal
                  AND state != $acknowledged
                  AND (state != $conflicted OR EXISTS (
                      SELECT 1 FROM edits WHERE edits.scope = batch.scope AND edits.batch_id = batch.batch_id
+                         AND edits.state = $queued
                  ))
-                """, ("$acknowledged", BatchState.Acknowledged), ("$conflicted", BatchState.Conflict));
+                """, ("$acknowledged", BatchState.Acknowledged), ("$conflicted", BatchState.Conflict),
+                ("$queued", EditState.Queued));
         using var reader = command.ExecuteReader();
         if (!reader.Read())
             return null;
@@ -241,7 +244,7 @@ public sealed partial class ScopedJournal
         }
     }
 
-    private static bool PropertyGuidMatches(JsonElement json, string name, Guid expected) =>
+    internal static bool PropertyGuidMatches(JsonElement json, string name, Guid expected) =>
         json.ValueKind == JsonValueKind.Object && json.TryGetProperty(name, out var value) &&
         value.ValueKind == JsonValueKind.String && value.TryGetGuid(out var id) && id == expected;
 

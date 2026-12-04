@@ -13,18 +13,34 @@ namespace Dinext.Project.AddIn
         private readonly MSP._EProjectApp2_Event events;
         private readonly TraceScenario scenario;
         private readonly Func<MSP.Project, bool> matchesProject;
-        private readonly Func<string, int?, object, bool> cancelCommand;
+        private readonly Func<MSP.Project, string, int?, object, bool> cancelCommand;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
 
         public ProjectEventTrace(MSP.Application application, TraceScenario scenario,
             Func<MSP.Project, bool> matchesProject = null, Func<string, int?, object, bool> cancelCommand = null)
+            : this(application, scenario, matchesProject ?? (project => scenario.MatchesPlan(Read(() => project.FullName))),
+                (project, action, uid, value) => cancelCommand != null
+                    ? cancelCommand(action, uid, value)
+                    : scenario.ShouldCancel(scenario.PlanPath, action, value))
+        {
+        }
+
+        public ProjectEventTrace(MSP.Application application, Func<MSP.Project, bool> matchesProject,
+            Func<MSP.Project, string, int?, object, bool> cancelCommand)
+            : this(application, null, matchesProject, cancelCommand)
+        {
+        }
+
+        private ProjectEventTrace(MSP.Application application, TraceScenario scenario,
+            Func<MSP.Project, bool> matchesProject, Func<MSP.Project, string, int?, object, bool> cancelCommand)
         {
             this.application = application;
             events = application;
             this.scenario = scenario;
-            this.matchesProject = matchesProject ?? (project => scenario.MatchesPlan(Read(() => project.FullName)));
-            this.cancelCommand = cancelCommand ?? ((action, uid, value) => scenario.ShouldCancel(scenario.PlanPath, action, value));
-            Directory.CreateDirectory(Path.GetDirectoryName(scenario.TracePath));
+            this.matchesProject = matchesProject;
+            this.cancelCommand = cancelCommand;
+            if (scenario != null)
+                Directory.CreateDirectory(Path.GetDirectoryName(scenario.TracePath));
             Record("AddIn.Startup");
             application.ProjectBeforeTaskChange2 += BeforeTaskChange;
             application.ProjectBeforeTaskNew2 += BeforeTaskNew;
@@ -92,8 +108,8 @@ namespace Dinext.Project.AddIn
         {
             foreach (MSP.Project project in application.Projects)
             {
-                if (project != null && matchesProject(project))
-                    return SameComIdentity(entity, findByUid(project)) ? project : null;
+                if (project != null && matchesProject(project) && SameComIdentity(entity, Read(() => findByUid(project))))
+                    return project;
             }
             return null;
         });
@@ -140,7 +156,7 @@ namespace Dinext.Project.AddIn
                 return;
 
             var cancellationBefore = info.Cancel;
-            if (cancelCommand(action, uniqueId, value))
+            if (cancelCommand(project, action, uniqueId, value))
                 info.Cancel = true;
             Record(action, field, uniqueId, cancellationBefore, info.Cancel);
         }
@@ -228,13 +244,15 @@ namespace Dinext.Project.AddIn
 
         private void RecordForPlan(MSP.Project project, string action)
         {
-            if (project != null && matchesProject(project))
+            if (scenario != null && project != null && matchesProject(project))
                 Record(action);
         }
 
         private void Record(string action, int? field = null, int? uniqueId = null,
             bool? cancellationBefore = null, bool? cancellationAfter = null)
         {
+            if (scenario == null)
+                return;
             var entry = serializer.Serialize(new
             {
                 scenario.CaseId,

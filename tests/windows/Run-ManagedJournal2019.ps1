@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string] $Manifest,
     [Parameter(Mandatory = $true)][string] $Configuration,
     [Parameter(Mandatory = $true)][string] $TokenFile,
+    [switch] $Working,
+    [switch] $ResumeConflict,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
     [string] $OfficeInterop = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\office.dll"
@@ -30,9 +32,15 @@ $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $draft = Join-Path $out 'journal-probe.mpp'
 $standalone = Join-Path $out 'standalone-probe.mpp'
 $driver = Join-Path $out 'ManagedJournalSmoke.exe'
-$runResult = Join-Path $out 'native-environment.json'
-foreach ($path in $draft, $standalone, $driver, $runResult) {
-    if (Test-Path -LiteralPath $path) { throw 'Use a fresh synthetic probe directory.' }
+$runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' } else { 'native-environment.json' })
+if ($ResumeConflict) {
+    if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out 'working-offline.report.json'))) {
+        throw 'Resume only an existing working probe with a saved offline edit.'
+    }
+} else {
+    foreach ($path in $draft, $standalone, $driver, $runResult) {
+        if (Test-Path -LiteralPath $path) { throw 'Use a fresh synthetic probe directory.' }
+    }
 }
 $token = (Get-Content -Raw -LiteralPath $TokenFile).Trim()
 if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe credential is unavailable.' }
@@ -40,13 +48,15 @@ if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe cre
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
 & $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll $source
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
-& $driver 'prepare' $draft
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
-$preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
-if ($preparation -and @($preparation).Count -eq 1) {
-    $null = $preparation.WaitForExit(12000)
+if (!$ResumeConflict) {
+    & $driver 'prepare' $draft
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
+    $preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
+    if ($preparation -and @($preparation).Count -eq 1) {
+        $null = $preparation.WaitForExit(12000)
+    }
+    Copy-Item -LiteralPath $draft -Destination $standalone
 }
-Copy-Item -LiteralPath $draft -Destination $standalone
 
 function Invoke-NativeProbe([string] $mode, [string] $file) {
     if (Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
@@ -55,7 +65,8 @@ function Invoke-NativeProbe([string] $mode, [string] $file) {
     $process = Start-Process -FilePath $program -ArgumentList ('"' + $file + '"') -PassThru
     try {
         $null = $process.WaitForInputIdle(6000)
-        & $driver $mode ([string]$process.Id) $file (Join-Path $out "$mode.report.json")
+        $reportName = if ($ResumeConflict) { "$mode.resume.report.json" } else { "$mode.report.json" }
+        & $driver $mode ([string]$process.Id) $file (Join-Path $out $reportName)
         $code = $LASTEXITCODE
         if (!$process.WaitForExit(10000)) { throw 'The owned test instance did not exit.' }
         return $code
@@ -73,12 +84,15 @@ foreach ($variable in $variables) {
 }
 $standaloneExit = -1
 $managedExit = -1
+$offlineExit = -1
+$conflictExit = -1
+$copyExit = -1
 $registered = $false
 try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-    $standaloneExit = Invoke-NativeProbe 'standalone' $standalone
+    if (!$ResumeConflict) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
 
     $null = New-Item -Path $registration
     $registered = $true
@@ -90,7 +104,37 @@ try {
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $token.Substring(6)
     $env:VSTO_LOGALERTS = '1'
     $env:VSTO_SUPPRESSDISPLAYALERTS = '1'
-    $managedExit = Invoke-NativeProbe 'managed' $draft
+    if ($ResumeConflict) {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $conflictExit = Invoke-NativeProbe 'working-conflict' $draft
+        if ($conflictExit -ne 0) { throw 'Working journal conflict resume failed.' }
+    } elseif ($Working) {
+        $managedExit = Invoke-NativeProbe 'working-online' $draft
+        if ($managedExit -ne 0) { throw 'Working journal could not initialize a snapshot.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-offline' $draft
+        if ($offlineExit -ne 0) { throw 'Cold offline Project probe failed.' }
+
+        $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+        $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'1')
+        $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $token } -ContentType 'application/json' -Body '{"subject":"Server"}' -TimeoutSec 15
+        if ($modified.data.subject -ne 'Server') { throw 'The synthetic concurrent server change did not persist.' }
+        $conflictExit = Invoke-NativeProbe 'working-conflict' $draft
+        if ($conflictExit -ne 0) { throw 'Working journal conflict probe failed.' }
+
+        if ($fixture.Choice -eq 'UseServer') {
+            $copyDirectory = Join-Path $out 'copy'
+            $null = New-Item -ItemType Directory -Path $copyDirectory
+            $copy = Join-Path $copyDirectory 'journal-probe.mpp'
+            Copy-Item -LiteralPath $draft -Destination $copy
+            $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = Join-Path $copyDirectory 'probe.json'
+            Copy-Item -LiteralPath $configurationPath -Destination $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG
+            $copyExit = Invoke-NativeProbe 'working-copy' $copy
+            if ($copyExit -ne 0) { throw 'The changed-copy admission probe failed.' }
+        }
+    } else {
+        $managedExit = Invoke-NativeProbe 'managed' $draft
+    }
 } finally {
     foreach ($variable in $variables) {
         [Environment]::SetEnvironmentVariable($variable, $savedEnvironment[$variable], 'Process')
@@ -102,10 +146,14 @@ try {
         Platform = $office.Platform
         StandaloneExit = $standaloneExit
         ManagedExit = $managedExit
+        Working = [bool]$Working
+        OfflineExit = $offlineExit
+        ConflictExit = $conflictExit
+        CopyExit = $copyExit
         RegisteredBefore = $false
         RegisteredAfter = (Test-Path -LiteralPath $registration)
         ProjectRunningAfter = [bool](Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
     } | ConvertTo-Json | Set-Content -LiteralPath $runResult -Encoding ASCII
 }
-if ($managedExit -ne 0) { throw 'The native VSTO journal probe failed.' }
-if ($standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }
+if (!$ResumeConflict -and $managedExit -ne 0) { throw 'The native VSTO journal probe failed.' }
+if (!$ResumeConflict -and $standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }
