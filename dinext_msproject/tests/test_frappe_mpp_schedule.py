@@ -78,6 +78,80 @@ class TestFrappeMppSchedule(FrappeTestCase):
         revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"], lock=True)
         self.assertEqual(revision["recalculated"]["model"]["dependencies"][0]["lagUnit"], 7)
 
+    def _resource_workers(self):
+        marker = uuid4().hex
+        users = [frappe.get_doc({"doctype": "User", "email": f"mpp-worker-{index}-{marker}@example.invalid",
+                                 "first_name": f"Synthetic MPP Worker {index} {marker}", "send_welcome_email": 0}).insert()
+                 for index in (1, 2)]
+        group = frappe.get_doc({"doctype": "User Group", "name": f"Synthetic MPP Workers {marker}",
+                               "user_group_members": [{"user": user.name} for user in users]}).insert()
+        holiday_list = frappe.get_doc({"doctype": "Holiday List", "holiday_list_name": f"Synthetic MPP {marker}",
+                                      "from_date": "2027-01-01", "to_date": "2027-12-31"}).insert()
+        working_hours = frappe.get_doc({"doctype": "Working Hours On Date", "hod_from_date": "2027-01-01",
+                                        "hod_to_date": "2027-12-31"}).insert()
+        template = frappe.get_doc({"doctype": "Timesheet Template", "ttsubject": f"Synthetic MPP {marker}",
+                                    "tt_working_hours_on_date": working_hours.name, "ttreporting_period": "Недельный",
+                                    "hours_on_date": 8, "minimum_hours": 0, "maximum_hours": 8, "working_days": 1,
+                                    "doctype_for_timesheet": [{"dtdoctype": "Task"}]}).insert()
+        return [frappe.get_doc({"doctype": "Worker", "wuser": user.name, "wuser_group": group.name,
+                                "wtimesheet_template": template.name, "wholiday_list": holiday_list.name,
+                                "wvalid_from": "2027-01-01"}).insert() for user in users]
+
+    def test_resolves_duplicate_source_labels_by_worker_id_and_keeps_external_work_in_revision(self):
+        if not frappe.db.exists("DocType", "Worker"):
+            self.skipTest("requires the native Dinext Worker DocType")
+        first, second = self._resource_workers()
+        source_names = {31: "Synthetic operator", 32: "Synthetic operator", 33: "Synthetic external planner"}
+        assigned = [(41, 10, 31, 0), (42, 11, 32, 0), (43, 11, 33, 15)]
+        plan = self.inputs["extraction"]
+        for phase in ("onOpen", "recalculated"):
+            model = plan[phase]["model"]
+            model["dependencies"][0]["fromUniqueId"] = 999
+            model["resources"] = [{"uniqueId": uid, "name": name, "baseCalendar": "Standard"}
+                                  for uid, name in source_names.items()]
+            model["assignments"] = [{"uniqueId": uid, "taskUniqueId": task, "resourceUniqueId": resource,
+                                     "units": 0.5, "workMinutes": 60, "actualWorkMinutes": actual}
+                                    for uid, task, resource, actual in assigned]
+            model["tasks"][2]["progress"].update(workMinutes=120, actualWorkMinutes=15)
+
+        blocked = self.api.preview_import(**self.inputs)
+        self.assertFalse(blocked["canCommit"], blocked)
+        dependency = next(issue for issue in blocked["issues"] if issue["code"] == "broken_dependency")
+        self.assertEqual(dependency["source"]["fromUniqueId"], 999)
+        self.assertEqual(blocked["counts"]["resources"], 3)
+        self.assertEqual(blocked["counts"]["assignments"], 3)
+        self.assertEqual(blocked["resources"], [{"sourceResourceId": uid, "sourceName": name, "selection": None}
+                                                for uid, name in source_names.items()])
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["dependencies"][0]["fromUniqueId"] = 10
+        by_label = self.api.preview_import(**self.inputs, worker_bindings={"31": {"kind": "worker", "workerId": first.wfullname}})
+        self.assertFalse(by_label["canCommit"], by_label)
+        self.assertIn("worker_unavailable", {issue["code"] for issue in by_label["issues"]})
+
+        bindings = {"31": {"kind": "worker", "workerId": first.name},
+                    "32": {"kind": "worker", "workerId": second.name}, "33": {"kind": "external"}}
+        preview = self.api.preview_import(**self.inputs, worker_bindings=bindings)
+        self.assertTrue(preview["canCommit"], preview)
+        self.assertEqual({str(row["sourceResourceId"]): row["selection"] for row in preview["resources"]}, bindings)
+        request = {**self.inputs, "preview_token": preview["previewToken"], "request_id": str(uuid4())}
+        swapped = {**bindings, "31": bindings["32"], "32": bindings["31"]}
+        self.assertEqual(self.api.commit_import(**request, worker_bindings=swapped), {"code": "preview_changed"})
+        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+
+        counted = ("User", "Worker", "User Timesheet")
+        before = {doctype: frappe.db.count(doctype) for doctype in counted}
+        result = self.api.commit_import(**request, worker_bindings=bindings)
+        self.assertEqual(result.get("projectionMode"), "schedule_reference", result)
+        self.assertEqual({doctype: frappe.db.count(doctype) for doctype in counted}, before)
+        for doctype in ("Timesheet Detail", "User Timesheet Position", "GL Entry"):
+            self.assertEqual(frappe.db.count(doctype, {"project": self.project.name}), 0, doctype)
+        task = frappe.get_doc("Task", result["taskIds"]["11"])
+        self.assertFalse(task.actual_time)
+        saved = json.loads(frappe.db.get_value("MS Project Schedule Revision", result["scheduleRevisionId"], "schedule_json"))
+        self.assertEqual(saved["workerBindings"], bindings)
+        self.assertEqual(saved["taskIds"]["11"], task.name)
+        self.assertEqual(saved["recalculated"]["model"]["assignments"][2]["actualWorkMinutes"], 15)
+
     def test_additional_baseline_confirmation_is_required_for_preview_and_commit(self):
         inputs = {**self.inputs, "extraction": plan_with_additional_baseline()}
         blocked = self.api.preview_import(**inputs)
