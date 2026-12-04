@@ -66,17 +66,28 @@ public sealed class ExchangeClient
         if (profileId is not null)
             query += "&profile_id=" + Encode(profileId);
         var result = await SendAsync<ManagedPlanSnapshot>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
-        if (result.PlanId != planId || string.IsNullOrWhiteSpace(result.SiteId) ||
+        return ValidateManagedSnapshot(result, projectId, planId, profileId);
+    }
+
+    public static ManagedPlanSnapshot ValidateManagedSnapshot(ManagedPlanSnapshot result, string projectId,
+        Guid planId, string? profileId = null)
+    {
+        if (result is null || planId == Guid.Empty || result.PlanId != planId || string.IsNullOrWhiteSpace(result.SiteId) ||
             string.IsNullOrWhiteSpace(result.UserId) || result.ValidFrom == default ||
             result.ServerTime < result.ValidFrom || result.ServerTime >= result.ValidUntil ||
-            result.Snapshot is null || result.EffectiveProfile is null)
+            result.Snapshot is null || result.EffectiveProfile is null || result.EditableTaskIds is null ||
+            (!result.CanWriteProject && result.EditableTaskIds.Count != 0))
         {
             throw new ExchangeException(502, "invalid_managed_snapshot");
         }
         CheckSnapshot(result.Snapshot, projectId);
         CheckProfile(result.EffectiveProfile, projectId, "managed-plan", profileId);
-        if (!ProfileDigest.IsMatch(result.EffectiveProfile.RulesVersion))
+        var visible = new HashSet<string>(result.Snapshot.Tasks.Select(task => task.TaskId), StringComparer.Ordinal);
+        if (!ProfileDigest.IsMatch(result.EffectiveProfile.RulesVersion ?? "") ||
+            result.EditableTaskIds.Any(taskId => !visible.Remove(taskId)))
+        {
             throw new ExchangeException(502, "invalid_managed_snapshot");
+        }
         return result;
     }
 

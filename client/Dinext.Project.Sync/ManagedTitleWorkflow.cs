@@ -1,0 +1,314 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using Dinext.Project.Protocol;
+
+namespace Dinext.Project.Sync;
+
+public sealed class ManagedTitleWorkflow
+{
+    private const string TitleField = "task.title";
+    private const int MaxTitleCharacters = 140;
+    private readonly ScopedJournal _journal;
+    private readonly VerifiedServerClock _clock;
+    private readonly DateTimeOffset _snapshotServerTime;
+    private readonly Guid _snapshotGeneration;
+    private readonly ManagedPlanSnapshot _authorization;
+    private readonly Dictionary<string, TaskValue> _tasks;
+    private readonly Dictionary<string, CatalogSnapshot?> _subjectMappings;
+    private readonly ProfileRule[] _rules;
+
+    public OfflineSnapshot Policy { get; }
+
+    /// <summary>The authorization comes from the authenticated client's managed snapshot endpoint.</summary>
+    public ManagedTitleWorkflow(ScopedJournal journal, ManagedPlanSnapshot snapshot, VerifiedServerClock clock)
+    {
+        _journal = journal ?? throw new ArgumentNullException(nameof(journal));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        var scope = ScopeFor(snapshot);
+        if (!_journal.IsForScope(scope))
+            throw new JournalException("snapshot_scope_mismatch");
+        if (snapshot.EditableTaskIds is null)
+            throw new JournalException("snapshot_incomplete");
+        ExchangeClient.ValidateManagedSnapshot(snapshot, scope.ProjectId, snapshot.PlanId);
+        _snapshotServerTime = snapshot.ServerTime;
+        _snapshotGeneration = _journal.SnapshotGeneration();
+
+        var project = snapshot.Snapshot;
+        var profile = snapshot.EffectiveProfile;
+        var subjectMappings = profile.Profile.Mappings.Where(mapping => mapping.Source.Field == "subject").ToArray();
+        var canWriteTitle = snapshot.CanWriteProject &&
+            subjectMappings.Any(mapping => mapping.Direction is "import" or "both");
+        var taskGrants = canWriteTitle
+            ? snapshot.EditableTaskIds.OrderBy(id => id, StringComparer.Ordinal).ToArray()
+            : Array.Empty<string>();
+        var catalogs = profile.Catalogs.ToDictionary(entry => entry.Key, entry => CopyCatalog(entry.Value), StringComparer.Ordinal);
+        Policy = new OfflineSnapshot(scope, project.SchemaVersion, project.Revision, profile.RulesVersion,
+            new ProfileStamp(profile.ProfileId, profile.ProfileVersion, profile.TemplateVersion, profile.ProfileHash),
+            snapshot.ValidFrom, snapshot.ValidUntil, complete: true, canWriteTitle ? new[] { TitleField } : Array.Empty<string>(),
+            catalogs.ToDictionary(entry => entry.Key, entry => entry.Value.Version, StringComparer.Ordinal), taskGrants);
+
+        _tasks = project.Tasks.ToDictionary(task => task.TaskId, CopyTask, StringComparer.Ordinal);
+        _subjectMappings = subjectMappings.ToDictionary(mapping => mapping.Key,
+            mapping => mapping.CatalogAlias is { } alias ? catalogs[alias] : null, StringComparer.Ordinal);
+        _rules = profile.Profile.Rules.Select(CopyRule).ToArray();
+
+        _authorization = new ManagedPlanSnapshot
+        {
+            PlanId = snapshot.PlanId, SiteId = scope.Site, UserId = scope.User,
+            Snapshot = new ProjectSnapshot
+            {
+                ProjectId = scope.ProjectId, Revision = project.Revision, SchemaVersion = project.SchemaVersion,
+                Tasks = _tasks.Values.ToArray(),
+            },
+            EffectiveProfile = new EffectiveProfile
+            {
+                ProfileId = profile.ProfileId, ProfileVersion = profile.ProfileVersion, TemplateVersion = profile.TemplateVersion,
+                ProfileHash = profile.ProfileHash, RulesVersion = profile.RulesVersion, Catalogs = catalogs,
+            },
+        };
+    }
+
+    public static PlanScope ScopeFor(ManagedPlanSnapshot snapshot)
+    {
+        if (snapshot is null)
+            throw new ArgumentNullException(nameof(snapshot));
+        if (snapshot.PlanId == Guid.Empty || snapshot.Snapshot is null ||
+            string.IsNullOrWhiteSpace(snapshot.SiteId) || string.IsNullOrWhiteSpace(snapshot.UserId) ||
+            string.IsNullOrWhiteSpace(snapshot.Snapshot.ProjectId))
+            throw new JournalException("snapshot_incomplete");
+        return new PlanScope(snapshot.SiteId, snapshot.UserId, snapshot.Snapshot.ProjectId, snapshot.PlanId.ToString("D"));
+    }
+
+    /// <summary>Activates the policy after the caller anchors the clock from a fresh authenticated server response.</summary>
+    public void AcceptSnapshot() => _journal.StoreManagedSnapshot(Policy, _clock, _snapshotServerTime, _snapshotGeneration);
+
+    /// <summary>Persists the authorized intent before the caller allows a native mutation.</summary>
+    public Guid Prepare(Guid sessionId, string taskId, string originalTitle, string proposedTitle,
+        string beforeFingerprint, string expectedAfterFingerprint)
+    {
+        ScopedJournal.EnsureFresh(Policy, _clock.UtcNow);
+        var task = CheckProposal(taskId, proposedTitle);
+        var expectedTitle = ReadCurrentLocalTitle(task);
+        if (originalTitle != expectedTitle)
+            throw new JournalException("title_baseline_mismatch");
+        if (originalTitle == proposedTitle)
+            throw new JournalException("title_unchanged");
+
+        var operation = new LocalChange(Guid.NewGuid(), "Task", taskId, task.Version, new[]
+        {
+            new FieldChange(TitleField, JsonSerializer.Serialize(originalTitle), JsonSerializer.Serialize(proposedTitle)),
+        });
+        _journal.PrepareManagedTitle(sessionId, operation, beforeFingerprint, expectedAfterFingerprint, _clock, Policy);
+        return operation.OpId;
+    }
+
+    public void MarkApplied(Guid sessionId, Guid operationId, string observedAfterFingerprint) =>
+        _journal.MarkApplied(sessionId, operationId, observedAfterFingerprint);
+
+    public PlanCheckpoint BeginSave(Guid sessionId, string observedFingerprint) =>
+        _journal.BeginSave(sessionId, observedFingerprint);
+
+    /// <summary>The supplied checkpoint must be observed after a successful native save.</summary>
+    public void CompleteSave(Guid sessionId, PlanCheckpoint persistedCheckpoint) =>
+        _journal.CompleteSave(sessionId, persistedCheckpoint);
+
+    /// <summary>The caller must hold the managed file exclusively and read its persisted checkpoint.</summary>
+    public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => _journal.Recover(persistedCheckpoint);
+
+    public TitleReconciliation Preview(ProjectSnapshot confirmed) =>
+        TitleReconciler.Preview(Policy.Scope, confirmed, _authorization.Snapshot, _journal.ReadEdits());
+
+    /// <summary>Freezes complete saved title changes whose original values and policy are still compatible.</summary>
+    public FrozenBatch FreezeSaved(Guid batchId, IReadOnlyList<Guid> operationIds)
+    {
+        var ids = operationIds.ToArray();
+        return _journal.FreezeManagedTitleBatch(batchId, ids, _clock, Policy, edits => BuildRequest(batchId, ids, edits));
+    }
+
+    /// <summary>Explicitly replaces a rejected version after a fresh snapshot confirms compatible titles and policy.</summary>
+    public FrozenBatch RetryRejected(Guid rejectedBatchId, Guid replacementBatchId) =>
+        _journal.RetryRejectedManagedTitleBatch(rejectedBatchId, replacementBatchId, _clock, Policy, (rejected, edits) =>
+        {
+            using var request = JsonDocument.Parse(rejected.RequestJson);
+            var batch = request.RootElement;
+            if (!ScopedJournal.PropertyStringMatches(batch, "siteId", Policy.Scope.Site) ||
+                !ScopedJournal.PropertyStringMatches(batch, "userId", Policy.Scope.User) ||
+                !ScopedJournal.PropertyStringMatches(batch, "planId", Policy.Scope.PlanId) ||
+                !batch.TryGetProperty("baseRevision", out var revision) || revision.ValueKind != JsonValueKind.String)
+                throw new JournalException("managed_batch_scope_mismatch");
+            if (revision.GetString() == Policy.Revision)
+                throw new JournalException("retry_requires_current_snapshot");
+            return BuildRequest(replacementBatchId, rejected.OperationIds, edits, allowLaterEdits: true);
+        });
+
+    /// <summary>Use the client authenticated for the same site and user as the managed snapshot.</summary>
+    public ManagedTitleOutbox CreateOutbox(ExchangeClient client) => new(_journal, client, _authorization);
+
+    private string BuildRequest(Guid batchId, IReadOnlyList<Guid> operationIds, IReadOnlyList<JournalEdit> edits,
+        bool allowLaterEdits = false)
+    {
+        var selected = new HashSet<Guid>(operationIds);
+        var activeByTask = edits.Where(edit => edit.State is EditState.Prepared or EditState.Applied or EditState.Saved or EditState.Queued)
+            .GroupBy(edit => edit.Change.EntityId, StringComparer.Ordinal);
+        var operations = new List<RenameTask>();
+        foreach (var taskEdits in activeByTask.Where(group => group.Any(edit => selected.Contains(edit.Change.OpId))))
+        {
+            var prefix = taskEdits.TakeWhile(edit => selected.Contains(edit.Change.OpId)).ToArray();
+            if (taskEdits.Skip(prefix.Length).Any(edit => !allowLaterEdits || selected.Contains(edit.Change.OpId) ||
+                    edit.State == EditState.Queued))
+                throw new JournalException("reconciliation_required");
+            operations.Add(CollapseTitleChanges(taskEdits.Key, prefix));
+        }
+        if (operations.Count > 100)
+            throw new JournalException("batch_too_large");
+        var batch = new TitleBatch(batchId, Policy.Revision, operations);
+        return ExchangeClient.PrepareManagedTitleBatch(_authorization, batch);
+    }
+
+    private RenameTask CollapseTitleChanges(string taskId, IReadOnlyList<JournalEdit> taskEdits)
+    {
+        if (!_tasks.TryGetValue(taskId, out var task))
+            throw new JournalException("offline_edit_forbidden");
+        var first = taskEdits[0];
+        var originalVersion = first.Change.ExpectedEntityVersion;
+        if (string.IsNullOrWhiteSpace(originalVersion) ||
+            (first.Snapshot.Revision == Policy.Revision && originalVersion != task.Version))
+            throw new JournalException("reconciliation_required");
+        var title = task.Title;
+        var operationId = Guid.Empty;
+        foreach (var edit in taskEdits)
+        {
+            if (!edit.Snapshot.SamePolicy(Policy))
+                throw new JournalException("policy_changed");
+            var field = TitleChange(edit);
+            if (edit.Snapshot.Revision != first.Snapshot.Revision ||
+                edit.Change.ExpectedEntityVersion != originalVersion ||
+                ReadTitle(field.OriginalJson) != title)
+                throw new JournalException("reconciliation_required");
+            title = ReadTitle(field.ProposedJson);
+            operationId = edit.Change.OpId;
+        }
+        CheckProposal(task.TaskId, title);
+        return new RenameTask(operationId, task.TaskId, task.Version, title);
+    }
+
+    private TaskValue CheckProposal(string taskId, string proposedTitle)
+    {
+        if (!Policy.EditableFields.Contains(TitleField, StringComparer.Ordinal) ||
+            !Policy.EditableTaskIds!.Contains(taskId, StringComparer.Ordinal) || !_tasks.TryGetValue(taskId, out var task))
+            throw new JournalException("offline_edit_forbidden");
+        if (!IsTitle(proposedTitle))
+            throw new JournalException("invalid_title");
+
+        var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var availableRules = new List<ProfileRule>();
+        foreach (var rule in _rules)
+        {
+            var dependent = rule.Operator == "requiredWhen" ? rule.Parameters.GetProperty("field").GetString() : null;
+            if (!_subjectMappings.ContainsKey(rule.Field) || (dependent is not null && !_subjectMappings.ContainsKey(dependent)))
+            {
+                if (rule.Severity == "block")
+                    throw new JournalException("rule_context_missing");
+                continue;
+            }
+            AddRuleInput(values, rule.Field, proposedTitle);
+            if (dependent is not null)
+                AddRuleInput(values, dependent, proposedTitle);
+            availableRules.Add(rule);
+        }
+        var issue = ProfileRuleEvaluator.Evaluate(availableRules, values, online: false).FirstOrDefault(item => item.Severity == "block");
+        if (issue is not null)
+            throw new JournalException(issue.Code);
+        return task;
+    }
+
+    private void AddRuleInput(Dictionary<string, JsonElement> values, string field, string title)
+    {
+        if (!values.ContainsKey(field))
+            values.Add(field, JsonSerializer.SerializeToElement(ResolveTitle(_subjectMappings[field], title)));
+    }
+
+    private string ReadCurrentLocalTitle(TaskValue task)
+    {
+        var last = _journal.ReadEdits().LastOrDefault(edit => edit.Change.EntityId == task.TaskId &&
+            edit.State is EditState.Applied or EditState.Saved or EditState.Queued or EditState.Acknowledged);
+        if (last is null)
+            return task.Title;
+        if (last.State == EditState.Acknowledged)
+        {
+            if (last.Snapshot.Revision != Policy.Revision ||
+                (last.Change.ExpectedEntityVersion == task.Version && ReadTitle(TitleChange(last).ProposedJson) == task.Title))
+                return task.Title;
+            throw new JournalException("reconciliation_required");
+        }
+        if (last.Snapshot.Revision != Policy.Revision ||
+            !last.Snapshot.SamePolicy(Policy) || last.Change.ExpectedEntityVersion != task.Version)
+            throw new JournalException("reconciliation_required");
+        return ReadTitle(TitleChange(last).ProposedJson);
+    }
+
+    private static string? ResolveTitle(CatalogSnapshot? catalog, string title)
+    {
+        try
+        {
+            return catalog is null ? title : catalog.Lookup(title, importToDinext: false);
+        }
+        catch (ExchangeException error)
+        {
+            throw new JournalException(error.Code);
+        }
+    }
+
+    private static FieldChange TitleChange(JournalEdit edit)
+    {
+        var change = edit.Change;
+        if (change.EntityType != "Task" || change.Fields.Count != 1 || change.Fields[0].FieldKey != TitleField)
+            throw new JournalException("reconciliation_required");
+        return change.Fields[0];
+    }
+
+    private static string ReadTitle(string? json)
+    {
+        if (json is not null)
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind == JsonValueKind.String)
+                return document.RootElement.GetString()!;
+        }
+        throw new JournalException("reconciliation_required");
+    }
+
+    private static bool IsTitle(string? title)
+    {
+        if (title is null || title.All(character => char.IsWhiteSpace(character) || character is >= '\u001c' and <= '\u001f'))
+            return false;
+        var length = 0;
+        for (var index = 0; index < title.Length; index++)
+        {
+            var character = title[index];
+            if (++length > MaxTitleCharacters || character is '\r' or '\n' or '\0')
+                return false;
+            if (char.IsHighSurrogate(character) && index + 1 < title.Length && char.IsLowSurrogate(title[index + 1]))
+                index++;
+            else if (char.IsSurrogate(character))
+                return false;
+        }
+        return true;
+    }
+
+    private static TaskValue CopyTask(TaskValue task) => new() { TaskId = task.TaskId, Title = task.Title, Version = task.Version };
+
+    private static CatalogSnapshot CopyCatalog(CatalogSnapshot catalog) => new()
+    {
+        Version = catalog.Version,
+        Entries = catalog.Entries.Select(entry => new CatalogEntry { Id = entry.Id, Code = entry.Code }).ToArray(),
+    };
+
+    private static ProfileRule CopyRule(ProfileRule rule) => new()
+    {
+        Id = rule.Id, Field = rule.Field, Operator = rule.Operator, Version = rule.Version, Severity = rule.Severity,
+        Parameters = rule.Parameters.Clone(),
+    };
+}

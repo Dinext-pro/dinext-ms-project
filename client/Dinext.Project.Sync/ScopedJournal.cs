@@ -29,8 +29,13 @@ public sealed partial class ScopedJournal
         version.CommandText = "PRAGMA user_version";
         var storedVersion = Convert.ToInt32(version.ExecuteScalar());
         if (storedVersion == 0)
+        {
             Execute(connection, transaction, Schema);
-        else if (storedVersion != 1)
+            storedVersion = 1;
+        }
+        if (storedVersion == 1)
+            Execute(connection, transaction, SnapshotAuthorityMigration);
+        else if (storedVersion != 2)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -50,14 +55,68 @@ public sealed partial class ScopedJournal
     public void StoreSnapshot(OfflineSnapshot snapshot)
     {
         EnsureCompatibleSnapshot(snapshot);
-        Write((connection, transaction) => Execute(connection, transaction, """
-            INSERT INTO snapshots (scope, payload) VALUES ($scope, $payload)
-            ON CONFLICT(scope) DO UPDATE SET payload = excluded.payload
-            """, ("$payload", Pack(snapshot))));
+        Write((connection, transaction) =>
+        {
+            if (snapshot.EditableTaskIds is not null || ReadSnapshotAuthority(connection, transaction).ServerTime is not null)
+                throw new JournalException("managed_workflow_required");
+            return WriteSnapshot(connection, transaction, snapshot);
+        });
+    }
+
+    internal Guid SnapshotGeneration()
+    {
+        using var connection = Open();
+        return ReadSnapshotAuthority(connection, null).Generation;
+    }
+
+    internal void StoreManagedSnapshot(OfflineSnapshot snapshot, VerifiedServerClock clock, DateTimeOffset serverTime, Guid generation)
+    {
+        EnsureCompatibleSnapshot(snapshot);
+        Write((connection, transaction) =>
+        {
+            var authority = ReadSnapshotAuthority(connection, transaction);
+            var current = ReadSnapshot(connection, transaction);
+            if (authority.Generation != generation ||
+                (current is null && authority.ServerTime is { } watermark && serverTime <= watermark))
+                throw new JournalException("snapshot_invalidated");
+            if (current is not null && (current.ValidFrom > snapshot.ValidFrom ||
+                (authority.ServerTime is { } previous && serverTime < previous)))
+                throw new JournalException("snapshot_changed");
+            EnsureFresh(snapshot, clock.UtcNowForAnchor(serverTime));
+            WriteSnapshot(connection, transaction, snapshot);
+            return WriteSnapshotAuthority(connection, transaction, generation, serverTime);
+        });
     }
 
     public void InvalidateSnapshot() => Write((connection, transaction) =>
-        Execute(connection, transaction, "DELETE FROM snapshots WHERE scope = $scope"));
+    {
+        var authority = ReadSnapshotAuthority(connection, transaction);
+        WriteSnapshotAuthority(connection, transaction, Guid.NewGuid(), authority.ServerTime);
+        return Execute(connection, transaction, "DELETE FROM snapshots WHERE scope = $scope");
+    });
+
+    private int WriteSnapshot(SqliteConnection connection, SqliteTransaction transaction, OfflineSnapshot snapshot) =>
+        Execute(connection, transaction, """
+            INSERT INTO snapshots (scope, payload) VALUES ($scope, $payload)
+            ON CONFLICT(scope) DO UPDATE SET payload = excluded.payload
+            """, ("$payload", Pack(snapshot)));
+
+    private int WriteSnapshotAuthority(SqliteConnection connection, SqliteTransaction transaction, Guid generation,
+        DateTimeOffset? serverTime) =>
+        Execute(connection, transaction, """
+            INSERT INTO snapshot_authorities (scope, generation, server_time) VALUES ($scope, $generation, $time)
+            ON CONFLICT(scope) DO UPDATE SET generation = excluded.generation, server_time = excluded.server_time
+            """, ("$generation", Id(generation)), ("$time", serverTime is { } time ? Pack(time) : null));
+
+    private (Guid Generation, DateTimeOffset? ServerTime) ReadSnapshotAuthority(SqliteConnection connection,
+        SqliteTransaction? transaction)
+    {
+        using var command = Command(connection, transaction, "SELECT generation, server_time FROM snapshot_authorities WHERE scope = $scope");
+        using var reader = command.ExecuteReader();
+        return reader.Read()
+            ? (Guid.Parse(reader.GetString(0)), reader.IsDBNull(1) ? null : Unpack<DateTimeOffset>(reader.GetString(1)))
+            : (Guid.Empty, null);
+    }
 
     public OfflineSnapshot? ReadSnapshot()
     {
@@ -68,7 +127,12 @@ public sealed partial class ScopedJournal
     public IReadOnlyList<JournalEdit> ReadEdits()
     {
         using var connection = Open();
-        using var command = Command(connection, null, """
+        return ReadEdits(connection, null);
+    }
+
+    private IReadOnlyList<JournalEdit> ReadEdits(SqliteConnection connection, SqliteTransaction? transaction)
+    {
+        using var command = Command(connection, transaction, """
             SELECT edits.payload, edits.snapshot, edits.state, edits.batch_id,
                    edits.before_fingerprint, edits.after_fingerprint, batches.state
             FROM edits
@@ -83,7 +147,15 @@ public sealed partial class ScopedJournal
     }
 
     public void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
-        DateTimeOffset? verifiedServerTime)
+        DateTimeOffset? verifiedServerTime) =>
+        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, () => verifiedServerTime, null);
+
+    internal void PrepareManagedTitle(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
+        VerifiedServerClock clock, OfflineSnapshot expectedSnapshot) =>
+        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, () => clock.UtcNow, expectedSnapshot);
+
+    private void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
+        Func<DateTimeOffset?> getVerifiedServerTime, OfflineSnapshot? expectedSnapshot)
     {
         JournalValue.Required(sessionId, nameof(sessionId));
         JournalValue.Required(beforeFingerprint, nameof(beforeFingerprint));
@@ -92,7 +164,7 @@ public sealed partial class ScopedJournal
         {
             var plan = ReadPlan(connection, transaction);
             EnsureNoPendingSave(plan);
-            var policy = ValidatePolicy(connection, transaction, verifiedServerTime);
+            var policy = ValidatePolicy(connection, transaction, getVerifiedServerTime(), expectedSnapshot);
             CheckFields(policy, change);
             var last = LastDraft(connection, transaction);
             if (last is { } draft)
@@ -264,17 +336,27 @@ public sealed partial class ScopedJournal
         return command.ExecuteScalar() is string payload ? Unpack<OfflineSnapshot>(payload) : null;
     }
 
-    private OfflineSnapshot ValidatePolicy(SqliteConnection connection, SqliteTransaction transaction, DateTimeOffset? time)
+    private OfflineSnapshot ValidatePolicy(SqliteConnection connection, SqliteTransaction transaction, DateTimeOffset? time,
+        OfflineSnapshot? expectedSnapshot = null)
     {
         var snapshot = ReadSnapshot(connection, transaction) ?? throw new JournalException("snapshot_missing");
         EnsureCompatibleSnapshot(snapshot);
+        if (snapshot.EditableTaskIds is not null && expectedSnapshot is null)
+            throw new JournalException("managed_workflow_required");
+        if (expectedSnapshot is not null && !snapshot.Matches(expectedSnapshot))
+            throw new JournalException("snapshot_changed");
+        EnsureFresh(snapshot, time);
+        return snapshot;
+    }
+
+    internal static void EnsureFresh(OfflineSnapshot snapshot, DateTimeOffset? time)
+    {
         if (!time.HasValue)
             throw new JournalException("clock_unverified");
         if (time.Value < snapshot.ValidFrom)
             throw new JournalException("snapshot_not_yet_valid");
         if (time.Value >= snapshot.ValidUntil)
             throw new JournalException("snapshot_expired");
-        return snapshot;
     }
 
     private void EnsureCompatibleSnapshot(OfflineSnapshot snapshot)
@@ -289,7 +371,9 @@ public sealed partial class ScopedJournal
 
     private static void CheckFields(OfflineSnapshot policy, LocalChange change)
     {
-        if (change.Fields.Any(field => !policy.EditableFields.Contains(field.FieldKey, StringComparer.Ordinal)))
+        if (change.Fields.Any(field => !policy.EditableFields.Contains(field.FieldKey, StringComparer.Ordinal)) ||
+            (policy.EditableTaskIds is not null &&
+             (change.EntityType != "Task" || !policy.EditableTaskIds.Contains(change.EntityId, StringComparer.Ordinal))))
             throw new JournalException("offline_edit_forbidden");
     }
 
@@ -347,6 +431,19 @@ public sealed partial class ScopedJournal
     private static string Id(Guid value) => value.ToString("D");
     private static string Pack<T>(T value) => JsonSerializer.Serialize(value, Json);
     private static T Unpack<T>(string json) => JsonSerializer.Deserialize<T>(json, Json) ?? throw new JournalException("journal_corrupt");
+
+    private const string SnapshotAuthorityMigration = """
+        CREATE TABLE snapshot_authorities (
+            scope TEXT PRIMARY KEY,
+            generation TEXT NOT NULL,
+            server_time TEXT
+        );
+        INSERT INTO snapshot_authorities (scope, generation, server_time)
+        SELECT scope, '00000000-0000-0000-0000-000000000000', json_quote(json_extract(payload, '$.validFrom'))
+        FROM snapshots WHERE json_type(payload, '$.editableTaskIds') = 'array';
+        ALTER TABLE batches ADD COLUMN rejected_batch_id TEXT;
+        PRAGMA user_version = 2;
+        """;
 
     private const string Schema = """
         CREATE TABLE plans (

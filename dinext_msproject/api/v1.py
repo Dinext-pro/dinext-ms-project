@@ -4,7 +4,7 @@ import frappe
 
 from dinext_msproject import exchange, profiles
 from dinext_msproject.frappe_profile_fields import task_fields
-from dinext_msproject.frappe_store import FrappeExchangeStore
+from dinext_msproject.frappe_store import FrappeExchangeStore, find_plan_binding
 
 
 def _error(error: exchange.ExchangeError) -> dict[str, str]:
@@ -24,8 +24,20 @@ def snapshot(project_id: str) -> exchange.Snapshot | dict[str, str]:
 def apply_batch(project_id: str, batch: dict) -> exchange.Receipt | dict[str, str]:
     savepoint = "dinext_msproject_apply"
     frappe.db.savepoint(savepoint)
+    store = FrappeExchangeStore()
+
+    def require_unbound_project(_pending: list[tuple[exchange.TaskRecord, str]]) -> None:
+        # Match bind's Project lock after Task rows are locked. A locking read
+        # sees bindings committed after the request's initial receipt lookup.
+        project = store.read_project(project_id, for_update=True)
+        if find_plan_binding(project.name, for_update=True) is not None:
+            raise exchange.ExchangeError("managed_context_required", 409)
+
     try:
-        return exchange.apply_batch(FrappeExchangeStore(), project_id, batch)
+        return exchange.apply_batch(store, project_id, batch, validate=require_unbound_project)
+    except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+        frappe.db.rollback()
+        return _error(exchange.ExchangeError("exchange_busy", 503))
     except exchange.ExchangeError as error:
         frappe.db.rollback(save_point=savepoint)
         return _error(error)

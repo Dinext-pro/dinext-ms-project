@@ -8,11 +8,16 @@ import frappe
 from frappe.model import get_permitted_fields
 from frappe.model.document import Document
 
-from dinext_msproject.exchange import ExchangeError, Receipt, TaskRecord, _digest
+from dinext_msproject.exchange import ExchangeError, Receipt, TaskRecord, TaskValue, _digest
 
+PLAN_BINDING = "MS Project Plan Binding"
 _RECEIPT = "MS Project Exchange Receipt"
 _OPERATION = "MS Project Exchange Operation"
 _TASK_LIMIT = 5000
+
+
+def find_plan_binding(project_id: str, *, for_update: bool = False) -> str | None:
+    return frappe.db.get_value(PLAN_BINDING, {"project": project_id}, "plan_id", for_update=for_update)
 
 
 class FrappeExchangeStore:
@@ -22,11 +27,11 @@ class FrappeExchangeStore:
         self._editable: dict[str, Document] = {}
         self._writing = False
 
-    def read_project(self, project_id: str) -> Document:
+    def read_project(self, project_id: str, *, for_update: bool = False) -> Document:
         if not project_id or self.actor == "Guest":
             raise ExchangeError("forbidden", 403)
         try:
-            project = frappe.get_doc("Project", project_id)
+            project = frappe.get_doc("Project", project_id, for_update=for_update)
         except frappe.DoesNotExistError as error:
             frappe.clear_last_message()
             raise ExchangeError("forbidden", 403) from error
@@ -81,8 +86,26 @@ class FrappeExchangeStore:
             self._writing = False
 
     def editable_task(self, project_id: str, task_id: str) -> TaskRecord:
+        task = self._read_editable_task(project_id, task_id, for_update=True)
+        self._editable[task_id] = task
+        return TaskRecord(task.name, task.subject, str(task.modified))
+
+    def editable_task_ids(self, project_id: str, tasks: list[TaskValue]) -> list[str]:
+        editable = []
+        for task in tasks:
+            task_id = task["taskId"]
+            try:
+                self._read_editable_task(project_id, task_id, for_update=False)
+            except ExchangeError as error:
+                if error.code != "task_not_editable":
+                    raise
+            else:
+                editable.append(task_id)
+        return editable
+
+    def _read_editable_task(self, project_id: str, task_id: str, *, for_update: bool) -> Document:
         try:
-            task = frappe.get_doc("Task", task_id, for_update=True)
+            task = frappe.get_doc("Task", task_id, for_update=for_update)
         except frappe.DoesNotExistError as error:
             frappe.clear_last_message()
             raise ExchangeError("task_not_editable", 403) from error
@@ -100,8 +123,7 @@ class FrappeExchangeStore:
             )
         ):
             raise ExchangeError("task_not_editable", 403)
-        self._editable[task_id] = task
-        return TaskRecord(task.name, task.subject, str(task.modified))
+        return task
 
     def save_title(self, task: TaskRecord, title: str) -> None:
         document = self.editable_document(task)

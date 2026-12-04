@@ -65,7 +65,8 @@ public sealed class ManagedTitleOutbox
         if (batch is null || batch.State != BatchState.Pending)
             return StoredOutcome(batch);
 
-        CheckRequestScope(batch);
+        var operationCount = CheckRequestScope(batch);
+        var applying = false;
         try
         {
             // A pending package can already have reached the server, including after a crash.
@@ -76,10 +77,11 @@ public sealed class ManagedTitleOutbox
                 var current = _journal.ReadBatch(batch.BatchId);
                 if (current?.State != BatchState.Pending)
                     return StoredOutcome(current);
+                applying = true;
                 receipt = await _client.ApplyManagedAsync(_scope.ProjectId, _planId, batch.BatchId, batch.RequestJson, token)
                     .ConfigureAwait(false);
             }
-            if (receipt.Applied != batch.OperationIds.Count)
+            if (receipt.Applied != operationCount)
                 return new ManagedTitleDelivery(ManagedTitleDeliveryStatus.Deferred, batch.BatchId, "invalid_receipt");
 
             _journal.RecordTitleReceipt(receipt);
@@ -87,7 +89,7 @@ public sealed class ManagedTitleOutbox
         }
         catch (ExchangeException error)
         {
-            return HandleExchangeFailure(batch.BatchId, error);
+            return HandleExchangeFailure(batch.BatchId, error, applying);
         }
         catch (HttpRequestException)
         {
@@ -99,16 +101,23 @@ public sealed class ManagedTitleOutbox
         }
     }
 
-    private void CheckRequestScope(FrozenBatch batch)
+    private int CheckRequestScope(FrozenBatch batch)
     {
         using var request = JsonDocument.Parse(batch.RequestJson);
         if (!ScopedJournal.PropertyStringMatches(request.RootElement, "siteId", _scope.Site) ||
             !ScopedJournal.PropertyStringMatches(request.RootElement, "userId", _scope.User))
             throw new JournalException("managed_batch_scope_mismatch");
+        if (!request.RootElement.TryGetProperty("operations", out var operations) || operations.ValueKind != JsonValueKind.Array ||
+            operations.GetArrayLength() < 1 || operations.GetArrayLength() > batch.OperationIds.Count)
+            throw new JournalException("batch_request_mismatch");
+        return operations.GetArrayLength();
     }
 
-    private ManagedTitleDelivery HandleExchangeFailure(Guid batchId, ExchangeException error)
+    private ManagedTitleDelivery HandleExchangeFailure(Guid batchId, ExchangeException error, bool applying)
     {
+        // Only a definitive response to the apply request can authorize a new version of the batch.
+        if ((error.Code is "stale_revision" or "stale_task") && (!applying || error.StatusCode != 409))
+            return new ManagedTitleDelivery(ManagedTitleDeliveryStatus.Deferred, batchId, error.Code, error.RetryAfter);
         if (error.Code == "receipt_payload_mismatch" || (error.HasServerCode && !string.IsNullOrWhiteSpace(error.Code) &&
             (error.StatusCode is 409 or 422 ||
              (error.StatusCode == 404 && error.Code is "profile_not_available" or "profile_version_missing"))))

@@ -86,7 +86,51 @@ class TestManagedPlan(FrappeTestCase):
         self.assertEqual(result["snapshot"]["projectId"], self.project.name)
         self.assertEqual(result["effectiveProfile"]["profileId"], profile_id)
         self.assertTrue(result["canWriteProject"])
+        self.assertEqual(result["editableTaskIds"], [])
         self.assertLess(datetime.fromisoformat(result["serverTime"]), datetime.fromisoformat(result["validUntil"]))
+
+    def test_snapshot_only_lists_tasks_editable_by_the_current_user(self):
+        import frappe.share
+
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        editable_task = frappe.get_doc({
+            "doctype": "Task", "project": self.project.name, "subject": "Editable",
+        }).insert()
+        read_only_task = frappe.get_doc({
+            "doctype": "Task", "project": self.project.name, "subject": "Read only",
+        }).insert()
+        plan_id = bind(self.project.name)["planId"]
+        profile_id, _ = self.publish_title_profile()
+        user = frappe.get_doc({
+            "doctype": "User",
+            "email": f"managed-task-scope-{uuid4().hex}@example.invalid",
+            "first_name": "Managed task scope",
+            "send_welcome_email": 0,
+            "roles": [{"role": "Projects User"}],
+        }).insert()
+        frappe.get_doc({
+            "doctype": "User Permission",
+            "user": user.name,
+            "allow": "Task",
+            "for_value": editable_task.name,
+            "apply_to_all_doctypes": 0,
+            "applicable_for": "Task",
+        }).insert()
+        frappe.share.add("Project", self.project.name, user=user.name, read=1, write=1)
+        frappe.share.add("Task", editable_task.name, user=user.name, read=1, write=1)
+        frappe.share.add("Task", read_only_task.name, user=user.name, read=1)
+        frappe.set_user(user.name)
+        try:
+            result = plan_snapshot(self.project.name, plan_id, profile_id)
+            self.assertTrue(result["canWriteProject"])
+            self.assertEqual(
+                {task["taskId"] for task in result["snapshot"]["tasks"]},
+                {editable_task.name, read_only_task.name},
+            )
+            self.assertEqual(result["editableTaskIds"], [editable_task.name])
+        finally:
+            frappe.set_user("Administrator")
 
     def start_title_exchange(self, only_title=None):
         from dinext_msproject.api.managed import bind, plan_snapshot
@@ -133,8 +177,12 @@ class TestManagedPlan(FrappeTestCase):
 
     def test_managed_batch_checks_published_title_rules_before_saving(self):
         from dinext_msproject.api.managed import apply_batch, receipt
+        from dinext_msproject.api.v1 import apply_batch as apply_legacy_batch
 
         task_id, batch, _ = self.start_title_exchange(only_title="Allowed")
+        unscoped = {key: batch[key] for key in ("schemaVersion", "baseRevision", "batchId", "operations")}
+        self.assertEqual(apply_legacy_batch(self.project.name, unscoped), {"code": "managed_context_required"})
+        self.assertEqual(frappe.response["http_status_code"], 409)
         self.assertEqual(apply_batch(self.project.name, batch), {"code": "profile_rule_blocked"})
         self.assertEqual(frappe.db.get_value("Task", task_id, "subject"), "Before")
         self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), {"code": "receipt_missing"})

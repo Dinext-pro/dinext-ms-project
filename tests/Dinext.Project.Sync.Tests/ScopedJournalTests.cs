@@ -1,4 +1,5 @@
 using Dinext.Project.Sync;
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace Dinext.Project.Sync.Tests;
@@ -91,6 +92,50 @@ public sealed class ScopedJournalTests : IDisposable
         Assert.Equal([EditState.Saved, EditState.Discarded], reloaded.Select(edit => edit.State));
         Assert.Equal(first.OpId, reloaded[0].Change.OpId);
         Assert.Equal(second.OpId, reloaded[1].Change.OpId);
+    }
+
+    [Fact]
+    public void UpgradingVersionOnePreservesLegacySnapshotEditsAndFrozenReceipt()
+    {
+        var journal = Journal;
+        Initialize(journal);
+        var saved = Save(journal);
+        var batchId = Guid.NewGuid();
+        var request = Request(batchId, saved.OpId);
+        journal.FreezeBatch(batchId, [saved.OpId], request, ValidFrom);
+        var receipt = $"{{\"batchId\":\"{batchId:D}\"}}";
+        journal.RecordReceipt(batchId, receipt);
+
+        using (var connection = new SqliteConnection($"Data Source={Database}"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                DROP TABLE IF EXISTS snapshot_authorities;
+                UPDATE snapshots SET payload = json_remove(payload, '$.editableTaskIds');
+                UPDATE edits SET snapshot = json_remove(snapshot, '$.editableTaskIds');
+                PRAGMA user_version = 1;
+                """;
+            command.ExecuteNonQuery();
+            command.CommandText = "SELECT 1 FROM pragma_table_info('batches') WHERE name = 'rejected_batch_id'";
+            if (command.ExecuteScalar() is not null)
+            {
+                command.CommandText = "ALTER TABLE batches DROP COLUMN rejected_batch_id";
+                command.ExecuteNonQuery();
+            }
+        }
+
+        var upgraded = Journal;
+        Assert.Null(upgraded.ReadSnapshot()?.EditableTaskIds);
+        Assert.Equal(saved.OpId, Assert.Single(upgraded.ReadEdits()).Change.OpId);
+        Assert.Equal(EditState.Queued, Assert.Single(upgraded.ReadEdits()).State);
+        Assert.Equal(request, upgraded.ReadBatch(batchId)?.RequestJson);
+        Assert.Equal(receipt, upgraded.ReadBatch(batchId)?.ReceiptJson);
+        using var reopened = new SqliteConnection($"Data Source={Database}");
+        reopened.Open();
+        using var takeVersion = reopened.CreateCommand();
+        takeVersion.CommandText = "PRAGMA user_version";
+        Assert.Equal(2L, takeVersion.ExecuteScalar());
     }
 
     [Fact]

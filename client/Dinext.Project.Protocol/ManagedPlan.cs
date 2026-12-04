@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Dinext.Project.Protocol;
 
@@ -17,6 +18,7 @@ public sealed class ManagedPlanSnapshot
     public DateTimeOffset ValidFrom { get; set; }
     public DateTimeOffset ValidUntil { get; set; }
     public bool CanWriteProject { get; set; }
+    public IReadOnlyList<string>? EditableTaskIds { get; set; }
     public ProjectSnapshot Snapshot { get; set; } = null!;
     public EffectiveProfile EffectiveProfile { get; set; } = null!;
 }

@@ -53,6 +53,36 @@ class TestFrappeExchange(FrappeTestCase):
         self.assertEqual(apply_batch(self.project.name, operation)["code"], "stale_revision")
         self.assertEqual(frappe.db.get_value("Task", task.name, "subject"), "Правка обычного Desk")
 
+    def test_only_an_exact_legacy_retry_can_succeed_after_managed_binding(self):
+        from dinext_msproject.api.managed import bind
+        from dinext_msproject.api.v1 import apply_batch, receipt, snapshot
+
+        before = snapshot(self.project.name)
+        accepted = {
+            "schemaVersion": 1,
+            "baseRevision": before["revision"],
+            "batchId": str(uuid4()),
+            "operations": [{
+                "opId": str(uuid4()), "taskId": self.task.name,
+                "expectedVersion": before["tasks"][0]["version"], "title": "Accepted before binding",
+            }],
+        }
+        first = apply_batch(self.project.name, accepted)
+        self.assertEqual(first["applied"], 1)
+        self.assertIn("planId", bind(self.project.name))
+        self.assertEqual(apply_batch(self.project.name, accepted), first)
+        self.assertEqual(receipt(self.project.name, accepted["batchId"]), first)
+        current = snapshot(self.project.name)
+        changed = {**accepted, "baseRevision": current["revision"], "operations": [{
+            **accepted["operations"][0], "expectedVersion": current["tasks"][0]["version"], "title": "Rejected",
+        }]}
+        self.assertEqual(apply_batch(self.project.name, changed), {"code": "batch_id_reused"})
+        new_batch = {**changed, "batchId": str(uuid4()),
+                     "operations": [{**changed["operations"][0], "opId": str(uuid4())}]}
+        self.assertEqual(apply_batch(self.project.name, new_batch), {"code": "managed_context_required"})
+        self.assertEqual(receipt(self.project.name, new_batch["batchId"]), {"code": "receipt_missing"})
+        self.assertEqual(snapshot(self.project.name), current)
+
     def test_guest_cannot_read_project_or_distinguish_missing_identifier(self):
         from dinext_msproject.api.v1 import snapshot
 

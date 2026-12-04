@@ -81,6 +81,8 @@ public sealed class ManagedTitleOutboxTests : IDisposable
     [InlineData(403, "forbidden", ManagedTitleDeliveryStatus.AccessDenied)]
     [InlineData(429, "rate_limited", ManagedTitleDeliveryStatus.Deferred)]
     [InlineData(503, "stale_revision", ManagedTitleDeliveryStatus.Deferred)]
+    [InlineData(409, "stale_revision", ManagedTitleDeliveryStatus.Deferred)]
+    [InlineData(409, "stale_task", ManagedTitleDeliveryStatus.Deferred)]
     [InlineData(404, null, ManagedTitleDeliveryStatus.Deferred)]
     [InlineData(409, null, ManagedTitleDeliveryStatus.Deferred)]
     [InlineData(200, "exchange_failed", ManagedTitleDeliveryStatus.Deferred)]

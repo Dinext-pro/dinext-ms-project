@@ -62,10 +62,11 @@ public sealed class OfflineSnapshot
     public bool Complete { get; }
     public IReadOnlyList<string> EditableFields { get; }
     public IReadOnlyDictionary<string, string> CatalogVersions { get; }
+    public IReadOnlyList<string>? EditableTaskIds { get; }
 
     public OfflineSnapshot(PlanScope scope, int schemaVersion, string revision, string rulesVersion, ProfileStamp profile,
         DateTimeOffset validFrom, DateTimeOffset validUntil, bool complete, IReadOnlyList<string> editableFields,
-        IReadOnlyDictionary<string, string> catalogVersions)
+        IReadOnlyDictionary<string, string> catalogVersions, IReadOnlyList<string>? editableTaskIds = null)
     {
         if (validFrom >= validUntil)
             throw new ArgumentOutOfRangeException(nameof(validUntil));
@@ -81,12 +82,20 @@ public sealed class OfflineSnapshot
         EditableFields = Array.AsReadOnly(editableFields.ToArray());
         CatalogVersions = new ReadOnlyDictionary<string, string>(
             catalogVersions.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
+        EditableTaskIds = editableTaskIds is null ? null : Array.AsReadOnly(editableTaskIds.ToArray());
     }
 
     internal bool SamePolicy(OfflineSnapshot other) =>
         Profile.Matches(other.Profile) && RulesVersion == other.RulesVersion &&
         CatalogVersions.Count == other.CatalogVersions.Count &&
         CatalogVersions.All(pair => other.CatalogVersions.TryGetValue(pair.Key, out var version) && version == pair.Value);
+
+    internal bool Matches(OfflineSnapshot other) =>
+        Scope.Key == other.Scope.Key && SchemaVersion == other.SchemaVersion && Revision == other.Revision &&
+        ValidFrom == other.ValidFrom && ValidUntil == other.ValidUntil && Complete == other.Complete &&
+        EditableFields.SequenceEqual(other.EditableFields, StringComparer.Ordinal) &&
+        EditableTaskIds is not null && other.EditableTaskIds is not null &&
+        EditableTaskIds.SequenceEqual(other.EditableTaskIds, StringComparer.Ordinal) && SamePolicy(other);
 }
 
 public sealed class FieldChange
@@ -177,9 +186,10 @@ public sealed class FrozenBatch
     public string RequestJson { get; }
     public string? ReceiptJson { get; }
     public string? ConflictCode { get; }
+    internal Guid? RejectedBatchId { get; }
 
     internal FrozenBatch(Guid batchId, BatchState state, Guid[] operationIds, string requestJson, string? receiptJson,
-        string? conflictCode)
+        string? conflictCode, Guid? rejectedBatchId = null)
     {
         BatchId = batchId;
         State = state;
@@ -187,6 +197,7 @@ public sealed class FrozenBatch
         RequestJson = requestJson;
         ReceiptJson = receiptJson;
         ConflictCode = conflictCode;
+        RejectedBatchId = rejectedBatchId;
     }
 }
 
@@ -219,6 +230,12 @@ public sealed class VerifiedServerClock
             _anchor = verifiedServerTime.ToUniversalTime();
             _elapsed.Restart();
         }
+    }
+
+    internal DateTimeOffset? UtcNowForAnchor(DateTimeOffset serverTime)
+    {
+        lock (_gate)
+            return _anchor == serverTime ? _anchor?.Add(_elapsed.Elapsed) : null;
     }
 
     public void Invalidate()

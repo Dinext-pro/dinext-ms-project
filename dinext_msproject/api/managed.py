@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 from uuid import uuid4
 
 import frappe
@@ -10,13 +11,25 @@ import frappe
 from dinext_msproject import exchange, profile_service, rules
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.frappe_profile_fields import task_fields
-from dinext_msproject.frappe_store import FrappeExchangeStore
+from dinext_msproject.frappe_store import PLAN_BINDING, FrappeExchangeStore, find_plan_binding
 
-_BINDING = "MS Project Plan Binding"
 _DEFAULT_SNAPSHOT_TTL = 3600
 _BATCH_FIELDS = ("schemaVersion", "baseRevision", "batchId", "operations")
 _PROFILE_FIELDS = ("profileId", "profileVersion", "templateVersion", "profileHash", "rulesVersion")
 _CONTEXT_FIELDS = (*_PROFILE_FIELDS, "planId", "siteId", "userId", "catalogVersions")
+
+
+class ManagedPlanSnapshot(TypedDict):
+    snapshot: exchange.Snapshot
+    planId: str
+    siteId: str
+    userId: str
+    serverTime: str
+    validFrom: str
+    validUntil: str
+    canWriteProject: bool
+    editableTaskIds: list[str]
+    effectiveProfile: profile_service.EffectiveProfileResponse
 
 
 @frappe.whitelist(methods=["POST"])
@@ -25,16 +38,16 @@ def bind(project_id: str, plan_id: str | None = None):
     try:
         store = FrappeExchangeStore()
         store.read_project(project_id)
-        project = frappe.get_doc("Project", project_id, for_update=True)
+        project = store.read_project(project_id, for_update=True)
         if not project.has_permission("write"):
             raise exchange.ExchangeError("forbidden", 403)
 
-        current = _find_binding(project.name, for_update=True)
+        current = find_plan_binding(project.name, for_update=True)
         if plan_id is not None and plan_id != current:
             raise exchange.ExchangeError("plan_binding_mismatch", 409)
         if current is None:
             current = str(uuid4())
-            frappe.get_doc({"doctype": _BINDING, "project": project.name, "plan_id": current}).insert(
+            frappe.get_doc({"doctype": PLAN_BINDING, "project": project.name, "plan_id": current}).insert(
                 ignore_permissions=True
             )
         return {"projectId": project.name, "planId": current}
@@ -43,7 +56,9 @@ def bind(project_id: str, plan_id: str | None = None):
 
 
 @frappe.whitelist(methods=["GET"])
-def plan_snapshot(project_id: str, plan_id: str, profile_id: str | None = None):
+def plan_snapshot(
+    project_id: str, plan_id: str, profile_id: str | None = None,
+) -> ManagedPlanSnapshot | dict[str, str]:
     """Pin the effective profile, catalogs and plan revision for an authorized client."""
     try:
         store = _bound_store(project_id, plan_id)
@@ -54,6 +69,7 @@ def plan_snapshot(project_id: str, plan_id: str, profile_id: str | None = None):
         ttl = frappe.conf.get("dinext_msproject_snapshot_ttl_seconds", _DEFAULT_SNAPSHOT_TTL)
         if type(ttl) is not int or ttl <= 0:
             raise exchange.ExchangeError("snapshot_expiry_not_configured", 409)
+        can_write = bool(project.has_permission("write"))
         return {
             "snapshot": snapshot,
             "planId": plan_id,
@@ -62,7 +78,8 @@ def plan_snapshot(project_id: str, plan_id: str, profile_id: str | None = None):
             "serverTime": now.isoformat(),
             "validFrom": now.isoformat(),
             "validUntil": (now + timedelta(seconds=ttl)).isoformat(),
-            "canWriteProject": bool(project.has_permission("write")),
+            "canWriteProject": can_write,
+            "editableTaskIds": store.editable_task_ids(project.name, snapshot["tasks"]) if can_write else [],
             "effectiveProfile": profile,
         }
     except exchange.ExchangeError as error:
@@ -86,6 +103,9 @@ def apply_batch(project_id: str, batch: dict | str):
             policy_error = error
 
         def validate(pending: list[tuple[exchange.TaskRecord, str]]) -> None:
+            project = store.read_project(project_id, for_update=True)
+            if not project.has_permission("write"):
+                raise exchange.ExchangeError("forbidden", 403)
             if policy_error is not None:
                 raise policy_error
             assert profile is not None
@@ -93,6 +113,9 @@ def apply_batch(project_id: str, batch: dict | str):
             _validate_titles(store, profile, pending)
 
         return exchange.apply_batch(store, project_id, operations, context=context, validate=validate)
+    except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+        frappe.db.rollback()
+        return _error(exchange.ExchangeError("exchange_busy", 503))
     except exchange.ExchangeError as error:
         frappe.db.rollback(save_point=savepoint)
         return _error(error)
@@ -197,10 +220,6 @@ def _validate_titles(
 def _bound_store(project_id: str, plan_id: str) -> FrappeExchangeStore:
     store = FrappeExchangeStore(plan_id=plan_id)
     project = store.read_project(project_id)
-    if not plan_id or _find_binding(project.name) != plan_id:
+    if not plan_id or find_plan_binding(project.name) != plan_id:
         raise exchange.ExchangeError("plan_binding_mismatch", 409)
     return store
-
-
-def _find_binding(project_id: str, *, for_update: bool = False) -> str | None:
-    return frappe.db.get_value(_BINDING, {"project": project_id}, "plan_id", for_update=for_update)

@@ -100,7 +100,9 @@ public sealed class ExchangeClientTests
             {"message":{"planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9","siteId":"localhost",
               "userId":"reader@example.test","serverTime":"2026-12-03T08:00:00+00:00",
               "validFrom":"2026-12-03T08:00:00+00:00","validUntil":"2026-12-03T09:00:00+00:00",
-              "canWriteProject":true,"snapshot":{"schemaVersion":1,"projectId":"P / 001","revision":"r17","tasks":[]},
+              "canWriteProject":true,"editableTaskIds":["T-1"],
+              "snapshot":{"schemaVersion":1,"projectId":"P / 001","revision":"r17","tasks":[
+                {"taskId":"T-1","title":"Montage","version":"v1"},{"taskId":"T-2","title":"Inspection","version":"v2"}]},
               "effectiveProfile":PROFILE}}
             """.Replace("PROFILE", effective);
         var handler = new Transport(_ => Reply(HttpStatusCode.OK, response));
@@ -112,11 +114,24 @@ public sealed class ExchangeClientTests
         Assert.Equal("r17", snapshot.Snapshot.Revision);
         Assert.Equal(3, snapshot.EffectiveProfile.ProfileVersion);
         Assert.Equal("reader@example.test", snapshot.UserId);
+        Assert.Equal("T-1", Assert.Single(snapshot.EditableTaskIds!));
         Assert.Equal(TimeSpan.FromHours(1), snapshot.ValidUntil - snapshot.ServerTime);
         Assert.Equal("/api/method/dinext_msproject.api.managed.plan_snapshot", handler.Uri?.AbsolutePath);
         var error = await Assert.ThrowsAsync<ExchangeException>(() => client.GetManagedSnapshotAsync("P / 001",
             Guid.NewGuid()));
         Assert.Equal("invalid_managed_snapshot", error.Code);
+
+        foreach (var invalid in new string[]?[] { null, ["OTHER"], ["T-1", "T-1"] })
+        {
+            snapshot.EditableTaskIds = invalid;
+            Assert.Equal("invalid_managed_snapshot", Assert.Throws<ExchangeException>(() =>
+                ExchangeClient.ValidateManagedSnapshot(snapshot, "P / 001", plan)).Code);
+        }
+        snapshot.CanWriteProject = false;
+        snapshot.EditableTaskIds = ["T-1"];
+        Assert.Throws<ExchangeException>(() => ExchangeClient.ValidateManagedSnapshot(snapshot, "P / 001", plan));
+        snapshot.EditableTaskIds = [];
+        Assert.Same(snapshot, ExchangeClient.ValidateManagedSnapshot(snapshot, "P / 001", plan));
     }
 
     [Fact]
