@@ -234,11 +234,11 @@ def valid_worker_bindings(bindings: object) -> bool:
 
 def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibility_confirmed: bool,
            worker_access: Callable[[str], bool] = lambda _id: False,
-           schedule_projection: bool = False) -> tuple[dict, dict[int, dict]]:
+           schedule_projection: bool = False, accept_additional_baseline_loss: bool = False) -> tuple[dict, dict[int, dict]]:
     _require(isinstance(extracted, dict) and type(extracted.get("schemaVersion")) is int
              and extracted["schemaVersion"] == 1)
     _require(valid_worker_bindings(worker_bindings), "invalid_worker_bindings")
-    _require(type(compatibility_confirmed) is bool and type(schedule_projection) is bool)
+    _require(all(type(flag) is bool for flag in (compatibility_confirmed, schedule_projection, accept_additional_baseline_loss)))
     status = extracted.get("status")
     if status in _REJECTED:
         detail = {key: extracted[key] for key in ("failure", "hResult") if _valid_line(extracted.get(key))}
@@ -274,6 +274,11 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
             issue = _issue("source_task_unscheduled", "task", uid)
             issue["severity"] = "warning"
             issues.append(issue)
+        elif code == "additional_baseline" and schedule_projection and uid in tasks and uid in new_tasks:
+            code = "additional_baseline_in_source_only" if accept_additional_baseline_loss else code
+            issues.append(_issue(code, "task", uid, field="baseline", source=item,
+                                 expected={"retainedIn": "sourceMpp"},
+                                 severity="warning" if accept_additional_baseline_loss else "block"))
         else:
             issues.append(_issue(code, "source", uid, source=item))
     if any(item.get("requiresReview") is not False for item in _rows(extracted["scheduleDifferences"])):
@@ -359,12 +364,15 @@ def revision_snapshot(extracted: dict, profile: dict, worker_bindings: dict, tas
 
 
 def request_hash(extracted: dict, filename: str, profile_id: str | None, worker_bindings: dict,
-                 compatibility_confirmed: bool, *, accept_default_dates: bool = False, schedule_projection: bool = False) -> str:
+                 compatibility_confirmed: bool, *, accept_default_dates: bool = False, schedule_projection: bool = False,
+                 accept_additional_baseline_loss: bool = False) -> str:
     try:
         data = ["mpp-initial-import", 1, extracted, filename, profile_id, worker_bindings, compatibility_confirmed,
                 accept_default_dates]
         if schedule_projection:
             data.append("schedule_reference")
+        if accept_additional_baseline_loss:
+            data.append("accept_additional_baseline_loss")
         return _digest(data)
     except (ValueError, TypeError, UnicodeError, RecursionError) as error:
         raise ExchangeError("invalid_mpp_extraction", 422) from error

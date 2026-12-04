@@ -4,10 +4,13 @@ import base64
 import unittest
 from contextlib import ExitStack
 from functools import partial
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from dinext_msproject.tests.test_mpp_import import SOURCE, extraction
+from dinext_msproject.tests.test_mpp_schedule import scheduled_plan
 
 try:
     import frappe
@@ -126,17 +129,86 @@ class TestFrappeMppImport(FrappeTestCase):
         self.assertEqual(self.api.commit_import(**request)["code"], "preview_changed")
         self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
 
+    def test_rolls_back_native_tasks_source_and_revision_after_receipt_insert_fails(self):
+        from frappe.model.document import Document
+
+        identifier = uuid4()
+        source = SOURCE + identifier.bytes
+        plan = scheduled_plan()
+        plan["sourceSha256"] = sha256(source).hexdigest()
+        inputs = {**self.inputs, "source_name": f"mpp-rollback-{identifier.hex}.mpp", "extraction": plan,
+                  "source_base64": base64.b64encode(source).decode(), "schedule_projection": True}
+        checked = self.api.preview_import(**inputs)
+        self.assertTrue(checked["canCommit"], checked)
+        request = {**inputs, "preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        scope = {"project": self.project.name}
+        attachment_scope = {"attached_to_doctype": "Project", "attached_to_name": self.project.name}
+        saved_paths = []
+        native_insert = Document.insert
+
+        def fail_after_receipt_insert(doc, *args, **kwargs):
+            inserted = native_insert(doc, *args, **kwargs)
+            if doc.doctype == "MS Project Initial Import" and doc.project == self.project.name:
+                self.assertEqual(frappe.db.count("Task", scope), 3)
+                self.assertEqual(frappe.db.count("MS Project Schedule Revision", scope), 1)
+                self.assertTrue(frappe.db.exists("MS Project Initial Import", doc.name))
+                name = frappe.db.get_value("File", attachment_scope, "name")
+                path = Path(frappe.get_doc("File", name).get_full_path())
+                self.assertEqual(path.read_bytes(), source)
+                saved_paths.append(path)
+                raise frappe.ValidationError("Synthetic failure after the import receipt was inserted")
+            return inserted
+
+        with patch.object(Document, "insert", fail_after_receipt_insert):
+            self.assertEqual(self.api.commit_import(**request), {"code": "native_import_validation_failed"})
+        self.assertEqual(len(saved_paths), 1)
+        self.assertFalse(saved_paths[0].exists())
+        for doctype in ("Task", "MS Project Schedule Revision", "MS Project Initial Import"):
+            self.assertEqual(frappe.db.count(doctype, scope), 0, doctype)
+        self.assertEqual(frappe.db.count("File", attachment_scope), 0)
+
+        result = self.api.commit_import(**request)
+        self.assertEqual(result.get("status"), "draft", result)
+        self.assertEqual(self.api.commit_import(**request), result)
+        self.assertEqual(frappe.db.count("Task", scope), 3)
+        self.assertEqual(frappe.db.count("MS Project Schedule Revision", scope), 1)
+        self.assertEqual(frappe.db.count("MS Project Initial Import", scope), 1)
+        self.assertEqual(frappe.db.count("File", attachment_scope), 1)
+        self.assertEqual(frappe.get_doc("File", result["sourceFileId"]).get_content(), source)
+
     def test_denies_guest_and_reports_nonempty_target_without_detail(self):
+        import frappe.share
+
+        checked = self.api.preview_import(**self.inputs)
+        self.assertTrue(checked["canCommit"], checked)
+        request = {**self.inputs, "preview_token": checked["previewToken"], "request_id": str(uuid4())}
         frappe.set_user("Guest")
         try:
             self.assertEqual(self.api.preview_import(**self.inputs), {"code": "forbidden"})
         finally:
             frappe.set_user("Administrator")
-        frappe.get_doc({"doctype": "Task", "project": self.project.name, "subject": "Already here"}).insert()
+        reader = frappe.get_doc({"doctype": "User", "email": f"mpp-reader-{uuid4().hex}@example.invalid",
+                                 "first_name": "Synthetic MPP reader", "send_welcome_email": 0}).insert()
+        frappe.share.add("Project", self.project.name, user=reader.name, read=1)
+        try:
+            frappe.set_user(reader.name)
+            target = frappe.get_doc("Project", self.project.name)
+            self.assertTrue(target.has_permission("read"))
+            self.assertFalse(target.has_permission("write"))
+            self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
+        finally:
+            frappe.set_user("Administrator")
+
+        task = frappe.get_doc({"doctype": "Task", "project": self.project.name, "subject": "Already here"}).insert()
         report = self.api.preview_import(**self.inputs)
         self.assertFalse(report.get("canCommit"), report)
         self.assertIsNone(report["previewToken"])
         self.assertIn("target_not_empty", {issue["code"] for issue in report["issues"]})
+        result = self.api.commit_import(**request)
+        self.assertIn(result.get("code"), ("preview_changed", "target_not_empty"), result)
+        self.assertEqual(frappe.get_all("Task", filters={"project": self.project.name}, pluck="name"), [task.name])
+        self.assertEqual(frappe.db.get_value("Task", task.name, "subject"), "Already here")
+        self.assertFalse(frappe.db.exists("MS Project Initial Import", {"project": self.project.name}))
 
     def test_dinext_blank_draft_is_allowed_and_completed_target_is_protected(self):
         frappe.db.set_value("Project", self.project.name, {"is_active": "No", "status": ""})

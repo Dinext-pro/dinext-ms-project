@@ -61,7 +61,7 @@ def _target_issue(project, *, lock: bool = False, schedule_projection: bool = Fa
 
 def _input(source_name: str, source_base64: str, extraction: dict, worker_bindings: dict | None,
            profile_id: str | None, compatibility_confirmed: bool, accept_default_dates: bool,
-           schedule_projection: bool) -> tuple[bytes, dict, str]:
+           schedule_projection: bool, accept_additional_baseline_loss: bool) -> tuple[bytes, dict, str]:
     if not isinstance(extraction, dict):
         raise ExchangeError("invalid_mpp_extraction", 422)
     bindings = {} if worker_bindings is None else worker_bindings
@@ -73,10 +73,13 @@ def _input(source_name: str, source_base64: str, extraction: dict, worker_bindin
         raise ExchangeError("invalid_default_dates_confirmation", 422)
     if type(schedule_projection) is not bool:
         raise ExchangeError("invalid_schedule_projection_confirmation", 422)
+    if type(accept_additional_baseline_loss) is not bool:
+        raise ExchangeError("invalid_additional_baseline_confirmation", 422)
     source = mpp_import.decode_source(source_base64, source_name, extraction.get("sourceSha256"),
                                       max_bytes=get_max_file_size())
     request = mpp_import.request_hash(extraction, source_name, profile_id, bindings, compatibility_confirmed,
-                                      accept_default_dates=accept_default_dates, schedule_projection=schedule_projection)
+                                      accept_default_dates=accept_default_dates, schedule_projection=schedule_projection,
+                                      accept_additional_baseline_loss=accept_additional_baseline_loss)
     return source, bindings, request
 
 
@@ -148,9 +151,10 @@ def _projection_issues(project, tasks: dict[int, dict]) -> list[dict]:
 
 def _report(project, source: bytes, extraction: dict, bindings: dict, profile: dict,
             compatibility_confirmed: bool, target_issue: str | None, target_dates: dict,
-            accept_default_dates: bool, schedule_projection: bool) -> tuple[dict, dict]:
+            accept_default_dates: bool, schedule_projection: bool, accept_additional_baseline_loss: bool) -> tuple[dict, dict]:
     report, tasks = mpp_import.review(extraction, profile, bindings, compatibility_confirmed=compatibility_confirmed,
-                                      worker_access=worker_access, schedule_projection=schedule_projection)
+                                      worker_access=worker_access, schedule_projection=schedule_projection,
+                                      accept_additional_baseline_loss=accept_additional_baseline_loss)
     if not mpp_import.has_native_header(source) and report["status"] != "wrong_format":
         report["issues"].append(mpp_import._issue("wrong_format", "source"))
     if target_issue:
@@ -181,17 +185,18 @@ def _report(project, source: bytes, extraction: dict, bindings: dict, profile: d
 def preview_import(project_id: str, source_name: str, source_base64: str, extraction: dict,
                    worker_bindings: dict | None = None, profile_id: str | None = None,
                    compatibility_confirmed: bool = False, accept_default_dates: bool = False,
-                   schedule_projection: bool = False):
+                   schedule_projection: bool = False, accept_additional_baseline_loss: bool = False):
     try:
         project = _authorize(project_id)
         source, bindings, request = _input(source_name, source_base64, extraction, worker_bindings, profile_id,
-                                           compatibility_confirmed, accept_default_dates, schedule_projection)
+                                           compatibility_confirmed, accept_default_dates, schedule_projection,
+                                           accept_additional_baseline_loss)
         profile = profile_service.resolve(project.name, "initial-import", profile_id)
         target_issue = ("project_already_imported" if frappe.db.exists(_IMPORT, {"project": project.name})
                         else _target_issue(project, schedule_projection=schedule_projection))
         target_dates = {"relation": _relation_target()} if schedule_projection else _expected_task_dates(project.name)
         report, _tasks = _report(project, source, extraction, bindings, profile, compatibility_confirmed, target_issue,
-                                 target_dates, accept_default_dates, schedule_projection)
+                                 target_dates, accept_default_dates, schedule_projection, accept_additional_baseline_loss)
         if report["canCommit"]:
             report["previewToken"] = _token(project, request, profile, target_dates)
         return report
@@ -217,14 +222,15 @@ def _insert_tasks(project_id: str, tasks: dict[int, dict], target_dates: dict) -
 def commit_import(project_id: str, source_name: str, source_base64: str, extraction: dict, preview_token: str,
                   request_id: str, worker_bindings: dict | None = None, profile_id: str | None = None,
                   compatibility_confirmed: bool = False, accept_default_dates: bool = False,
-                  schedule_projection: bool = False):
+                  schedule_projection: bool = False, accept_additional_baseline_loss: bool = False):
     savepoint = "dinext_msproject_initial_import"
     frappe.db.savepoint(savepoint)
     attachment = None
     try:
         _authorize(project_id)
         source, bindings, request = _input(source_name, source_base64, extraction, worker_bindings, profile_id,
-                                           compatibility_confirmed, accept_default_dates, schedule_projection)
+                                           compatibility_confirmed, accept_default_dates, schedule_projection,
+                                           accept_additional_baseline_loss)
         request_id = _uuid(request_id)
         if not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token):
             raise ExchangeError("invalid_preview_token", 422)
@@ -245,7 +251,7 @@ def commit_import(project_id: str, source_name: str, source_base64: str, extract
             raise ExchangeError("preview_changed", 409)
         target_issue = _target_issue(project, lock=True, schedule_projection=schedule_projection)
         report, tasks = _report(project, source, extraction, bindings, profile, compatibility_confirmed, target_issue,
-                                target_dates, accept_default_dates, schedule_projection)
+                                target_dates, accept_default_dates, schedule_projection, accept_additional_baseline_loss)
         if not report["canCommit"]:
             raise ExchangeError(target_issue or "mpp_import_blocked", 409 if target_issue else 422)
         task_ids = (insert_projected_tasks(project.name, tasks, report["nativeRelations"], target_dates["relation"])

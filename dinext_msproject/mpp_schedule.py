@@ -170,8 +170,12 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value) -> tu
             if valid_parent and start is not None and end is not None:
                 parent_start, parent_end = (date_value(parent["schedule"][key]) for key in ("start", "finish"))
                 if parent_end is not None and end.date() > parent_end.date():
-                    issues.append(issue("task_outside_native_parent_dates", "task", uid, field="finish",
-                                        source=task["schedule"]["finish"], expected=parent_end.date().isoformat()))
+                    conflict = issue("task_outside_native_parent_dates", "task", uid, field="finish",
+                                     source=task["schedule"]["finish"], expected=parent_end.date().isoformat(),
+                                     delta=(end - parent_end).total_seconds() / 60)
+                    conflict["parentTask"] = {"id": parent_id, "manual": parent["manual"],
+                                              "finish": parent["schedule"]["finish"]}
+                    issues.append(conflict)
                 elif parent_start is not None and parent_end is not None and (start < parent_start or end > parent_end):
                     issues.append(issue("task_outside_parent_schedule", "task", uid, source=task["schedule"],
                                         expected=parent["schedule"], severity="warning"))

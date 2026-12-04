@@ -151,6 +151,17 @@ class TestMppImport(unittest.TestCase):
         after = mpp_import.preview_token(secret, scope, request, profile, {"start": "2027-03-10", "finish": "2027-03-11"})
         self.assertNotEqual(before, after)
 
+    def test_preview_token_binds_acknowledgement_of_additional_baseline_loss(self):
+        plan = extraction()
+        profile = effective_profile()
+        scope = ["site", "manager", "project", "before"]
+        secret = b"independent test key"
+        original = mpp_import.request_hash(plan, "График.mpp", "import-test", {}, True, schedule_projection=True)
+        accepted = mpp_import.request_hash(plan, "График.mpp", "import-test", {}, True, schedule_projection=True,
+                                           accept_additional_baseline_loss=True)
+        self.assertNotEqual(mpp_import.preview_token(secret, scope, original, profile),
+                            mpp_import.preview_token(secret, scope, accepted, profile))
+
     def test_unextracted_profile_field_blocks_instead_of_writing_a_blank_value(self):
         profile = effective_profile()
         profile["profile"]["mappings"] = [{"key": "task.zone"}]

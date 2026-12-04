@@ -37,9 +37,21 @@ def scheduled_plan():
     return plan
 
 
+def plan_with_additional_baseline():
+    plan = scheduled_plan()
+    plan["status"] = "unsupported_model"
+    plan["issues"] = [{"code": "additional_baseline", "taskUniqueId": 10}]
+    for phase in ("onOpen", "recalculated"):
+        plan[phase]["model"]["tasks"][1]["baseline"] = {
+            "start": "2027-03-09T09:00:00", "finish": "2027-03-10T11:00:00", "workMinutes": 480,
+        }
+    return plan
+
+
 class TestMppSchedule(TestCase):
-    def review(self, plan):
-        return mpp_import.review(plan, effective_profile(), {}, compatibility_confirmed=True, schedule_projection=True)
+    def review(self, plan, **options):
+        return mpp_import.review(plan, effective_profile(), {}, compatibility_confirmed=True,
+                                 schedule_projection=True, **options)
 
     def test_projects_tree_and_retains_minute_lag_without_writing_a_day_lag(self):
         plan = scheduled_plan()
@@ -164,10 +176,50 @@ class TestMppSchedule(TestCase):
     def test_preserves_source_parent_window_and_blocks_only_unrepresentable_native_end(self):
         plan = scheduled_plan()
         for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["tasks"][0]["manual"] = True
             plan[phase]["model"]["tasks"][0]["schedule"]["start"] = "2027-03-09T09:30:00"
         report, _ = self.review(plan)
         self.assertIn(("task_outside_parent_schedule", "warning"), {(item["code"], item["severity"]) for item in report["issues"]})
         for phase in ("onOpen", "recalculated"):
             plan[phase]["model"]["tasks"][0]["schedule"]["finish"] = "2027-03-10T16:00:00"
-        report, _ = self.review(plan)
-        self.assertIn(("task_outside_native_parent_dates", "block"), {(item["code"], item["severity"]) for item in report["issues"]})
+        report, tasks = self.review(plan)
+        conflict = next(item for item in report["issues"] if item["code"] == "task_outside_native_parent_dates")
+        self.assertEqual(conflict["severity"], "block")
+        self.assertEqual(conflict["object"], {"type": "task", "id": 11})
+        self.assertEqual(conflict["source"], "2027-03-11T16:00:00")
+        self.assertEqual(conflict["expected"], "2027-03-10")
+        self.assertEqual(conflict["parentTask"], {"id": 9, "manual": True, "finish": "2027-03-10T16:00:00"})
+        self.assertEqual(conflict["minutesDelta"], 1440)
+        self.assertEqual(tasks[9]["finish"], "2027-03-10")
+        self.assertEqual(tasks[11]["finish"], "2027-03-11")
+
+    def test_additional_baseline_is_classified_as_requiring_confirmation(self):
+        report, _ = self.review(plan_with_additional_baseline())
+        issue = next(item for item in report["issues"] if item["code"] == "additional_baseline")
+        self.assertEqual(issue["severity"], "block")
+        self.assertEqual(issue["object"], {"type": "task", "id": 10})
+        self.assertEqual(issue["expected"], {"retainedIn": "sourceMpp"})
+
+    def test_explicitly_confirmed_additional_baseline_remains_in_source_and_preserves_primary_baseline(self):
+        plan = plan_with_additional_baseline()
+        report, _ = self.review(plan, accept_additional_baseline_loss=True)
+        issue = next(item for item in report["issues"] if item["code"] == "additional_baseline_in_source_only")
+        self.assertEqual(issue["object"], {"type": "task", "id": 10})
+        self.assertEqual(issue["severity"], "warning")
+        self.assertFalse(any(item["severity"] == "block" for item in report["issues"]), report)
+        profile = effective_profile()
+        snapshot = mpp_import.revision_snapshot(plan, profile, {}, {"9": "Group", "10": "A", "11": "B"})
+        for phase in ("stored", "recalculated"):
+            baseline = snapshot[phase]["model"]["tasks"][1]["baseline"]
+            self.assertEqual(baseline,
+                             {"start": "2027-03-09T09:00:00", "finish": "2027-03-10T11:00:00", "workMinutes": 480})
+
+    def test_confirming_additional_baseline_does_not_resolve_an_outside_child(self):
+        plan = plan_with_additional_baseline()
+        for phase in ("onOpen", "recalculated"):
+            summary = plan[phase]["model"]["tasks"][0]
+            summary["manual"] = True
+            summary["schedule"]["finish"] = "2027-03-10T16:00:00"
+        report, _ = self.review(plan, accept_additional_baseline_loss=True)
+        self.assertEqual({item["code"] for item in report["issues"] if item["severity"] == "block"},
+                         {"task_outside_native_parent_dates"})

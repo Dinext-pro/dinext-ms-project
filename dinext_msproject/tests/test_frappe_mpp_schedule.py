@@ -1,13 +1,14 @@
 """M06 references use native Task records without impersonating the schedule calculator."""
 
 import base64
+import json
 import unittest
 from uuid import uuid4
 
 from dinext_msproject.exchange import ExchangeError
 from dinext_msproject.tests.test_frappe_mpp_import import _existing_project_fixture
 from dinext_msproject.tests.test_mpp_import import SOURCE
-from dinext_msproject.tests.test_mpp_schedule import scheduled_plan
+from dinext_msproject.tests.test_mpp_schedule import plan_with_additional_baseline, scheduled_plan
 
 try:
     import frappe
@@ -76,3 +77,24 @@ class TestFrappeMppSchedule(FrappeTestCase):
             self.assertEqual(task.custom_relations[0].buffer_days, 0)
         revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"], lock=True)
         self.assertEqual(revision["recalculated"]["model"]["dependencies"][0]["lagUnit"], 7)
+
+    def test_additional_baseline_confirmation_is_required_for_preview_and_commit(self):
+        inputs = {**self.inputs, "extraction": plan_with_additional_baseline()}
+        blocked = self.api.preview_import(**inputs)
+        self.assertFalse(blocked["canCommit"], blocked)
+        self.assertIsNone(blocked["previewToken"])
+
+        checked = self.api.preview_import(**inputs, accept_additional_baseline_loss=True)
+        self.assertTrue(checked["canCommit"], checked)
+        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+        request = {**inputs, "preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        self.assertEqual(self.api.commit_import(**request), {"code": "preview_changed"})
+        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+
+        request["accept_additional_baseline_loss"] = True
+        result = self.api.commit_import(**request)
+        self.assertEqual(result.get("status"), "draft", result)
+        self.assertEqual(self.api.commit_import(**request), result)
+        self.assertEqual(frappe.get_doc("File", result["sourceFileId"]).get_content(), SOURCE)
+        report = frappe.db.get_value("MS Project Initial Import", {"project": self.project.name}, "review_json")
+        self.assertIn("additional_baseline_in_source_only", {item["code"] for item in json.loads(report)["issues"]})
