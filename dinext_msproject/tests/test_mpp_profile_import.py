@@ -18,13 +18,13 @@ except ImportError:
     frappe = None
 
 
-def profile_definition(allowed_code):
+def profile_definition(allowed_code, column="pjTaskText8"):
     return {
         "schemaVersion": 1,
         "template": {"id": "initial-import", "version": 1},
         "mappings": [{
             "key": "task.workType", "source": {"doctype": "Task", "field": "type"},
-            "target": {"entity": "Task", "field": "pjTaskText8"}, "direction": "import",
+            "target": {"entity": "Task", "field": column}, "direction": "import",
             "transform": {"id": "lookupByCode", "version": 1, "catalog": "catalog.workType"},
         }],
         "rules": [{"id": "allow-work-type", "field": "task.workType", "operator": "oneOf", "version": 1,
@@ -36,6 +36,12 @@ def text8_extraction(saved, recalculated=None):
     plan = extraction()
     plan["reader"]["edition"] = 2019
     plan["taskText8"] = {"onOpen": {"9": saved}, "recalculated": {"9": saved if recalculated is None else recalculated}}
+    return plan
+
+
+def text_slot_extraction(column, value):
+    plan = text8_extraction(value)
+    plan["taskText"] = {"column": column, **plan.pop("taskText8")}
     return plan
 
 
@@ -58,6 +64,37 @@ class TestMppProfileImport(unittest.TestCase):
         self.assertEqual(report["issues"], [])
         self.assertEqual(report["tasks"][0]["customValues"], {"task.workType": "Зона А"})
         self.assertEqual(tasks, {9: {"subject": "Подготовка", "type": "type-a"}})
+
+    def test_configured_text12_uses_the_same_logical_value_and_native_link(self):
+        self.profile["profile"] = profile_definition("Зона А", "pjTaskText12")
+        report, tasks = self.review(text_slot_extraction("pjTaskText12", "Зона А"))
+
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["tasks"][0]["customValues"], {"task.workType": "Зона А"})
+        self.assertEqual(tasks[9]["type"], "type-a")
+
+    def test_catalog_value_cannot_cross_from_text12_to_a_text8_profile(self):
+        report, tasks = self.review(text_slot_extraction("pjTaskText12", "Зона А"))
+
+        self.assertEqual([(issue["code"], issue["field"], issue["source"], issue["expected"]) for issue in report["issues"]],
+                         [("profile_text_slot_mismatch", "task.workType", "pjTaskText12", "pjTaskText8")])
+        self.assertNotIn("type", tasks[9])
+
+    def test_legacy_text8_is_only_evidence_for_text8(self):
+        self.profile["profile"] = profile_definition("Зона А", "pjTaskText12")
+        report, tasks = self.review(text8_extraction("Зона А"))
+
+        self.assertEqual([(issue["code"], issue["source"], issue["expected"]) for issue in report["issues"]],
+                         [("profile_text_slot_mismatch", "pjTaskText8", "pjTaskText12")])
+        self.assertNotIn("type", tasks[9])
+
+    def test_out_of_range_or_conflicting_text_evidence_is_rejected(self):
+        out_of_range = text_slot_extraction("pjTaskText31", "Зона А")
+        conflicting = text8_extraction("Зона А")
+        conflicting["taskText"] = text_slot_extraction("pjTaskText12", "Зона Б")["taskText"]
+        for plan in (out_of_range, conflicting):
+            with self.assertRaisesRegex(ExchangeError, "invalid_mpp_extraction"):
+                self.review(plan)
 
     def test_unknown_catalog_value_blocks_by_uid_and_logical_key(self):
         report, tasks = self.review(text8_extraction("Закрытый код"))

@@ -6,7 +6,7 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed partial class ProjectDesktop
 {
-    public MppExtraction ExtractSchedule(string copyPath, string title, bool includeTaskText8)
+    public MppExtraction ExtractSchedule(string copyPath, string title, int? taskTextSlot)
     {
         var calculationMode = Get(_application, "Calculation");
         Set(_application, "Calculation", ManualCalculation);
@@ -21,18 +21,19 @@ internal sealed partial class ProjectDesktop
                 if (Get(project, "ReadOnly") is not true)
                     throw new InvalidDataException("Project did not open the inspection copy read-only.");
 
-                var savedText8 = includeTaskText8 ? new Dictionary<int, string>() : null;
-                var (onOpen, issues) = ReadSourceSnapshot(project, title, savedText8);
+                var savedText = CreateTaskTextCapture(taskTextSlot);
+                var (onOpen, issues) = ReadSourceSnapshot(project, title, savedText);
                 try
                 {
                     Recalculate();
-                    var calculatedText8 = includeTaskText8 ? new Dictionary<int, string>() : null;
-                    var (recalculated, computedIssues) = ReadSourceSnapshot(project, title, calculatedText8);
+                    var calculatedText = CreateTaskTextCapture(taskTextSlot);
+                    var (recalculated, computedIssues) = ReadSourceSnapshot(project, title, calculatedText);
                     var reportIssues = issues.Concat(computedIssues)
                         .Concat(MppPreview.CheckRecalculatedInputs(onOpen, recalculated)).Distinct().ToArray();
                     return new MppExtraction(nativeFormat, onOpen, recalculated, reportIssues,
                         MppPreview.CompareSchedules(onOpen.Model, recalculated.Model),
-                        TaskText8: savedText8 is not null && calculatedText8 is not null ? new(savedText8, calculatedText8) : null);
+                        TaskText: savedText is { } saved && calculatedText is { } calculated
+                            ? new("pjTask" + saved.Property, saved.Values, calculated.Values) : null);
                 }
                 catch (Exception error) when (IsReadFailure(error))
                 {
@@ -51,8 +52,11 @@ internal sealed partial class ProjectDesktop
         }
     }
 
+    private static (string Property, Dictionary<int, string> Values)? CreateTaskTextCapture(int? slot) =>
+        slot is int number ? (FormattableString.Invariant($"Text{number}"), new Dictionary<int, string>()) : null;
+
     private static (MppSourceSnapshot Snapshot, MppPreviewIssue[] Issues) ReadSourceSnapshot(
-        object project, string title, Dictionary<int, string>? taskText8 = null)
+        object project, string title, (string Property, Dictionary<int, string> Values)? taskText = null)
     {
         var tasks = CollectionItems(Get(project, "Tasks")).ToArray();
         var resources = CollectionItems(Get(project, "Resources")).ToArray();
@@ -67,15 +71,15 @@ internal sealed partial class ProjectDesktop
                 referencedCalendars.Contains(calendar.Name))
             .Prepend((projectCalendarName, projectCalendar)).ToArray();
         var model = ReadSchedule(project, tasks, resources, calendars, includeCalendarExceptionDetails: true);
-        if (taskText8 is not null)
+        if (taskText is { } capture)
         {
             for (var index = 0; index < tasks.Length; index++)
             {
                 var task = model.Tasks[index];
                 var native = tasks[index];
-                var code = GetNullable(native, "Text8");
-                if (code is not (string or null) || !taskText8.TryAdd(task.UniqueId, (string?)code ?? ""))
-                    throw new InvalidDataException("Project did not return one Text8 value for each task UID.");
+                var code = GetNullable(native, capture.Property);
+                if (code is not (string or null) || !capture.Values.TryAdd(task.UniqueId, (string?)code ?? ""))
+                    throw new InvalidDataException($"Project did not return one {capture.Property} value for each task UID.");
                 model.Tasks[index] = NormalizeDraftPlaceholder(task, ReadDraftTaskFields(native), native);
             }
         }

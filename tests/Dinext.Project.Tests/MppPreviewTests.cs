@@ -192,13 +192,49 @@ public sealed class MppPreviewTests
             new string('a', 64), null, true, extraction);
         var codes = new Dictionary<int, string> { [7] = "Зона Б", [17] = "" };
         var extended = Program.CreateExtractionReport("compatibility_review_required", "MSProject.MPP14",
-            new string('a', 64), null, true, extraction with { TaskText8 = new(codes, codes) });
+            new string('a', 64), null, true, extraction with { TaskText = new("pjTaskText8", codes, codes) },
+            legacyText8: true);
 
         Assert.False(ordinary.ContainsKey("taskText8"));
+        Assert.False(extended.ContainsKey("taskText"));
         Assert.Equal(ordinary["onOpen"]!.ToJsonString(), extended["onOpen"]!.ToJsonString());
         Assert.Equal(ordinary["recalculated"]!.ToJsonString(), extended["recalculated"]!.ToJsonString());
         Assert.Equal("Зона Б", extended["taskText8"]!["onOpen"]!["7"]!.GetValue<string>());
         Assert.Equal("", extended["taskText8"]!["recalculated"]!["17"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void ConfiguredTextExtractionIdentifiesExactlyOneColumn()
+    {
+        var snapshot = new MppSourceSnapshot("Synthetic", Start, Start.AddHours(2), true, "Standard",
+            Model(), [new(7, 1, null), new(17, 2, null)]);
+        var codes = new Dictionary<int, string> { [7] = "A", [17] = "" };
+        var extraction = new MppExtraction("MSProject.MPP", snapshot, snapshot, [], [],
+            TaskText: new("pjTaskText12", codes, codes));
+
+        var report = Program.CreateExtractionReport("compatibility_review_required", "MSProject.MPP14",
+            new string('a', 64), null, true, extraction);
+
+        Assert.False(report.ContainsKey("taskText8"));
+        Assert.Equal("pjTaskText12", report["taskText"]!["column"]!.GetValue<string>());
+        Assert.Equal("A", report["taskText"]!["onOpen"]!["7"]!.GetValue<string>());
+        Assert.False(report["onOpen"]!.AsObject().ContainsKey("taskText"));
+    }
+
+    [Theory]
+    [InlineData("1", 1)]
+    [InlineData("12", 12)]
+    [InlineData("30", 30)]
+    [InlineData("0", null)]
+    [InlineData("31", null)]
+    [InlineData("Text12", null)]
+    public void ExtractionOptionUsesOneSupportedSlotOnlyOn2019(string value, int? expectedSlot)
+    {
+        string[] args = ["extract", "2019", "source.mpp", "preview.json", "--task-text-slot", value];
+
+        Assert.Equal(expectedSlot.HasValue, Program.TryReadTaskTextSlot(args, 2019, out var slot));
+        Assert.Equal(expectedSlot, slot);
+        Assert.False(Program.TryReadTaskTextSlot(args, 2021, out _));
     }
 
     [Theory]

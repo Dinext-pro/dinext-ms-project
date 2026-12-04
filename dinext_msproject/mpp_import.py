@@ -12,6 +12,7 @@ from hashlib import sha256
 from dinext_msproject import mpp_schedule, rules
 from dinext_msproject.exchange import ExchangeError, _digest, _valid_line
 from dinext_msproject.mpp_schedule import issue as _issue
+from dinext_msproject.profiles import _column_kind
 
 _OLE_SIGNATURE = bytes.fromhex("d0cf11e0a1b11ae1")
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -232,13 +233,16 @@ def valid_worker_bindings(bindings: object) -> bool:
     )
 
 
-def _task_text8(value: object, saved: dict[int, dict], recalculated: dict[int, dict]) -> dict:
-    capture = _record(value, "onOpen", "recalculated")
+def _task_text(value: object, saved: dict[int, dict], recalculated: dict[int, dict], *, legacy_text8: bool) -> dict:
+    required = ("onOpen", "recalculated") if legacy_text8 else ("column", "onOpen", "recalculated")
+    capture = _record(value, *required)
+    column = "pjTaskText8" if legacy_text8 else capture["column"]
+    _require(_column_kind(column) == "text")
     for phase, tasks in (("onOpen", saved), ("recalculated", recalculated)):
         values = capture[phase]
         _require(isinstance(values, dict) and values.keys() == {str(uid) for uid in tasks}
                  and all(isinstance(code, str) and len(code) <= 255 for code in values.values()))
-    return capture
+    return {**capture, "column": column}
 
 
 def _profile_task_types(profile: dict, capture: dict | None, edition: int | None, issues: list[dict], *,
@@ -249,19 +253,26 @@ def _profile_task_types(profile: dict, capture: dict | None, edition: int | None
         return {}
     mapping = mappings[0] if len(mappings) == 1 else {}
     transform = mapping.get("transform", {})
+    target = mapping.get("target", {})
+    column = target.get("field")
     catalog = profile["catalogs"].get(transform.get("catalog"))
     if (schedule_projection or mapping.get("direction") != "import"
             or mapping.get("source") != {"doctype": "Task", "field": "type"}
-            or mapping.get("target") != {"entity": "Task", "field": "pjTaskText8"}
+            or target.get("entity") != "Task" or _column_kind(column) != "text"
             or transform.get("id") != "lookupByCode" or transform.get("version") != 1 or catalog is None
             or capture is None):
         issues.append(_issue("profile_fields_not_extracted", "profile", profile["profileId"], field=mapping.get("key")))
         return {}
+    key = mapping["key"]
+    if capture["column"] != column:
+        issues.append(_issue("profile_text_slot_mismatch", "profile", profile["profileId"], field=key,
+                             source=capture["column"], expected=column))
+        return {}
     if edition != 2019:
-        issues.append(_issue("profile_text8_reader_unsupported", "profile", profile["profileId"], field=mapping["key"]))
+        code = "profile_text8_reader_unsupported" if column == "pjTaskText8" else "profile_text_reader_unsupported"
+        issues.append(_issue(code, "profile", profile["profileId"], field=key))
         return {}
 
-    key = mapping["key"]
     resolved = {}
     for uid, value in capture["onOpen"].items():
         task_id = int(uid)
@@ -295,10 +306,11 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
         detail = {key: extracted[key] for key in ("failure", "hResult") if _valid_line(extracted.get(key))}
         return {"status": status, "issues": [_issue(status, "source", source=detail or None)]}, {}
     _require(status in _EXTRACTED and extracted.get("readOnly") is True)
-    has_text8 = "taskText8" in extracted
+    text_fields = {"taskText", "taskText8"} & extracted.keys()
+    _require(len(text_fields) <= 1)
     _record(extracted, "schemaVersion", "status", "sourceSha256", "format", "nativeFormat", "reader", "readOnly",
             "authorVersion", "onOpen", "recalculated", "issues", "scheduleDifferences", "inspectionCopyUnchanged",
-            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult", *(("taskText8",) if has_text8 else ()))
+            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult", *text_fields)
     _require(isinstance(extracted["nativeFormat"], str) and bool(_NATIVE_FORMAT.fullmatch(extracted["nativeFormat"]))
              and isinstance(extracted["format"], str) and extracted["format"].lower() in ("msproject.mpp14", "msproject.mpp.14"))
     _require(extracted["inspectionCopyUnchanged"] is True and extracted["calculationBeforeOpen"] == "manual"
@@ -311,7 +323,10 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     snap, recalculated = extracted["onOpen"], extracted["recalculated"]
     model, tasks, positions = _model(snap)
     adjusted, new_tasks, new_positions = _model(recalculated)
-    capture = _task_text8(extracted["taskText8"], tasks, new_tasks) if has_text8 else None
+    capture = None
+    if text_fields:
+        field = next(iter(text_fields))
+        capture = _task_text(extracted[field], tasks, new_tasks, legacy_text8=field == "taskText8")
     issues = []
     if not compatibility_confirmed:
         issues.append(_issue("compatibility_confirmation_required", "source"))
