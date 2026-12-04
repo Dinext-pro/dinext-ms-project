@@ -3,14 +3,16 @@
  "autoname": "field:request_key",
  "doctype": "DocType",
  "engine": "InnoDB",
- "field_order": ["request_key", "project", "actor", "source_revision", "policy_json", "manifest_json"],
+ "field_order": ["request_key", "project", "actor", "source_revision", "policy_json", "manifest_json", "artifact_ciphertext", "receipt_ciphertext"],
  "fields": [
   {"fieldname": "request_key", "fieldtype": "Data", "label": "Request Key", "reqd": 1, "unique": 1},
   {"fieldname": "project", "fieldtype": "Link", "label": "Project", "options": "Project", "reqd": 1},
   {"fieldname": "actor", "fieldtype": "Link", "label": "Actor", "options": "User", "reqd": 1},
   {"fieldname": "source_revision", "fieldtype": "Data", "label": "Source Revision", "reqd": 1},
   {"fieldname": "policy_json", "fieldtype": "Long Text", "label": "Export Policy", "reqd": 1},
-  {"fieldname": "manifest_json", "fieldtype": "Long Text", "label": "Frozen Manifest", "reqd": 1}
+  {"fieldname": "manifest_json", "fieldtype": "Long Text", "label": "Frozen Manifest", "reqd": 1},
+  {"fieldname": "artifact_ciphertext", "fieldtype": "Long Text", "label": "Encrypted MPP", "hidden": 1, "read_only": 1},
+  {"fieldname": "receipt_ciphertext", "fieldtype": "Long Text", "label": "Encrypted Verification Receipt", "hidden": 1, "read_only": 1}
  ],
  "links": [],
  "module": "MS Project Integration",

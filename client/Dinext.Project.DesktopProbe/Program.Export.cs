@@ -1,7 +1,38 @@
+using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
+using Microsoft.Win32;
 
 namespace Dinext.Project.DesktopProbe;
+
+internal sealed record ScheduleWriteReport(int SchemaVersion, string Kind, Guid RevisionId, string ManifestSha256,
+    string ArtifactSha256, DesktopVersion Writer, bool Passed, bool VerifiedReadOnly, bool ContractorFieldsVerified,
+    string NativeFormat, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Signature);
+
+internal static class ContractorVerification
+{
+    public static bool HasSingle2019Edition(string? installedProducts)
+    {
+        var products = installedProducts?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(product => product.StartsWith("ProjectPro", StringComparison.OrdinalIgnoreCase) ||
+                product.StartsWith("ProjectStd", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        return products is ["ProjectPro2019Retail" or "ProjectPro2019Volume" or "ProjectStd2019Retail" or "ProjectStd2019Volume"];
+    }
+
+    public static string Sign(RSA signer, Guid revisionId, string manifestSha256, string artifactSha256,
+        string nativeFormat, DesktopVersion writer)
+    {
+        var message = string.Join('\n', "Dinext contractor MPP v1", revisionId.ToString("D"), manifestSha256,
+            artifactSha256, nativeFormat, writer.Edition.ToString(CultureInfo.InvariantCulture), writer.Version,
+            writer.Build, writer.Architecture, writer.EditionConfirmed ? "true" : "false");
+        return Convert.ToBase64String(signer.SignData(Encoding.UTF8.GetBytes(message),
+            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+    }
+}
 
 internal static partial class Program
 {
@@ -31,6 +62,19 @@ internal static partial class Program
         }
 
         var contractor = kind == ScheduledMpp.ContractorKind;
+        var keyPath = contractor ? Environment.GetEnvironmentVariable("DINEXT_MPP_VERIFIER_PRIVATE_KEY_PATH") : null;
+        using var signer = string.IsNullOrWhiteSpace(keyPath) ? null : RSA.Create();
+        if (signer is not null)
+        {
+            var registryView = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Default;
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, registryView);
+            using var office = machine.OpenSubKey(@"SOFTWARE\Microsoft\Office\ClickToRun\Configuration");
+            if (!ContractorVerification.HasSingle2019Edition(office?.GetValue("ProductReleaseIds") as string))
+                throw new InvalidDataException("The verification station must have a single Project 2019 Click-to-Run edition.");
+            signer.ImportFromPem(File.ReadAllText(keyPath!));
+            if (signer.KeySize < 2048)
+                throw new InvalidDataException("The contractor verification key must be RSA with at least 2048 bits.");
+        }
         var stagingRoot = contractor
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Dinext", "Project")
             : Path.GetDirectoryName(output)!;
@@ -40,11 +84,12 @@ internal static partial class Program
             var staged = Path.Combine(scratch.FullName, "schedule.mpp");
             DesktopVersion? writer = null;
             string nativeFormat;
+            byte[]? verifiedArtifact;
             try
             {
                 using var desktop = ProjectDesktop.Start();
                 writer = desktop.Version(edition);
-                nativeFormat = desktop.WriteAndVerifySchedule(staged, manifest);
+                (nativeFormat, verifiedArtifact) = desktop.WriteAndVerifySchedule(staged, manifest, captureVerifiedArtifact: signer is not null);
             }
             catch (Exception error) when (ProjectDesktop.IsReadFailure(error))
             {
@@ -60,13 +105,21 @@ internal static partial class Program
                 return 3;
             }
 
-            var artifactSha256 = Digest(staged);
+            var artifactSha256 = verifiedArtifact is null
+                ? Digest(staged)
+                : Convert.ToHexString(SHA256.HashData(verifiedArtifact)).ToLowerInvariant();
+            string? signature = null;
+            if (signer is not null)
+            {
+                writer = writer with { EditionConfirmed = true };
+                signature = ContractorVerification.Sign(signer, manifest.RevisionId, manifestSha256, artifactSha256,
+                    nativeFormat, writer);
+            }
             var stagedReport = Path.Combine(scratch.FullName, "schedule-report.json");
-            Save(stagedReport, new { ScheduledMpp.SchemaVersion, manifest.Kind, manifest.RevisionId,
-                ManifestSha256 = manifestSha256, ArtifactSha256 = artifactSha256, Writer = writer,
-                Passed = true, VerifiedReadOnly = true, ContractorFieldsVerified = contractor,
-                NativeFormat = nativeFormat });
-            PublishVerified(staged, output);
+            Save(stagedReport, new ScheduleWriteReport(ScheduledMpp.SchemaVersion, manifest.Kind, manifest.RevisionId,
+                manifestSha256, artifactSha256, writer, Passed: true, VerifiedReadOnly: true, ContractorFieldsVerified: contractor,
+                nativeFormat, signature));
+            PublishVerified(staged, output, verifiedArtifact);
             try
             {
                 PublishVerified(stagedReport, result);
@@ -85,12 +138,18 @@ internal static partial class Program
         }
     }
 
-    private static void PublishVerified(string source, string destination)
+    private static void PublishVerified(string source, string destination, byte[]? verifiedArtifact = null)
     {
         var pending = Path.Combine(Path.GetDirectoryName(destination)!, $".dinext-verified-{Guid.NewGuid():N}");
         try
         {
-            File.Copy(source, pending);
+            if (verifiedArtifact is null)
+                File.Copy(source, pending);
+            else
+            {
+                using var buffer = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                buffer.Write(verifiedArtifact);
+            }
             File.Move(pending, destination);
         }
         finally

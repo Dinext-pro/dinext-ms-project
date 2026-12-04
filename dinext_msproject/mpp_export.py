@@ -1,13 +1,134 @@
-"""Manifests accepted by the native MPP writers."""
+"""Manifests accepted by the native MPP writers and proofs of verified output."""
 
+import base64
+import binascii
 import json
+import re
 from collections import defaultdict
+from hashlib import sha256
+from typing import Literal, TypedDict
 from uuid import UUID, uuid5
 
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
 from dinext_msproject import mpp_import, mpp_schedule
-from dinext_msproject.exchange import ExchangeError, _uuid, _valid_line
+from dinext_msproject.exchange import ExchangeError, _digest, _uuid, _valid_line
 
 CONTRACTOR_PROJECTION_VERSION = 1
+_NATIVE_FORMAT = "MSProject.MPP.14"
+_DESKTOP_VERSION = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}")
+_ExportComponent = Literal["artifact", "manifest", "receipt"]
+
+
+class ContractorWriter(TypedDict):
+    edition: Literal[2019]
+    version: str
+    build: str
+    architecture: Literal["x86", "x64", "arm64"]
+    editionConfirmed: Literal[True]
+
+
+class ContractorVerification(TypedDict):
+    schemaVersion: Literal[1]
+    kind: Literal["contractor-schedule"]
+    revisionId: str
+    manifestSha256: str
+    artifactSha256: str
+    writer: ContractorWriter
+    passed: Literal[True]
+    verifiedReadOnly: Literal[True]
+    contractorFieldsVerified: Literal[True]
+    nativeFormat: Literal["MSProject.MPP.14"]
+    signature: str
+
+
+def export_job_binding(export_id: str, issuer: str, project: str, source_revision: str, policy: dict) -> str:
+    return _digest([export_id, issuer, project, source_revision, policy])
+
+
+def seal_export_value(key: str | None, binding: str, component: _ExportComponent, value: bytes) -> str:
+    scope = f"Dinext MS Project export/{binding}/{component}\n".encode("ascii")
+    return _export_cipher(key).encrypt(scope + value).decode("ascii")
+
+
+def open_export_value(key: str | None, binding: str, component: _ExportComponent, token: str) -> bytes:
+    scope = f"Dinext MS Project export/{binding}/{component}\n".encode("ascii")
+    if not isinstance(token, str):
+        raise ExchangeError("export_artifact_corrupt", 409)
+    try:
+        decoded = _export_cipher(key).decrypt(token.encode("ascii"))
+    except (InvalidToken, UnicodeError) as error:
+        raise ExchangeError("export_artifact_corrupt", 409) from error
+    if not decoded.startswith(scope):
+        raise ExchangeError("export_artifact_corrupt", 409)
+    return decoded[len(scope):]
+
+
+def _export_cipher(key: str | None) -> Fernet:
+    if not isinstance(key, str):
+        raise ExchangeError("export_storage_unavailable", 409)
+    try:
+        return Fernet(key.encode("ascii"))
+    except (ValueError, UnicodeError) as error:
+        raise ExchangeError("export_storage_unavailable", 409) from error
+
+
+def _contractor_public_key(public_key: str | None) -> rsa.RSAPublicKey:
+    if not isinstance(public_key, str) or not public_key:
+        raise ExchangeError("export_verifier_unconfigured", 409)
+    try:
+        key = serialization.load_pem_public_key(public_key.encode("ascii"))
+    except (UnicodeError, ValueError, UnsupportedAlgorithm) as error:
+        raise ExchangeError("export_verifier_unconfigured", 409) from error
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
+        raise ExchangeError("export_verifier_unconfigured", 409)
+    return key
+
+
+def contractor_verifier_key_hash(public_key: str) -> str:
+    key = _contractor_public_key(public_key)
+    return sha256(key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+
+
+def verify_contractor_output(
+    manifest: str, report: ContractorVerification, artifact_base64: str, *, public_key: str | None, max_bytes: int,
+) -> bytes:
+    if (not isinstance(report, dict) or set(report) != ContractorVerification.__required_keys__
+            or type(report["schemaVersion"]) is not int or report["schemaVersion"] != 1
+            or report["kind"] != "contractor-schedule" or report["nativeFormat"] != _NATIVE_FORMAT
+            or not all(report[flag] is True for flag in ("passed", "verifiedReadOnly", "contractorFieldsVerified"))):
+        raise ExchangeError("invalid_export_verification", 422)
+    writer = report["writer"]
+    if (not isinstance(writer, dict) or set(writer) != ContractorWriter.__required_keys__
+            or type(writer["edition"]) is not int or writer["edition"] != 2019 or writer["editionConfirmed"] is not True
+            or writer["architecture"] not in ("x86", "x64", "arm64")
+            or not all(isinstance(writer[key], str) and _DESKTOP_VERSION.fullmatch(writer[key])
+                       for key in ("version", "build"))):
+        raise ExchangeError("invalid_export_verification", 422)
+    frozen = json.loads(manifest)
+    revision = frozen["revisionId"]
+    manifest_hash = sha256(manifest.encode("utf-8")).hexdigest()
+    if frozen["kind"] != "contractor-schedule" or report["revisionId"] != revision or report["manifestSha256"] != manifest_hash:
+        raise ExchangeError("export_manifest_mismatch", 409)
+
+    artifact = mpp_import.decode_source(artifact_base64, "contractor.mpp", report["artifactSha256"], max_bytes=max_bytes)
+    if not mpp_import.has_native_header(artifact):
+        raise ExchangeError("wrong_format", 422)
+    key = _contractor_public_key(public_key)
+    signature = report["signature"]
+    signature_bytes = (key.key_size + 7) // 8
+    if not isinstance(signature, str) or len(signature) != 4 * ((signature_bytes + 2) // 3):
+        raise ExchangeError("invalid_export_verification", 422)
+    message = "\n".join(("Dinext contractor MPP v1", revision, manifest_hash, report["artifactSha256"], _NATIVE_FORMAT,
+                         "2019", writer["version"], writer["build"], writer["architecture"], "true")).encode("ascii")
+    try:
+        key.verify(base64.b64decode(signature, validate=True), message, padding.PKCS1v15(), hashes.SHA256())
+    except (InvalidSignature, binascii.Error, ValueError) as error:
+        raise ExchangeError("invalid_export_verification", 422) from error
+    return artifact
 
 
 def draft_manifest(revision_id: str, tasks: list[tuple[str, str]]) -> str:
@@ -75,6 +196,16 @@ def contractor_schedule_manifest(revision_id: str, snapshot: dict) -> str:
         },
     }
     return _schedule_manifest(revision_id, "contractor-schedule", projection)
+
+
+def contractor_identity_map(snapshot: dict) -> dict[str, dict[str, int]]:
+    """Record what each release-local identifier represents in the source revision."""
+    positions = sorted(snapshot["positions"], key=lambda position: position["rowId"])
+    return {
+        "tasks": {str(index): row["taskUniqueId"] for index, row in enumerate(positions, 1)},
+        **{name: {str(index): row["uniqueId"] for index, row in enumerate(snapshot["model"][name], 1)}
+           for name in ("resources", "assignments")},
+    }
 
 
 def _calendar_aliases(project_calendar: str, model: dict) -> dict[str, str]:

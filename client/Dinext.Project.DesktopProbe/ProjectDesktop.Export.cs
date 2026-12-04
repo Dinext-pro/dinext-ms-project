@@ -5,7 +5,8 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed partial class ProjectDesktop
 {
-    public string WriteAndVerifySchedule(string path, ScheduledMppManifest manifest)
+    public (string Format, byte[]? VerifiedArtifact) WriteAndVerifySchedule(string path, ScheduledMppManifest manifest,
+        bool captureVerifiedArtifact)
     {
         var snapshot = manifest.Snapshot;
         var projectStart = snapshot.ProjectStart!.Value;
@@ -55,6 +56,8 @@ internal sealed partial class ProjectDesktop
         SaveNative(path);
         Close();
 
+        // A signed release uses the bytes held unchanged throughout the native verification.
+        using var pinned = captureVerifiedArtifact ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
         var calculationMode = Get(_application, "Calculation");
         Set(_application, "Calculation", ManualCalculation);
         try
@@ -73,7 +76,13 @@ internal sealed partial class ProjectDesktop
                 ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: false, "after recalculation");
                 if (manifest.Kind == ScheduledMpp.ContractorKind)
                     VerifyContractorFields(project);
-                return format;
+                if (pinned is null)
+                    return (format, null);
+                if (pinned.Length is <= 0 or > 10 * 1024 * 1024)
+                    throw new InvalidDataException("The verified contractor MPP exceeds the supported upload size.");
+                var artifact = new byte[pinned.Length];
+                pinned.ReadExactly(artifact);
+                return (format, artifact);
             }
             finally
             {

@@ -3,7 +3,12 @@ import hashlib
 import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 from uuid import uuid4
+
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from dinext_msproject.exchange import ExchangeError
 from dinext_msproject.tests.test_mpp_import import SOURCE, extraction
@@ -186,6 +191,98 @@ class TestContractorScheduleManifest(unittest.TestCase):
             contractor_schedule_manifest(str(uuid4()), broken)
 
 
+def signed_output(manifest, key, artifact=SOURCE, **writer_changes):
+    writer = {"edition": 2019, "version": "16.0", "build": "16.0.14334.21048", "architecture": "x64",
+              "editionConfirmed": True, **writer_changes}
+    report = {"schemaVersion": 1, "kind": "contractor-schedule", "revisionId": json.loads(manifest)["revisionId"],
+              "manifestSha256": hashlib.sha256(manifest.encode()).hexdigest(),
+              "artifactSha256": hashlib.sha256(artifact).hexdigest(), "writer": writer, "passed": True,
+              "verifiedReadOnly": True, "contractorFieldsVerified": True, "nativeFormat": "MSProject.MPP.14"}
+    message = ("Dinext contractor MPP v1\n"
+               f"{report['revisionId']}\n{report['manifestSha256']}\n{report['artifactSha256']}\n"
+               f"MSProject.MPP.14\n{writer['edition']}\n{writer['version']}\n{writer['build']}\n{writer['architecture']}\n"
+               f"{str(writer['editionConfirmed']).lower()}").encode()
+    report["signature"] = base64.b64encode(key.sign(message, padding.PKCS1v15(), hashes.SHA256())).decode()
+    return {"report": report, "artifact_base64": base64.b64encode(artifact).decode()}
+
+
+def public_key(key):
+    return key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+class TestContractorOutput(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def setUp(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest
+
+        self.manifest = contractor_schedule_manifest(str(uuid4()), TestScheduleManifest.snapshot())
+        self.output = signed_output(self.manifest, self.key)
+
+    def verify(self, output, *, key=None, max_bytes=1024):
+        from dinext_msproject.mpp_export import verify_contractor_output
+
+        return verify_contractor_output(self.manifest, **output, public_key=key or public_key(self.key), max_bytes=max_bytes)
+
+    def test_accepts_native_report_for_the_exact_frozen_manifest_and_bytes(self):
+        self.assertEqual(self.verify(self.output), SOURCE)
+
+    def test_rejects_unsigned_modified_or_unconfirmed_native_verification(self):
+        report = self.output["report"]
+        unsigned = {key: value for key, value in report.items() if key != "signature"}
+        for rejected in (unsigned, {**report, "contractorFieldsVerified": False},
+                         {**report, "writer": {**report["writer"], "architecture": "x86"}},
+                         signed_output(self.manifest, self.key, edition=2024)["report"],
+                         signed_output(self.manifest, self.key, editionConfirmed=False)["report"]):
+            with self.subTest(report=rejected), self.assertRaises(ExchangeError):
+                self.verify({**self.output, "report": rejected})
+
+    def test_verified_report_cannot_be_reused_for_another_manifest_or_mpp(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest
+
+        original = self.output
+        self.manifest = contractor_schedule_manifest(str(uuid4()), TestScheduleManifest.snapshot())
+        with self.assertRaisesRegex(ExchangeError, "export_manifest_mismatch"):
+            self.verify(original)
+        with self.assertRaisesRegex(ExchangeError, "source_digest_mismatch"):
+            self.verify({**signed_output(self.manifest, self.key), "artifact_base64": base64.b64encode(SOURCE + b"X").decode()})
+
+    def test_rejects_oversized_and_non_native_artifacts_even_with_a_valid_signature(self):
+        with self.assertRaisesRegex(ExchangeError, "source_too_large"):
+            self.verify(self.output, max_bytes=len(SOURCE) - 1)
+        with self.assertRaisesRegex(ExchangeError, "wrong_format"):
+            self.verify(signed_output(self.manifest, self.key, b"synthetic document"))
+
+    def test_stored_value_cannot_be_read_or_moved_between_exports_with_generic_access(self):
+        from dinext_msproject.mpp_export import open_export_value, seal_export_value
+
+        key = Fernet.generate_key().decode("ascii")
+        export_id = "a" * 64
+        encrypted = seal_export_value(key, export_id, "artifact", SOURCE)
+        self.assertNotEqual(encrypted, base64.b64encode(SOURCE).decode("ascii"))
+        self.assertEqual(open_export_value(key, export_id, "artifact", encrypted), SOURCE)
+        for other_id, component in (("b" * 64, "artifact"), (export_id, "receipt")):
+            with self.subTest(export_id=other_id, component=component), self.assertRaisesRegex(ExchangeError, "export_artifact_corrupt"):
+                open_export_value(key, other_id, component, encrypted)
+
+    def test_ciphertext_authenticates_issuer_project_revision_and_the_frozen_policy(self):
+        from dinext_msproject.mpp_export import export_job_binding, open_export_value, seal_export_value
+
+        key = Fernet.generate_key().decode("ascii")
+        job = {"export_id": "a" * 64, "issuer": "original", "project": "P-1", "source_revision": "R-1",
+               "policy": {"verifierPin": "key-id", "profileVersion": 1}}
+        binding = export_job_binding(**job)
+        encrypted = seal_export_value(key, binding, "manifest", b"frozen manifest")
+        self.assertEqual(open_export_value(key, binding, "manifest", encrypted), b"frozen manifest")
+        changes = {"export_id": "b" * 64, "issuer": "replacement", "project": "P-2", "source_revision": "R-2",
+                   "policy": {"verifierPin": "key-id", "profileVersion": 2}}
+        for attribute, value in changes.items():
+            with self.subTest(attribute=attribute), self.assertRaisesRegex(ExchangeError, "export_artifact_corrupt"):
+                open_export_value(key, export_job_binding(**{**job, attribute: value}), "manifest", encrypted)
+
+
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
 class TestFrappeDraftExport(FrappeTestCase):
     def test_freezes_draft_only_when_the_native_task_has_no_schedule(self):
@@ -229,6 +326,13 @@ class TestFrappeDraftExport(FrappeTestCase):
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
 class TestFrappeContractorScheduleExport(FrappeTestCase):
+    def verifier(self):
+        user = frappe.get_doc({"doctype": "User", "email": f"msp-verifier-{uuid4().hex}@example.invalid",
+                               "first_name": "Synthetic MPP verifier", "send_welcome_email": 0}).insert().name
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        config = {"ms_project_contractor_verifier_user": user, "ms_project_contractor_verifier_public_key": public_key(key)}
+        return user, key, config
+
     def publish_profile(self, purpose, *mappings):
         from dinext_msproject.api import profiles
 
@@ -242,21 +346,14 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertIn("profileVersion", version, version)
         return profile_id
 
-    def test_current_role_and_published_profile_guard_frozen_retry(self):
+    def import_schedule(self):
         from dinext_msproject.api import mpp
-        from dinext_msproject.api.mpp_export import start_contractor_schedule_export, start_schedule_export
         from dinext_msproject.tests.fixtures import make_project
         from dinext_msproject.tests.test_frappe_mpp_import import _existing_project_fixture
 
-        role = "MS Project Contractor Exporter"
         frappe.set_user("Administrator")
-        admin = frappe.get_doc("User", "Administrator")
-        admin.remove_roles(role)
         project = _existing_project_fixture(make_project)
         initial = self.publish_profile("initial-import")
-        external = self.publish_profile("contractor-export")
-        internal = self.publish_profile("internal-export")
-        mapped = self.publish_profile("contractor-export", mapping(field="subject", direction="export"))
         plan = scheduled_plan()
         for state in (plan["onOpen"], plan["recalculated"]):
             section = state["model"]["tasks"][0]
@@ -267,6 +364,19 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         checked = mpp.preview_import(**import_args)
         self.assertTrue(checked.get("canCommit"), checked)
         revision = mpp.commit_import(**import_args, preview_token=checked["previewToken"], request_id=str(uuid4()))
+        self.assertIn("scheduleRevisionId", revision, revision)
+        return project, revision
+
+    def test_current_role_and_published_profile_guard_frozen_retry(self):
+        from dinext_msproject.api.mpp_export import start_contractor_schedule_export, start_schedule_export
+
+        project, revision = self.import_schedule()
+        role = "MS Project Contractor Exporter"
+        admin = frappe.get_doc("User", "Administrator")
+        admin.remove_roles(role)
+        external = self.publish_profile("contractor-export")
+        internal = self.publish_profile("internal-export")
+        mapped = self.publish_profile("contractor-export", mapping(field="subject", direction="export"))
 
         args = {"project_id": project.name, "request_id": str(uuid4()), "source_revision": revision["sourceRevision"],
                 "schedule_revision_id": revision["scheduleRevisionId"], "profile_id": external}
@@ -274,6 +384,10 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), forbidden)
         admin.add_roles(role)
         self.assertEqual(start_contractor_schedule_export(**args), {"code": "draft_confirmation_required"})
+        with patch.dict(frappe.conf, {"ms_project_contractor_verifier_public_key": "incomplete"}):
+            self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), {"code": "export_verifier_unconfigured"})
+        with patch.dict(frappe.conf, {"ms_project_contractor_verifier_user": "msp-verifier@example.invalid"}):
+            self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), {"code": "export_verifier_unconfigured"})
         self.assertEqual(start_contractor_schedule_export(**{**args, "profile_id": internal}, confirmed_draft=True),
                          {"code": "profile_not_available"})
         self.assertEqual(start_contractor_schedule_export(**{**args, "profile_id": mapped}, confirmed_draft=True),
@@ -287,8 +401,181 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertEqual(frozen["manifestSha256"], hashlib.sha256(frozen["manifest"].encode()).hexdigest())
         self.assertEqual(frozen["policy"]["profileId"], external)
         self.assertEqual(json.loads(frozen["manifest"])["kind"], "contractor-schedule")
+        from dinext_msproject.api.mpp_export import download_contractor_export, load_contractor_export_manifest
+
+        self.assertEqual(load_contractor_export_manifest(frozen["exportId"]), {"code": "export_verifier_unconfigured"})
+        self.assertEqual(download_contractor_export(frozen["exportId"]), {"code": "export_verifier_unconfigured"})
         self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), frozen)
         self.assertEqual(start_schedule_export(**{**args, "profile_id": internal}), {"code": "request_id_reused"})
         self.assertEqual(frappe.db.count("MS Project Export Snapshot", {"project": project.name}), 1)
         admin.remove_roles(role)
         self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), forbidden)
+
+    def test_verified_worker_seals_manifest_and_result_and_rechecks_issuer_revocation(self):
+        from frappe.client import get as get_document
+        from frappe.client import set_value as set_document_value
+
+        from dinext_msproject.api import mpp_export, profiles
+        from dinext_msproject.mpp_export import export_job_binding, open_export_value
+
+        project, revision = self.import_schedule()
+        role = "MS Project Contractor Exporter"
+        admin = frappe.get_doc("User", "Administrator")
+        admin.add_roles(role)
+        profile_id = self.publish_profile("contractor-export")
+        verifier, key, config = self.verifier()
+        with patch.dict(frappe.conf, config):
+            frozen = mpp_export.start_contractor_schedule_export(project.name, str(uuid4()), revision["scheduleRevisionId"],
+                                                                 revision["sourceRevision"], True, profile_id)
+            self.assertIn("exportId", frozen, frozen)
+            self.assertNotIn("manifest", frozen)
+            args = {"export_id": frozen["exportId"]}
+            self.assertEqual(mpp_export.download_contractor_export(**args), {"code": "export_not_ready"})
+            self.assertEqual(mpp_export.load_contractor_export_manifest(**args), {"code": "forbidden"})
+
+            task = frappe.get_doc("Task", revision["taskIds"]["10"])
+            task.subject = "Updated synthetic work"
+            task.save()
+            profile = profiles.get_profile(profile_id)
+            changed = profiles.save_draft(profile_id, {"label": "Updated label", "isDefault": False, "projectType": None,
+                                                       "profile": profile["profile"]}, profile["draftRevision"])
+            self.assertEqual(changed["label"], "Updated label")
+            check = profiles.preview(profile_id)
+            published = profiles.publish(profile_id, str(uuid4()), check["previewToken"], check["activeRevision"])
+            self.assertEqual(published["profileVersion"], 2)
+
+            admin.remove_roles(role)
+            frappe.set_user(verifier)
+            self.assertEqual(mpp_export.load_contractor_export_manifest(**args), {"code": "forbidden"})
+            frappe.set_user("Administrator")
+            admin.add_roles(role)
+            frappe.set_user(verifier)
+            self.assertFalse(frappe.has_permission("Project", "read", doc=project.name))
+            self.assertEqual(mpp_export.load_contractor_export_manifest(export_id="0" * 64), {"code": "export_not_found"})
+            received = mpp_export.load_contractor_export_manifest(**args)
+            self.assertEqual(received.get("manifestSha256"), frozen["manifestSha256"], received)
+            self.assertEqual(frappe.session.user, verifier)
+            output = signed_output(received["manifest"], key)
+            frappe.set_user("Administrator")
+            self.assertEqual(mpp_export.finish_contractor_export(**args, **output), {"code": "forbidden"})
+            admin.remove_roles(role)
+            frappe.set_user(verifier)
+            self.assertEqual(mpp_export.finish_contractor_export(**args, **output), {"code": "forbidden"})
+            frappe.set_user("Administrator")
+            admin.add_roles(role)
+            frappe.set_user(verifier)
+            unsigned = {name: value for name, value in output["report"].items() if name != "signature"}
+            self.assertEqual(mpp_export.finish_contractor_export(**args, **{**output, "report": unsigned}),
+                             {"code": "invalid_export_verification"})
+            completed = mpp_export.finish_contractor_export(**args, **output)
+            self.assertIn("artifactSha256", completed, completed)
+            self.assertEqual(completed, mpp_export.finish_contractor_export(**args, **output))
+            replacement = signed_output(received["manifest"], key, SOURCE + b"X")
+            self.assertEqual(mpp_export.finish_contractor_export(**args, **replacement), {"code": "export_already_finalized"})
+            self.assertEqual(mpp_export.download_contractor_export(**args), {"code": "forbidden"})
+            frappe.set_user("Administrator")
+            download = mpp_export.download_contractor_export(**args)
+            report = mpp_export.download_contractor_export(**args, part="report")
+            self.assertEqual(download.data, SOURCE)
+            self.assertEqual(download.headers["Cache-Control"], "private, no-store")
+            receipt = report.json
+            self.assertEqual(receipt["profile"]["profileVersion"], 1)
+            self.assertEqual(receipt["status"], "draft")
+            self.assertEqual(receipt["composition"]["tasks"], 3)
+            row = frappe.db.get_value("MS Project Export Snapshot", args["export_id"], ["receipt_ciphertext", "policy_json"], as_dict=True)
+            binding = export_job_binding(args["export_id"], "Administrator", project.name, revision["sourceRevision"],
+                                         json.loads(row.policy_json))
+            stored = json.loads(open_export_value(frappe.conf.encryption_key, binding, "receipt", row.receipt_ciphertext))
+            self.assertEqual(stored["aliases"]["tasks"], {"1": 9, "2": 10, "3": 11})
+            self.assertNotIn(task.subject, report.get_data(as_text=True))
+            self.assertNotIn(project.name, report.get_data(as_text=True))
+            self.assertNotIn(revision["scheduleRevisionId"], report.get_data(as_text=True))
+            self.assertFalse(frappe.db.exists("File", {"attached_to_doctype": "MS Project Export Snapshot", "attached_to_name": args["export_id"]}))
+
+            admin.remove_roles(role)
+            self.assertEqual(mpp_export.download_contractor_export(**args), {"code": "forbidden"})
+            generic = get_document("MS Project Export Snapshot", args["export_id"])
+            self.assertNotEqual(generic["artifact_ciphertext"], base64.b64encode(SOURCE).decode())
+            self.assertNotIn(completed["artifactSha256"], generic["receipt_ciphertext"])
+            self.assertNotIn("contractor-schedule", generic["manifest_json"])
+            admin.add_roles(role)
+            forged_policy = {**json.loads(generic["policy_json"]), "profileVersion": 2}
+            set_document_value("MS Project Export Snapshot", args["export_id"], "policy_json", json.dumps(forged_policy))
+            self.assertEqual(mpp_export.download_contractor_export(**args), {"code": "export_artifact_corrupt"})
+            set_document_value("MS Project Export Snapshot", args["export_id"], "policy_json", generic["policy_json"])
+            different_type = frappe.get_doc({"doctype": "Project Type", "project_type": f"Synthetic F14 {uuid4()}"}).insert()
+            current = profiles.get_profile(profile_id)
+            profiles.save_draft(profile_id, {"label": "Restricted project type", "isDefault": False, "projectType": different_type.name,
+                                             "profile": current["profile"]}, current["draftRevision"])
+            narrowed_check = profiles.preview(profile_id)
+            narrowed = profiles.publish(profile_id, str(uuid4()), narrowed_check["previewToken"], narrowed_check["activeRevision"])
+            self.assertEqual(narrowed.get("profileVersion"), 3, narrowed)
+            self.assertEqual(mpp_export.download_contractor_export(**args), {"code": "export_profile_changed"})
+            admin.remove_roles(role)
+
+    def test_external_only_exporter_cannot_use_internal_export_or_another_actors_result(self):
+        import frappe.share
+        from frappe.permissions import add_user_permission
+
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        project, revision = self.import_schedule()
+        external = self.publish_profile("contractor-export")
+        internal = self.publish_profile("internal-export")
+        role = "MS Project Contractor Exporter"
+        actors = []
+        predecessor = revision["taskIds"]["10"]
+        team_role = None
+        if project.meta.has_field("custom_ts_details") and frappe.db.exists("Role", "Dinext_User"):
+            team_role = frappe.get_doc({"doctype": "Project Role", "role_name": f"Synthetic MPP participant {uuid4()}",
+                                        "enabled": 1}).insert().name
+        for _ in range(2):
+            roles = [{"role": role}, {"role": "Projects User"}]
+            if team_role:
+                roles.append({"role": "Dinext_User"})
+            user = frappe.get_doc({"doctype": "User", "email": f"msp-export-{uuid4().hex}@example.invalid",
+                                   "first_name": "Synthetic MPP exporter", "send_welcome_email": 0,
+                                   "roles": roles}).insert()
+            if team_role:
+                project.append("custom_ts_details", {"pt_role": team_role, "pt_participant": user.name,
+                                                      "pt_participant_type": "User"}).insert(ignore_permissions=True)
+            frappe.share.add("Project", project.name, user=user.name, read=1)
+            frappe.share.add("File", revision["sourceFileId"], user=user.name, read=1)
+            for task_id in revision["taskIds"].values():
+                if actors or task_id != predecessor:
+                    frappe.share.add("Task", task_id, user=user.name, read=1)
+                    if not actors:
+                        add_user_permission("Task", task_id, user.name, applicable_for="Task", hide_descendants=1)
+            actors.append(user.name)
+
+        request = {"project_id": project.name, "request_id": str(uuid4()), "source_revision": revision["sourceRevision"],
+                   "schedule_revision_id": revision["scheduleRevisionId"]}
+        try:
+            frappe.set_user(actors[0])
+            self.assertEqual(mpp_export.start_schedule_export(**request, profile_id=internal), {"code": "forbidden"})
+            self.assertEqual({row.task_id for row in FrappeExchangeStore().visible_tasks(project.name)},
+                             set(revision["taskIds"].values()) - {predecessor})
+            self.assertEqual(mpp_export.start_contractor_schedule_export(**request, profile_id=external, confirmed_draft=True),
+                             {"code": "schedule_scope_incomplete"})
+            frappe.set_user("Administrator")
+            frappe.share.add("Task", predecessor, user=actors[0], read=1)
+            add_user_permission("Task", predecessor, actors[0], applicable_for="Task", hide_descendants=1)
+            frappe.set_user(actors[0])
+            self.assertEqual({row.task_id for row in FrappeExchangeStore().visible_tasks(project.name)}, set(revision["taskIds"].values()))
+            self.assertEqual(mpp_export.start_schedule_export(**request, profile_id=internal), {"code": "forbidden"})
+            frappe.set_user("Administrator")
+            verifier, key, config = self.verifier()
+            with patch.dict(frappe.conf, config):
+                frappe.set_user(actors[0])
+                frozen = mpp_export.start_contractor_schedule_export(**request, profile_id=external, confirmed_draft=True)
+                self.assertIn("exportId", frozen, frozen)
+                frappe.set_user(verifier)
+                manifest = mpp_export.load_contractor_export_manifest(frozen["exportId"])
+                self.assertIn("manifest", manifest, manifest)
+                completed = mpp_export.finish_contractor_export(frozen["exportId"], **signed_output(manifest["manifest"], key))
+                self.assertIn("artifactSha256", completed, completed)
+                frappe.set_user(actors[1])
+                self.assertEqual(mpp_export.download_contractor_export(frozen["exportId"]), {"code": "export_not_found"})
+        finally:
+            frappe.set_user("Administrator")

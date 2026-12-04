@@ -61,31 +61,42 @@ def table_access(field, permission_type: str, child_fields: tuple[str, ...]) -> 
 
 
 def _check_scope(store: FrappeExchangeStore, project, task_ids: dict[str, str], *, lock: bool,
-                 require_task_export: bool = False) -> dict:
+                 require_task_export: bool = False, frozen_export: bool = False) -> dict:
     relation_fields = _relation_fields()
     readable = set(get_permitted_fields("Task", permission_type="read"))
     meta = frappe.get_meta("Task")
     fields = {*TASK_FIELDS, *_TASK_SCHEDULE_FIELDS}
-    if not fields <= readable or {row.task_id for row in store.visible_tasks(project.name)} != set(task_ids.values()):
+    if not fields <= readable:
+        raise ExchangeError("schedule_scope_incomplete", 403)
+    visible = {row.task_id for row in store.visible_tasks(project.name)}
+    expected = set(task_ids.values())
+    if not expected <= visible or (not frozen_export and expected != visible):
         raise ExchangeError("schedule_scope_incomplete", 403)
     if not table_access(meta.get_field("depends_on"), "read", ("task",)) or any(
         not table_access(meta.get_field(field), "read", _RELATION_FIELDS) for field in relation_fields
     ):
         raise ExchangeError("schedule_scope_incomplete", 403)
     rows = {}
-    for uid, task_id in task_ids.items():
-        task = frappe.get_doc("Task", task_id, for_update=lock)
+    for uid, task_id in sorted(task_ids.items(), key=lambda item: item[1]):
+        try:
+            task = frappe.get_doc("Task", task_id, for_update=lock)
+        except frappe.DoesNotExistError as error:
+            frappe.clear_last_message()
+            raise ExchangeError("schedule_scope_incomplete", 403) from error
         if task.project != project.name or not task.has_permission("read"):
             raise ExchangeError("schedule_scope_incomplete", 403)
         if require_task_export and not task.has_permission("export"):
             raise ExchangeError("export_scope_incomplete", 403)
-        rows[uid] = {"taskId": task_id, **_task_row(task), "dependsOn": [row.task for row in task.depends_on],
-                     "relations": _relation_rows(task, relation_fields),
-                     "planning": {"expected_time": flt(task.expected_time), "actual_time": flt(task.actual_time),
-                                  "act_start_date": _day(task.act_start_date), "act_end_date": _day(task.act_end_date),
-                                  "progress": flt(task.progress), "type": task.type}}
+        if not frozen_export:
+            rows[uid] = {"taskId": task_id, **_task_row(task), "dependsOn": [row.task for row in task.depends_on],
+                         "relations": _relation_rows(task, relation_fields),
+                         "planning": {"expected_time": flt(task.expected_time), "actual_time": flt(task.actual_time),
+                                      "act_start_date": _day(task.act_start_date), "act_end_date": _day(task.act_end_date),
+                                      "progress": flt(task.progress), "type": task.type}}
     assignment = "Project Workload Assignment"
-    if frappe.db.exists("DocType", assignment) and frappe.db.exists(assignment, {"task": ["in", list(task_ids.values())]}):
+    if not frozen_export and frappe.db.exists("DocType", assignment) and frappe.db.exists(
+        assignment, {"task": ["in", list(task_ids.values())]},
+    ):
         raise ExchangeError("schedule_projection_changed", 409)
     return {"projectModified": str(project.modified), "tasks": rows}
 
@@ -146,13 +157,14 @@ def save_revision(project_id: str, source_file: str, extraction: dict, profile: 
     return {"scheduleRevisionId": revision_id, "sourceRevision": source_revision, "scheduleHash": digest}
 
 
-def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, require_task_export: bool = False) -> dict:
-    """Read the frozen schedule only while the native scope and source permissions still match."""
+def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, require_task_export: bool = False,
+                      frozen_export: bool = False) -> dict:
+    """Read one frozen schedule, with current permissions for all records in that schedule."""
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
     record = frappe.db.get_value(SCHEDULE_REVISION, {"name": _uuid(revision_id), "project": project.name},
                                  ["source_file", "source_revision", "schedule_hash", "native_fingerprint", "schedule_json"],
-                                 as_dict=True, for_update=lock)
+                                 as_dict=True, for_update=lock and not frozen_export)
     if not record:
         raise ExchangeError("schedule_revision_not_found", 404)
     try:
@@ -165,10 +177,11 @@ def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, 
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
         raise ExchangeError("schedule_revision_corrupt", 409) from error
     with store.write_scope(project_id) if lock else nullcontext():
-        if store.revision(project_id) != record.source_revision:
+        if not frozen_export and store.revision(project_id) != record.source_revision:
             raise ExchangeError("schedule_projection_changed", 409)
-        native = _check_scope(store, project, schedule["taskIds"], lock=lock, require_task_export=require_task_export)
-        if _digest(native) != record.native_fingerprint:
+        native = _check_scope(store, project, schedule["taskIds"], lock=lock, require_task_export=require_task_export,
+                              frozen_export=frozen_export)
+        if not frozen_export and _digest(native) != record.native_fingerprint:
             raise ExchangeError("schedule_projection_changed", 409)
     try:
         source = frappe.get_doc("File", record.source_file, for_update=lock)
