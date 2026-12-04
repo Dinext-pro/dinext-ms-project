@@ -4,13 +4,25 @@ param(
     [Parameter(Mandatory = $true)][string] $Configuration,
     [Parameter(Mandatory = $true)][string] $TokenFile,
     [switch] $Working,
+    [switch] $CalendarBoundary,
     [switch] $ResumeConflict,
+    [switch] $ViewAdmission,
+    [ValidateSet('Seed', 'Reopen')][string] $LegacyFixture,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
     [string] $OfficeInterop = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\office.dll"
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached diagnostic host.' }
+if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
+    throw 'Run -ViewAdmission with -Working against a fresh synthetic project.'
+}
+if ($LegacyFixture -and (!$Working -or $ResumeConflict -or $ViewAdmission)) {
+    throw 'LegacyFixture requires -Working and its own synthetic project.'
+}
+$resumeLegacy = $LegacyFixture -eq 'Reopen'
+$resume = $ResumeConflict -or $resumeLegacy
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -32,13 +44,19 @@ $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $draft = Join-Path $out 'journal-probe.mpp'
 $standalone = Join-Path $out 'standalone-probe.mpp'
 $driver = Join-Path $out 'ManagedJournalSmoke.exe'
-$runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' } else { 'native-environment.json' })
-if ($ResumeConflict) {
-    if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out 'working-offline.report.json'))) {
-        throw 'Resume only an existing working probe with a saved offline edit.'
+$viewDriver = Join-Path $out 'ProjectJournalViewSmoke.exe'
+$runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' } elseif ($resumeLegacy) {
+    'legacy-environment.json'
+} elseif ($ViewAdmission) {
+    'view-admission-environment.json'
+} else { 'native-environment.json' })
+if ($resume) {
+    $requiredReport = if ($resumeLegacy) { 'working-online.report.json' } else { 'working-offline.report.json' }
+    if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out $requiredReport))) {
+        throw 'Resume only the existing synthetic working probe for this phase.'
     }
 } else {
-    foreach ($path in $draft, $standalone, $driver, $runResult) {
+    foreach ($path in $draft, $standalone, $driver, $viewDriver, $runResult) {
         if (Test-Path -LiteralPath $path) { throw 'Use a fresh synthetic probe directory.' }
     }
 }
@@ -48,7 +66,12 @@ if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe cre
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
 & $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll $source
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
-if (!$ResumeConflict) {
+if ($ViewAdmission) {
+    $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
+    & $Compiler /nologo /langversion:7.3 /target:exe "/out:$viewDriver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll $viewSource
+    if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
+}
+if (!$resume) {
     & $driver 'prepare' $draft
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
     $preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
@@ -58,7 +81,7 @@ if (!$ResumeConflict) {
     Copy-Item -LiteralPath $draft -Destination $standalone
 }
 
-function Invoke-NativeProbe([string] $mode, [string] $file) {
+function Invoke-NativeProbe([string] $mode, [string] $file, [string] $runner = $driver) {
     if (Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) {
         throw 'An existing Project instance must be preserved.'
     }
@@ -66,7 +89,7 @@ function Invoke-NativeProbe([string] $mode, [string] $file) {
     try {
         $null = $process.WaitForInputIdle(6000)
         $reportName = if ($ResumeConflict) { "$mode.resume.report.json" } else { "$mode.report.json" }
-        & $driver $mode ([string]$process.Id) $file (Join-Path $out $reportName)
+        & $runner $mode ([string]$process.Id) $file (Join-Path $out $reportName)
         $code = $LASTEXITCODE
         if (!$process.WaitForExit(10000)) { throw 'The owned test instance did not exit.' }
         return $code
@@ -92,7 +115,7 @@ try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-    if (!$ResumeConflict) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
+    if (!$resume -and !$ViewAdmission) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
 
     $null = New-Item -Path $registration
     $registered = $true
@@ -108,6 +131,14 @@ try {
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $conflictExit = Invoke-NativeProbe 'working-conflict' $draft
         if ($conflictExit -ne 0) { throw 'Working journal conflict resume failed.' }
+    } elseif ($resumeLegacy) {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-offline' $draft
+        if ($offlineExit -ne 0) { throw 'Legacy journal upgrade failed.' }
+    } elseif ($ViewAdmission) {
+        $managedExit = Invoke-NativeProbe 'working-views' $draft $viewDriver
+    } elseif ($LegacyFixture -eq 'Seed') {
+        $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($Working) {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
         if ($managedExit -ne 0) { throw 'Working journal could not initialize a snapshot.' }
@@ -133,7 +164,8 @@ try {
             if ($copyExit -ne 0) { throw 'The changed-copy admission probe failed.' }
         }
     } else {
-        $managedExit = Invoke-NativeProbe 'managed' $draft
+        $mode = if ($CalendarBoundary) { 'calendar' } else { 'managed' }
+        $managedExit = Invoke-NativeProbe $mode $draft
     }
 } finally {
     foreach ($variable in $variables) {
@@ -147,6 +179,8 @@ try {
         StandaloneExit = $standaloneExit
         ManagedExit = $managedExit
         Working = [bool]$Working
+        ViewAdmission = [bool]$ViewAdmission
+        LegacyFixture = $LegacyFixture
         OfflineExit = $offlineExit
         ConflictExit = $conflictExit
         CopyExit = $copyExit
@@ -155,5 +189,5 @@ try {
         ProjectRunningAfter = [bool](Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
     } | ConvertTo-Json | Set-Content -LiteralPath $runResult -Encoding ASCII
 }
-if (!$ResumeConflict -and $managedExit -ne 0) { throw 'The native VSTO journal probe failed.' }
-if (!$ResumeConflict -and $standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }
+if (!$resume -and $managedExit -ne 0) { throw 'The native VSTO journal probe failed.' }
+if (!$resume -and !$ViewAdmission -and $standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }

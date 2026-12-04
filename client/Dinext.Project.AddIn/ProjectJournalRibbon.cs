@@ -22,13 +22,34 @@ namespace Dinext.Project.AddIn
 
         public string GetCustomUI(string ribbonId) =>
             @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
+                <commands>
+                  <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
+                  <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
+                  <command idMso=""LevelNow"" onAction=""CheckLevelingCommand""/>
+                  <command idMso=""LevelingOptions"" onAction=""CheckLevelingCommand""/>
+                  <command idMso=""LevelingClear"" onAction=""CheckLevelingCommand""/>
+                </commands>
                 <ribbon><tabs><tab id=""dinextTab"" label=""Dinext"">
                   <group id=""dinextJournalGroup"" label=""Обмен с Dinext"">
                     <button id=""dinextLink"" label=""Привязать MPP"" onAction=""LinkPlan""/>
                     <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
                   </group>
+                  <group id=""dinextViews"" label=""Представления"">
+                    <button id=""dinextGantt"" label=""Диаграмма Ганта"" onAction=""ShowGantt""/>
+                    <button id=""dinextTaskSheet"" label=""Лист задач"" onAction=""ShowTaskSheet""/>
+                  </group>
                 </tab></tabs></ribbon>
               </customUI>";
+
+        public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault)
+        {
+            var application = Application;
+            if (!IsLinked(application.ActiveProject))
+                return;
+
+            cancelDefault = true;
+            application.StatusBar = "Выравнивание ресурсов для связанного с Dinext MPP недоступно.";
+        }
 
         internal void Start()
         {
@@ -49,6 +70,7 @@ namespace Dinext.Project.AddIn
             using var form = new ProjectJournalSetup(previous);
             if (form.ShowDialog() != DialogResult.OK)
                 return;
+            ProjectJournalView.RequireSupportedLayout(current);
             if (previous == null)
                 files.Save(ProjectJournalConnection.Bind(current, files.PlanPath, form.SiteAddress, form.ProjectId,
                     form.ProfileId, form.Mapping, form.Token), replace: false);
@@ -72,12 +94,25 @@ namespace Dinext.Project.AddIn
             window.ShowDialog();
         });
 
+        public void ShowGantt(Office.IRibbonControl control) =>
+            Run(() => ApplyPrimaryView(MSP.PjViewScreen.pjGantt));
+
+        public void ShowTaskSheet(Office.IRibbonControl control) =>
+            Run(() => ApplyPrimaryView(MSP.PjViewScreen.pjTaskSheet));
+
+        internal void ApplyPrimaryView(MSP.PjViewScreen screen)
+        {
+            Start();
+            guard.ApplyPrimaryView(screen);
+        }
+
         internal ProjectJournalHost GetHost(ProjectJournalFiles files)
         {
             Start();
             RemoveClosed(null, EventArgs.Empty);
             if (!files.HasConnection)
                 throw new InvalidOperationException("Привяжите этот MPP через вкладку Dinext.");
+            ProjectJournalView.RequireSupportedLayout(Application.ActiveProject);
             if (!open.TryGetValue(files.PlanPath, out var host))
             {
                 host = new ProjectJournalHost(Application, files.Load(), files);
@@ -124,7 +159,7 @@ namespace Dinext.Project.AddIn
 
         private static bool IsLinked(MSP.Project project)
         {
-            var path = project.FullName;
+            var path = project?.FullName;
             return ProjectJournalFiles.IsMppPath(path) && new ProjectJournalFiles(path).HasConnection;
         }
 

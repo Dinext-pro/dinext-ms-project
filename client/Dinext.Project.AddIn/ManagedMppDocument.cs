@@ -16,14 +16,17 @@ namespace Dinext.Project.AddIn
     {
         private static readonly string[] PropertyNames =
             { "DinextPlanId", "DinextCheckpointScope", "DinextCheckpointId", "DinextCheckpointFingerprint" };
+        private const string CalendarCheckpointVersion = "v2";
 
         private readonly MSP.Application application;
         private readonly MSP.Project project;
         private readonly string planPath;
         private readonly PlanScope scope;
         private readonly string scopeFingerprint;
+        internal string CalendarFingerprint { get; }
         private readonly IReadOnlyDictionary<int, string> taskIds;
         private readonly ProjectEventTrace events;
+        private bool calendarVerified;
         private int? allowedTask;
         private string allowedTitle;
         private bool saving;
@@ -37,7 +40,7 @@ namespace Dinext.Project.AddIn
         }
 
         public ManagedMppDocument(MSP.Application application, string path, PlanScope scope,
-            IReadOnlyDictionary<int, string> taskIds)
+            IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null)
         {
             this.application = application;
             planPath = Path.GetFullPath(path);
@@ -57,6 +60,10 @@ namespace Dinext.Project.AddIn
             RequireActive();
             if (taskIds.Count == 0 || taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
                 throw new ArgumentException("The journal requires a one-to-one native task mapping.", nameof(taskIds));
+            CalendarFingerprint = MppCalendarFingerprint.Capture(project);
+            if (expectedCalendar != null && CalendarFingerprint != expectedCalendar)
+                throw new MppCalendarChangedException();
+            calendarVerified = expectedCalendar != null || project.Saved;
         }
 
         public bool Contains(MSP.Project candidate) =>
@@ -68,6 +75,7 @@ namespace Dinext.Project.AddIn
         public ManagedTitleDocumentState Capture()
         {
             RequireActive();
+            VerifyCalendar();
             return CaptureDraft(project, taskIds);
         }
 
@@ -128,17 +136,35 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        public PlanCheckpoint ReadCheckpoint()
+        public PlanCheckpoint ReadCheckpoint() => ReadCheckpoint(requireCalendar: false);
+
+        private PlanCheckpoint ReadCheckpoint(bool requireCalendar)
         {
             RequireActive();
             var values = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
             if (values.All(value => value == null))
+            {
+                VerifyUnsealedCalendar();
                 return null;
+            }
             if (values[0] != scope.PlanId || values[1] != scopeFingerprint ||
                 !Guid.TryParseExact(values[2], "D", out var id) || id == Guid.Empty ||
-                values[3] == null || values[3].Length != 64 || !values[3].All(Uri.IsHexDigit))
+                string.IsNullOrEmpty(values[3]))
                 throw new InvalidDataException("The saved MPP checkpoint does not belong to this managed plan.");
-            return new PlanCheckpoint(id, values[3]);
+
+            // Legacy checkpoints have just the journal fingerprint. The next authorized save also seals the calendar.
+            var parts = values[3].Split(':');
+            if (!requireCalendar && parts.Length == 1 && IsFingerprint(parts[0]))
+            {
+                VerifyUnsealedCalendar();
+                return new PlanCheckpoint(id, parts[0]);
+            }
+            if (parts.Length != 3 || parts[0] != CalendarCheckpointVersion ||
+                !IsFingerprint(parts[1]) || !IsFingerprint(parts[2]))
+                throw new InvalidDataException("The saved MPP checkpoint has an unknown format.");
+            if (parts[2] != CalendarFingerprint)
+                throw new MppCalendarChangedException();
+            return new PlanCheckpoint(id, parts[1]);
         }
 
         public static bool HasManagedProperties(string path) =>
@@ -147,11 +173,13 @@ namespace Dinext.Project.AddIn
         public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
         {
             RequireActive();
+            VerifyCalendar();
             if ((bool)Get(project, "RemoveFileProperties"))
                 throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
 
             var properties = Get(project, "CustomDocumentProperties");
-            var values = new[] { scope.PlanId, scopeFingerprint, expected.Id.ToString("D"), expected.Fingerprint };
+            var fingerprint = string.Join(":", CalendarCheckpointVersion, expected.Fingerprint, CalendarFingerprint);
+            var values = new[] { scope.PlanId, scopeFingerprint, expected.Id.ToString("D"), fingerprint };
             for (var index = 0; index < PropertyNames.Length; index++)
                 WriteProperty(properties, PropertyNames[index], values[index]);
 
@@ -165,7 +193,7 @@ namespace Dinext.Project.AddIn
             {
                 saving = false;
             }
-            var observed = ReadCheckpoint();
+            var observed = ReadCheckpoint(requireCalendar: true);
             if (observed == null || observed.Id != expected.Id || observed.Fingerprint != expected.Fingerprint)
                 throw new IOException("Project did not persist the expected MPP checkpoint.");
             if (InterruptAfterSave)
@@ -178,6 +206,61 @@ namespace Dinext.Project.AddIn
             if (!Contains(application.ActiveProject) || project.ReadOnly || !File.Exists(planPath))
                 throw new InvalidOperationException("Open the linked writable MPP in Project.");
         }
+
+        private void VerifyCalendar()
+        {
+            if (MppCalendarFingerprint.Capture(project) != CalendarFingerprint)
+                throw new MppCalendarChangedException();
+        }
+
+        private void VerifyUnsealedCalendar()
+        {
+            if (calendarVerified)
+                return;
+
+            // Opening an MPP can mark its view as dirty. Read the calendar from the saved bytes before adopting it.
+            var originalWindow = application.ActiveWindow;
+            var copy = Path.Combine(Path.GetTempPath(), $"Dinext-calendar-{Guid.NewGuid():N}.mpp");
+            var created = false;
+            try
+            {
+                using (var source = new FileStream(planPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var target = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    source.CopyTo(target);
+                    if (source.Length != target.Length)
+                        throw new IOException("MPP изменился во время проверки сохранённого календаря.");
+                }
+
+                if (!application.FileOpenEx(Name: copy, ReadOnly: true, NoAuto: true,
+                        openPool: MSP.PjPoolOpen.pjDoNotOpenPool, IgnoreReadOnlyRecommended: true, DoNotLoadFromEnterprise: true))
+                    throw new IOException("Project не открыл сохранённую редакцию MPP для проверки календаря.");
+                var saved = application.ActiveProject;
+                if (!string.Equals(saved?.FullName, copy, StringComparison.OrdinalIgnoreCase) || !saved.ReadOnly)
+                    throw new IOException("Project не открыл копию MPP в режиме чтения.");
+                if (MppCalendarFingerprint.Capture(saved) != CalendarFingerprint)
+                    throw new MppCalendarChangedException();
+                calendarVerified = true;
+            }
+            finally
+            {
+                try
+                {
+                    if (string.Equals(application.ActiveProject?.FullName, copy, StringComparison.OrdinalIgnoreCase))
+                        application.FileCloseEx(Save: MSP.PjSaveType.pjDoNotSave);
+                    originalWindow.Activate();
+                }
+                finally
+                {
+                    if (created)
+                        File.Delete(copy);
+                }
+            }
+            RequireActive();
+        }
+
+        private static bool IsFingerprint(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
 
         public bool CancelCommand(string action, int? uid, object value)
         {

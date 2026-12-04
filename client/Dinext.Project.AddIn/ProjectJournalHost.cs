@@ -19,6 +19,7 @@ namespace Dinext.Project.AddIn
         private readonly string lockPath;
         private readonly TraceScenario trace;
         private readonly WindowsManagedAuthority authority;
+        private readonly ProjectJournalFiles files;
         private FileStream ownership;
         private ManagedMppDocument document;
         private ScopedJournal journal;
@@ -38,6 +39,7 @@ namespace Dinext.Project.AddIn
             : this(application, connection, files.PlanPath, files.DatabasePath, files.LockPath,
                 new WindowsManagedAuthority(files.AuthorityPath), null)
         {
+            this.files = files;
         }
 
         public ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection, TraceScenario trace)
@@ -90,6 +92,7 @@ namespace Dinext.Project.AddIn
 
                 var opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, persisted);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
+                PinCalendarBinding();
                 session = opened;
                 workflow = onlineWorkflow;
                 return true;
@@ -208,13 +211,30 @@ namespace Dinext.Project.AddIn
             var persisted = document.ReadCheckpoint();
             if (persisted == null)
                 throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
-            session = new ManagedTitleDocumentSession(journal, restored, document, persisted);
+            var opened = new ManagedTitleDocumentSession(journal, restored, document, persisted);
+            PinCalendarBinding();
+            session = opened;
             workflow = restored;
             return true;
         }
 
+        private void PinCalendarBinding()
+        {
+            if (files == null || connection.CalendarFingerprint != null)
+                return;
+            connection.CalendarFingerprint = document.CalendarFingerprint;
+            try { files.Save(connection, replace: true); }
+            catch
+            {
+                connection.CalendarFingerprint = null;
+                throw;
+            }
+        }
+
         private void OpenLocal()
         {
+            if (trace == null)
+                ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
             if (document != null)
                 return;
             var scope = connection.Scope();
@@ -226,7 +246,7 @@ namespace Dinext.Project.AddIn
                 Directory.CreateDirectory(Path.GetDirectoryName(databasePath));
                 journal = new ScopedJournal(databasePath, scope);
                 attached = trace == null
-                    ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds)
+                    ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds, connection.CalendarFingerprint)
                     : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
                 document = attached;
                 ownership = lease;
@@ -270,8 +290,14 @@ namespace Dinext.Project.AddIn
             workflow = null;
         }
 
-        private ManagedTitleDocumentSession RequireSession() =>
-            session ?? throw new InvalidOperationException("Откройте журнал с действующим снимком.");
+        private ManagedTitleDocumentSession RequireSession()
+        {
+            if (session == null)
+                throw new InvalidOperationException("Откройте журнал с действующим снимком.");
+            if (trace == null)
+                ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
+            return session;
+        }
 
         private ManagedTitleDocumentState VerifySavedDocument()
         {

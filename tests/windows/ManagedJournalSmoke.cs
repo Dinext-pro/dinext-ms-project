@@ -38,8 +38,18 @@ internal static class ManagedJournalSmoke
             });
             attached = true;
             app.DisplayAlerts = false;
+            if ((args[0] == "managed" || args[0] == "calendar") && !app.ActiveProject.Saved)
+                Check(app.FileSave(), "unbound synthetic MPP saved before opening its diagnostic journal", proof);
             if (args[0] == "managed")
                 RunManaged(app, planPath, proof);
+            else if (args[0] == "calendar")
+            {
+                var addIn = Ready(() => FindAddIn(app));
+                Check(addIn?.Connect == true, "VSTO loaded for calendar protection", proof);
+                var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("VSTO automation service is absent.");
+                Check((string)Call(service, "Open") == "Unchanged", "calendar fixture authenticated on localhost", proof);
+                RunCalendarProtection(app, planPath, service, proof);
+            }
             else if (args[0] == "standalone")
                 RunStandalone(app, planPath, proof);
             else if (args[0].StartsWith("working-", StringComparison.Ordinal))
@@ -89,6 +99,8 @@ internal static class ManagedJournalSmoke
             var plan = app.ActiveProject;
             if (plan.Tasks.Cast<MSP.Task>().Any(row => row != null) || plan.Resources.Count != 0)
                 throw new InvalidOperationException("Project did not create a blank synthetic plan.");
+            if (!Ready(() => app.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: MSP.PjViewType.pjViewGantt)))
+                throw new InvalidOperationException("Project did not create the synthetic plan in a single Gantt pane.");
             var task = plan.Tasks.Add("Initial");
             task.Manual = true;
             if (task.UniqueID != Uid || !app.FileSaveAs(Name: path, FormatID: "MSProject.mpp"))
@@ -164,6 +176,61 @@ internal static class ManagedJournalSmoke
             "journal completed interrupted save from actual MPP on reopening", proof);
     }
 
+    private static void RunCalendarProtection(MSP.Application app, string path, object service, List<string> proof)
+    {
+        var calendar = app.ActiveProject.Calendar;
+        var date = new DateTime(2034, 6, 14);
+        var exceptionCount = calendar.Exceptions.Count;
+        var saved = ReadSavedBytes(path);
+        Call(service, "Rename", Uid, "Accepted");
+        var applied = (string)Call(service, "States");
+        Check(Task(app).Name == "Accepted" && applied == "Applied",
+            "valid title is pending before the native calendar change", proof);
+
+        var holiday = calendar.Exceptions.Add(MSP.PjExceptionType.pjDaily, Start: date, Finish: date,
+            Occurrences: 1, Name: "Calendar guard probe");
+        Check(calendar.Exceptions.Count == exceptionCount + 1, "Project accepted an exception in memory", proof);
+        Reject("project_calendar_changed", () => Call(service, "Save"));
+        Reject("project_calendar_changed", () => Call(service, "Freeze"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && (string)Call(service, "States") == applied,
+            "an exception could not be persisted or queued with a valid title", proof);
+        holiday.Delete();
+
+        var friday = calendar.WeekDays[MSP.PjWeekday.pjFriday];
+        var firstShift = friday.Shift1;
+        var finish = firstShift.Finish;
+        firstShift.Finish = new DateTime(1899, 12, 30, 11, 30, 0);
+        Check(!Equals(firstShift.Finish, finish), "Project changed the working shift in memory", proof);
+        Reject("project_calendar_changed", () => Call(service, "Save"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && (string)Call(service, "States") == applied,
+            "a changed work shift could not be persisted with a valid title", proof);
+        firstShift.Finish = finish;
+
+        var hoursPerDay = app.ActiveProject.HoursPerDay;
+        app.ActiveProject.HoursPerDay = hoursPerDay + 1;
+        Reject("project_calendar_changed", () => Call(service, "Save"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && (string)Call(service, "States") == applied,
+            "a changed duration conversion could not be persisted with a valid title", proof);
+        app.ActiveProject.HoursPerDay = hoursPerDay;
+
+        Call(service, "Save");
+        Check(!ReadSavedBytes(path).SequenceEqual(saved), "valid title saved once the calendar matched", proof);
+        Check(app.FileCloseEx(Save: Discard), "closed the calendar fixture", proof);
+        Call(service, "DetachClosedDocument");
+
+        // The diagnostic host is detached while simulating edits outside the managed journal.
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true), "opened the fixture outside its journal", proof);
+        app.ActiveProject.Calendar.Exceptions.Add(MSP.PjExceptionType.pjDaily, Start: date, Finish: date,
+            Occurrences: 1, Name: "Outside calendar change");
+        Check(app.FileSave() && app.FileCloseEx(Save: Discard) &&
+            app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            app.ActiveProject.Calendar.Exceptions.Count == exceptionCount + 1,
+            "external calendar change survived reopening on the same MPP path", proof);
+        saved = ReadSavedBytes(path);
+        Reject("project_calendar_changed", () => Call(service, "Open"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved), "journal rejected the changed calendar without rewriting the MPP", proof);
+    }
+
     private static void RunWorking(MSP.Application app, string path, string mode, List<string> proof)
     {
         var addIn = Ready(() => FindAddIn(app));
@@ -190,6 +257,18 @@ internal static class ManagedJournalSmoke
 
         Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
             "no process token supplied at cold start", proof);
+        if (mode == "working-offline" && config.TryGetValue("LegacyBoundary", out var legacy) && legacy is true)
+        {
+            Call(service, "ShowGantt");
+            var date = new DateTime(2034, 6, 14);
+            app.ActiveProject.Calendar.Exceptions.Add(MSP.PjExceptionType.pjDaily, Start: date, Finish: date,
+                Occurrences: 1, Name: "Unsaved legacy calendar probe");
+            Reject("project_calendar_changed", () => Call(service, "OpenOffline"));
+            Check(app.FileCloseEx(Save: Discard) &&
+                app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true),
+                "legacy journal rejected the dirty MPP before pinning, then reopened the saved edition", proof);
+            Call(service, "ShowGantt");
+        }
         var expected = mode == "working-offline" ? "Initial" : "Offline";
         TryNative(() => { Task(app).Name = "Forbidden"; });
         Check(Task(app).Name == expected, "working gate protected linked MPP before journal opened", proof);

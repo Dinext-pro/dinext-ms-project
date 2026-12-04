@@ -14,7 +14,9 @@ namespace Dinext.Project.AddIn
         private readonly TraceScenario scenario;
         private readonly Func<MSP.Project, bool> matchesProject;
         private readonly Func<MSP.Project, string, int?, object, bool> cancelCommand;
+        private readonly bool guardViews;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private (string Path, MSP.PjViewScreen Screen)? allowedPrimaryView;
 
         public ProjectEventTrace(MSP.Application application, TraceScenario scenario,
             Func<MSP.Project, bool> matchesProject = null, Func<string, int?, object, bool> cancelCommand = null)
@@ -27,18 +29,20 @@ namespace Dinext.Project.AddIn
 
         public ProjectEventTrace(MSP.Application application, Func<MSP.Project, bool> matchesProject,
             Func<MSP.Project, string, int?, object, bool> cancelCommand)
-            : this(application, null, matchesProject, cancelCommand)
+            : this(application, null, matchesProject, cancelCommand, guardViews: true)
         {
         }
 
         private ProjectEventTrace(MSP.Application application, TraceScenario scenario,
-            Func<MSP.Project, bool> matchesProject, Func<MSP.Project, string, int?, object, bool> cancelCommand)
+            Func<MSP.Project, bool> matchesProject, Func<MSP.Project, string, int?, object, bool> cancelCommand,
+            bool guardViews = false)
         {
             this.application = application;
             events = application;
             this.scenario = scenario;
             this.matchesProject = matchesProject;
             this.cancelCommand = cancelCommand;
+            this.guardViews = guardViews;
             if (scenario != null)
                 Directory.CreateDirectory(Path.GetDirectoryName(scenario.TracePath));
             Record("AddIn.Startup");
@@ -59,6 +63,8 @@ namespace Dinext.Project.AddIn
             application.ProjectAfterSave += AfterSave;
             application.NewProject += OnProjectOpened;
             events.WindowActivate += OnWindowActivate;
+            if (guardViews)
+                events.WindowBeforeViewChange += BeforeViewChange;
         }
 
         public void Dispose()
@@ -80,6 +86,8 @@ namespace Dinext.Project.AddIn
             application.ProjectAfterSave -= AfterSave;
             application.NewProject -= OnProjectOpened;
             events.WindowActivate -= OnWindowActivate;
+            if (guardViews)
+                events.WindowBeforeViewChange -= BeforeViewChange;
             Record("AddIn.Shutdown");
         }
 
@@ -233,6 +241,67 @@ namespace Dinext.Project.AddIn
 
         private void BeforeClose(MSP.Project project, MSP.EventInfo info) =>
             Before(project, "Project.Close", info);
+
+        internal void ApplyPrimaryView(MSP.PjViewScreen screen)
+        {
+            var view = screen switch
+            {
+                MSP.PjViewScreen.pjGantt => MSP.PjViewType.pjViewGantt,
+                MSP.PjViewScreen.pjTaskSheet => MSP.PjViewType.pjViewTaskSheet,
+                _ => throw new ArgumentOutOfRangeException(nameof(screen)),
+            };
+            if (allowedPrimaryView.HasValue)
+                throw new InvalidOperationException("Дождитесь смены представления.");
+            var path = application.ActiveProject?.FullName;
+            if (string.IsNullOrEmpty(path))
+                throw new InvalidOperationException("Откройте проект в Microsoft Project.");
+
+            allowedPrimaryView = (path, screen);
+            try
+            {
+                application.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: view);
+            }
+            finally
+            {
+                allowedPrimaryView = null;
+            }
+
+            if (!string.Equals(application.ActiveProject?.FullName, path, StringComparison.OrdinalIgnoreCase) ||
+                !ProjectJournalView.IsSinglePane(application.ActiveWindow, screen))
+                throw new InvalidOperationException("Не удалось открыть выбранное представление в одной панели.");
+        }
+
+        private void BeforeViewChange(MSP.Window window, MSP.View priorView, MSP.View nextView,
+            bool projectHasViewWindow, MSP.EventInfo info)
+        {
+            // With no prior project view, Project may be opening or activating a window.
+            if (window == null || priorView == null || nextView == null)
+                return;
+            var project = Read(() => ViewProject(window));
+            if (project == null || !Read(() => matchesProject(project)))
+                return;
+
+            // Project can report the same view for a primary view change and a new lower pane.
+            var allowed = allowedPrimaryView;
+            if (allowed.HasValue && Read(() => string.Equals(project.FullName, allowed.Value.Path,
+                    StringComparison.OrdinalIgnoreCase) && ProjectJournalView.IsSupported(nextView, allowed.Value.Screen)))
+                return;
+
+            info.Cancel = true;
+            Read(() => application.StatusBar = "Выберите «Диаграмма Ганта» или «Лист задач» на вкладке Dinext.");
+        }
+
+        private static MSP.Project ViewProject(MSP.Window window)
+        {
+            // Project 2019 supplies a separate COM wrapper for the event window.
+            return window.Parent switch
+            {
+                MSP.Project owner => owner,
+                MSP.Windows2 windows => windows.Parent as MSP.Project,
+                MSP.Windows windows => windows.Parent as MSP.Project,
+                _ => null,
+            };
+        }
 
         private void AfterSave() => RecordForPlan(SingleActivePlan(), "Project.AfterSave");
 

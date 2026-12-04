@@ -173,6 +173,7 @@ namespace Dinext.Project.AddIn
             JournalException journal when journal.Code == "snapshot_expired" => "Срок действия снимка истёк. Получите новый снимок Dinext.",
             JournalException journal when journal.Code == "snapshot_invalidated" => "Снимок отозван. Получите новый снимок Dinext.",
             JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права менять название этой задачи.",
+            MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
             ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
             HttpRequestException _ => "Связь с Dinext недоступна.",
             TaskCanceledException _ => "Dinext не ответил вовремя.",
