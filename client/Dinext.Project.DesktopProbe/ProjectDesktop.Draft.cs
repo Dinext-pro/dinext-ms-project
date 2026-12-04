@@ -78,7 +78,24 @@ internal sealed partial class ProjectDesktop
         var fields = tasks.Select(task => new DraftTaskFields(Number(task, "UniqueID"),
             GetNullable(task, "StartText") as string, GetNullable(task, "FinishText") as string,
             GetNullable(task, "DurationText") as string)).ToArray();
+        var draftTasks = model.Tasks.Select((task, index) =>
+            NormalizeDraftPlaceholder(task, fields[index], tasks[index])).ToArray();
+        model = model with { Tasks = draftTasks };
         return new DraftReadback(title, calendarName, model, fields, Date(project, "ProjectStart"),
             Date(project, "ProjectFinish"), (bool)Get(project, "ScheduleFromStart"));
+    }
+
+    private static DesktopTask NormalizeDraftPlaceholder(DesktopTask task, DraftTaskFields fields, object nativeTask)
+    {
+        // Project supplies legacy dates and duration even for an empty manual placeholder.
+        if (task.Manual && fields is { StartText: "", FinishText: "", DurationText: "" } &&
+            GetNullable(nativeTask, "Placeholder") is true &&
+            GetNullable(nativeTask, "IsStartValid") is false &&
+            GetNullable(nativeTask, "IsFinishValid") is false &&
+            GetNullable(nativeTask, "IsDurationValid") is false)
+        {
+            return task with { Schedule = task.Schedule with { Start = null, Finish = null, DurationMinutes = null } };
+        }
+        return task;
     }
 }
