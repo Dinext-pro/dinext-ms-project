@@ -7,4 +7,6 @@ app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
 
-fixtures = [{"dt": "Role", "filters": [["name", "in", ["MS Project Profile Editor", "MS Project Profile Publisher"]]]}]
+fixtures = [{"dt": "Role", "filters": [["name", "in", [
+    "MS Project Contractor Exporter", "MS Project Profile Editor", "MS Project Profile Publisher",
+]]]}]

@@ -102,6 +102,12 @@ python tools/verify_desktop_matrix.py pair-*.json
 
 Передайте номер редакции и версию штатных задач в `api.mpp_export.start_schedule_export`. Сохраните полученный `manifest` в UTF-8 и проверьте его SHA-256 по ответу сервера. Для записи запустите `Dinext.Project.DesktopProbe.exe export-schedule 2019 frozen-schedule.json plan.mpp export-report.json`. Выдача проходит после повторного открытия, пересчёта и сверки. Отчёт содержит идентификатор редакции и хеши манифеста и MPP.
 
+Для выдачи черновика подрядчику передайте те же параметры редакции и `confirmed_draft: true` в `api.mpp_export.start_contractor_schedule_export`. Пользователю нужны явно назначенная роль `MS Project Contractor Exporter` и штатные права на чтение и экспорт задач. Выберите опубликованный профиль `contractor-export` с пустыми сопоставлениями и правилами. Сервер заменяет названия и идентификаторы нейтральными метками и сохраняет поддерживаемое расписание. Проверьте `manifestSha256` и передайте манифест в UTF-8 в команду ниже. Инструмент выдаёт MPP и отчёт после повторного открытия и проверки расписания и закрытых полей.
+
+```powershell
+Dinext.Project.DesktopProbe.exe export-contractor 2019 frozen-contractor.json contractor.mpp contractor-report.json
+```
+
 Совместимость Project, защита ввода в VSTO и прикладные сценарии ведутся в центральном [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
 
 ### Правила разработки Dinext

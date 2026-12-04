@@ -20,6 +20,7 @@ internal static class ScheduledMpp
 {
     public const int SchemaVersion = 1;
     public const string Kind = "schedule";
+    public const string ContractorKind = "contractor-schedule";
 
     private static readonly JsonSerializerOptions ManifestJson = new()
     {
@@ -28,7 +29,7 @@ internal static class ScheduledMpp
         TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { RequireKnownFields } },
     };
 
-    public static ScheduledMppManifest Parse(ReadOnlyMemory<byte> json)
+    public static ScheduledMppManifest Parse(ReadOnlyMemory<byte> json, string expectedKind = Kind)
     {
         ScheduledMppManifest? manifest;
         try
@@ -41,11 +42,55 @@ internal static class ScheduledMpp
         {
             throw new InvalidDataException("The schedule manifest contains malformed or unsupported fields.", error);
         }
-        if (manifest is not { SchemaVersion: SchemaVersion, Kind: Kind, Snapshot: not null } || manifest.RevisionId == Guid.Empty)
-            throw new InvalidDataException("Expected a version 1 schedule manifest with a frozen revision ID.");
+        if (expectedKind is not (Kind or ContractorKind) ||
+            manifest is not { SchemaVersion: SchemaVersion, Snapshot: not null } ||
+            manifest.Kind != expectedKind || manifest.RevisionId == Guid.Empty)
+        {
+            throw new InvalidDataException("Expected the selected version 1 schedule manifest with a frozen revision ID.");
+        }
 
         CheckSnapshot(manifest.Snapshot);
+        if (expectedKind == ContractorKind)
+            CheckContractorLabels(manifest.Snapshot);
         return manifest;
+    }
+
+    private static void CheckContractorLabels(MppSourceSnapshot snapshot)
+    {
+        var model = snapshot.Model;
+        if (snapshot.Title != "Contractor schedule (draft)" || snapshot.ProjectCalendar != "Calendar 1" ||
+            !HasLabels(model.Weekdays.Select(day => day.Calendar).Distinct(StringComparer.Ordinal), "Calendar") ||
+            !HasLabels(model.Resources.Select(resource => resource.Name), "Resource") ||
+            !HasLabels(model.Exceptions.Select(exception => exception.Name), "Exception"))
+        {
+            throw new InvalidDataException("The contractor schedule contains a document, calendar or resource label outside its projection.");
+        }
+
+        var tasks = model.Tasks.ToDictionary(task => task.UniqueId);
+        var siblingCounts = new Dictionary<int, int>();
+        var wbs = new Dictionary<int, string>();
+        var row = 0;
+        foreach (var position in snapshot.Positions.OrderBy(position => position.RowId))
+        {
+            var parent = position.ParentUniqueId ?? 0;
+            var sibling = siblingCounts.GetValueOrDefault(parent) + 1;
+            siblingCounts[parent] = sibling;
+            var sequence = FormattableString.Invariant($"{sibling}");
+            var code = parent == 0 ? sequence : wbs[parent] + "." + sequence;
+            wbs.Add(position.TaskUniqueId, code);
+            var task = tasks[position.TaskUniqueId];
+            if (task.Name != Label("Task", ++row) || task.Wbs != code)
+                throw new InvalidDataException("The contractor schedule contains a task label or outline code outside its projection.");
+        }
+
+        static bool HasLabels(IEnumerable<string> labels, string prefix)
+        {
+            var values = labels.ToArray();
+            return values.ToHashSet(StringComparer.Ordinal)
+                .SetEquals(Enumerable.Range(1, values.Length).Select(index => Label(prefix, index)));
+        }
+
+        static string Label(string prefix, int index) => FormattableString.Invariant($"{prefix} {index}");
     }
 
     public static void AssertPreserved(MppSourceSnapshot expected, MppSourceSnapshot observed, bool beforeCalculation,

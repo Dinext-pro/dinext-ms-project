@@ -1,7 +1,8 @@
-"""Freeze an internal MPP export at a specific Dinext revision."""
+"""Freeze a native MPP export at a specific Dinext revision."""
 
 import hashlib
 import json
+from typing import TypedDict
 from uuid import uuid4
 
 import frappe
@@ -11,14 +12,39 @@ from dinext_msproject import exchange, profile_service
 from dinext_msproject.api import mpp
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.frappe_store import FrappeExchangeStore
-from dinext_msproject.mpp_export import draft_manifest, schedule_manifest
+from dinext_msproject.mpp_export import (
+    CONTRACTOR_PROJECTION_VERSION,
+    contractor_schedule_manifest,
+    draft_manifest,
+    schedule_manifest,
+)
 
 _EXPORT = "MS Project Export Snapshot"
+_CONTRACTOR_EXPORTER = "MS Project Contractor Exporter"
 _POLICY_FIELDS = ("profileId", "profileVersion", "templateVersion", "profileHash", "rulesVersion")
 _SCHEDULE_FIELDS = (
     "parent_task", "is_group", "is_milestone", "exp_start_date", "exp_end_date", "expected_time",
     "act_start_date", "act_end_date", "actual_time", "progress", "duration", "start", "type", "is_template",
 )
+
+
+class _ExportPolicy(TypedDict):
+    profileId: str
+    profileVersion: int
+    templateVersion: int
+    profileHash: str
+    rulesVersion: str
+
+
+class _ExportResult(TypedDict):
+    sourceRevision: str
+    policy: _ExportPolicy
+    manifest: str
+    manifestSha256: str
+
+
+class _ScheduleExportResult(_ExportResult):
+    scheduleRevisionId: str
 
 
 @frappe.whitelist(methods=["POST"])
@@ -50,15 +76,39 @@ def start_draft_export(
 @frappe.whitelist(methods=["POST"])
 def start_schedule_export(
     project_id: str, request_id: str, schedule_revision_id: str, source_revision: str, profile_id: str | None = None,
-):
+) -> _ScheduleExportResult | dict[str, str]:
+    return _start_schedule_export(project_id, request_id, schedule_revision_id, source_revision, profile_id)
+
+
+@frappe.whitelist(methods=["POST"])
+def start_contractor_schedule_export(
+    project_id: str, request_id: str, schedule_revision_id: str, source_revision: str,
+    confirmed_draft: bool = False, profile_id: str | None = None,
+) -> _ScheduleExportResult | dict[str, str]:
+    """Freeze a sanitized contractor copy of a confirmed draft schedule revision."""
+    return _start_schedule_export(project_id, request_id, schedule_revision_id, source_revision, profile_id,
+                                  contractor=True, confirmed_draft=confirmed_draft)
+
+
+def _start_schedule_export(
+    project_id: str, request_id: str, schedule_revision_id: str, source_revision: str, profile_id: str | None,
+    *, contractor: bool = False, confirmed_draft: bool = False,
+) -> _ScheduleExportResult | dict[str, str]:
     savepoint = "dinext_msp_schedule_export"
     frappe.db.savepoint(savepoint)
     try:
         store = _authorized_store(project_id)
+        if contractor:
+            _require_contractor_export(store.actor)
+            if confirmed_draft is not True:
+                raise exchange.ExchangeError("draft_confirmation_required", 422)
         request_id = exchange._uuid(request_id)
         schedule_revision_id = exchange._uuid(schedule_revision_id)
-        profile = profile_service.resolve(project_id, "internal-export", profile_id, lock=True)
+        purpose = "contractor-export" if contractor else "internal-export"
+        profile = profile_service.resolve(project_id, purpose, profile_id, lock=True)
         if profile["profile"]["mappings"] or profile["profile"].get("rules"):
+            raise exchange.ExchangeError("unsupported_schedule_profile", 422)
+        if contractor and profile["profile"]["template"] != {"id": purpose, "version": 1}:
             raise exchange.ExchangeError("unsupported_schedule_profile", 422)
         policy = {key: profile[key] for key in _POLICY_FIELDS}
         with store.write_scope(project_id):
@@ -68,12 +118,24 @@ def start_schedule_export(
             if schedule["sourceRevision"] != source_revision:
                 raise exchange.ExchangeError("stale_revision", 409)
             inputs = {**policy, "scheduleRevisionId": schedule_revision_id, "scheduleHash": schedule["scheduleHash"]}
+            if contractor:
+                inputs.update(purpose=purpose, contractorProjectionVersion=CONTRACTOR_PROJECTION_VERSION)
+            build_manifest = contractor_schedule_manifest if contractor else schedule_manifest
             manifest = _freeze(store, project_id, request_id, source_revision, inputs,
-                               lambda edition: schedule_manifest(edition, schedule["recalculated"]))
+                               lambda edition: build_manifest(edition, schedule["recalculated"]))
         return {**_result(source_revision, policy, manifest), "scheduleRevisionId": schedule_revision_id}
     except exchange.ExchangeError as error:
         frappe.db.rollback(save_point=savepoint)
         return _error(error)
+
+
+def _require_contractor_export(actor: str) -> None:
+    # Frappe reports every role for Administrator. External issue requires a
+    # persisted assignment, and a role revocation must also block frozen retries.
+    if not frappe.db.exists("Role", {"name": _CONTRACTOR_EXPORTER, "disabled": 0}) or not frappe.db.exists(
+        "Has Role", {"parenttype": "User", "parentfield": "roles", "parent": actor, "role": _CONTRACTOR_EXPORTER},
+    ):
+        raise exchange.ExchangeError("forbidden", 403)
 
 
 def _authorized_store(project_id: str) -> FrappeExchangeStore:

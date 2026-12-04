@@ -25,6 +25,9 @@ internal sealed partial class ProjectDesktop
         Confirm(CallNamed(_application, "OptionsSchedule", [false, false, false, false, false, false, true, false],
             ["StartOnCurrentDate", "AutoLink", "AutoSplit", "AutoTrack", "NewTasksEstimated", "SetDefaults", "HonorConstraints", "ScheduleMessages"]),
             "Set schedule options");
+        if (manifest.Kind == ScheduledMpp.ContractorKind)
+            Confirm(CallNamed(_application, "OptionsGeneralEx", ["0", "0", false],
+                ["StandardRate", "OvertimeRate", "SetDefaults"]), "Clear pay rate defaults in the contractor document");
 
         var tasks = CreateScheduleTasks(project, snapshot);
         foreach (var link in snapshot.Model.Dependencies)
@@ -43,6 +46,12 @@ internal sealed partial class ProjectDesktop
             Confirm(CallNamed(_application, "ProjectSummaryInfo", [projectStart], ["Start"]), "Set the configured project start");
         Recalculate();
         ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: false, "before saving");
+        if (manifest.Kind == ScheduledMpp.ContractorKind)
+        {
+            var customProperties = Get(project, "CustomDocumentProperties");
+            foreach (var property in CollectionItems(customProperties).Reverse().ToArray())
+                Call(property, "Delete");
+        }
         SaveNative(path);
         Close();
 
@@ -62,6 +71,8 @@ internal sealed partial class ProjectDesktop
                 ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: true, "on reopening");
                 Recalculate();
                 ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: false, "after recalculation");
+                if (manifest.Kind == ScheduledMpp.ContractorKind)
+                    VerifyContractorFields(project);
                 return format;
             }
             finally

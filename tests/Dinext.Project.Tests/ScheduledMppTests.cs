@@ -31,6 +31,42 @@ public sealed class ScheduledMppTests
     }
 
     [Fact]
+    public void ContractorExportRequiresItsOwnManifestKind()
+    {
+        const string kind = "contractor-schedule";
+        var snapshot = Snapshot();
+        var model = snapshot.Model;
+        var envelope = Envelope(snapshot with
+        {
+            Title = "Contractor schedule (draft)",
+            ProjectCalendar = "Calendar 1",
+            Model = model with
+            {
+                Tasks = model.Tasks.Select((task, index) => task with { Name = $"Task {index + 1}" }).ToArray(),
+                Resources = [model.Resources[0] with { Name = "Resource 1", BaseCalendar = "Calendar 1" }],
+                Weekdays = model.Weekdays.Select(day => day with { Calendar = "Calendar 1" }).ToArray(),
+            },
+        });
+        Assert.Throws<InvalidDataException>(() =>
+            ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
+
+        envelope["kind"] = kind;
+        var external = JsonSerializer.SerializeToUtf8Bytes(envelope, Json);
+        Assert.Throws<InvalidDataException>(() => ScheduledMpp.Parse(external));
+        Assert.Equal(Revision, ScheduledMpp.Parse(external, kind).RevisionId);
+
+        var task = envelope["snapshot"]!["model"]!["tasks"]![0]!;
+        task["name"] = "Internal worksite";
+        var rejected = Assert.Throws<InvalidDataException>(() =>
+            ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
+        Assert.DoesNotContain("Internal worksite", rejected.Message, StringComparison.Ordinal);
+        task["name"] = "Task 1";
+        task["wbs"] = "CUSTOM-ID";
+        Assert.Throws<InvalidDataException>(() =>
+            ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
+    }
+
+    [Fact]
     public void RejectsDraftsUnknownMetadataAndMissingNestedScheduleValues()
     {
         var draft = Envelope(Snapshot());

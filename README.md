@@ -104,11 +104,14 @@ Dinext.Project.DesktopProbe.exe verify-f14 2019 f14.mpp f14-writer.json f14-read
 Dinext.Project.DesktopProbe.exe extract 2019 f14.mpp f14-preview.json
 Dinext.Project.DesktopProbe.exe write-draft 2019 frozen-draft.json draft.mpp draft-report.json
 Dinext.Project.DesktopProbe.exe export-schedule 2019 frozen-schedule.json plan.mpp export-report.json
+Dinext.Project.DesktopProbe.exe export-contractor 2019 frozen-contractor.json contractor.mpp contractor-report.json
 ```
 
 `extract` produces the review input for `api.mpp.preview_import`. The server binds confirmation to the source hash, current permissions and the published profile. For flat unscheduled tasks, any dates supplied by the site require `accept_default_dates`. To import a supported hierarchy and day-level schedule into native tasks, pass `schedule_projection: true` to both preview and commit. The revision retains the minute-resolution source schedule and reports the limits of the native Task projection.
 
 `api.mpp_export.start_schedule_export` accepts the project, request ID, schedule revision ID, source revision, and optional internal export profile. Save the returned `manifest` as UTF-8 and check it against `manifestSha256`. The native writer builds a fresh plan, reopens it read-only, recalculates, and checks the schedule before it moves the MPP to the requested path. Its report identifies the frozen revision and hashes the manifest and the resulting MPP. If a Desk edit supersedes the revision, the export API rejects it. `api.mpp_export.start_draft_export` freezes task names for the separate unscheduled draft route.
+
+For a contractor draft, call `api.mpp_export.start_contractor_schedule_export` with the same revision parameters and `confirmed_draft: true`. The caller needs the explicitly assigned `MS Project Contractor Exporter` role and native Task read and export permissions. Use a published `contractor-export` profile with empty mappings and rules. The server replaces names and identifiers with release-local labels while preserving the supported schedule. Check `manifestSha256` and pass the UTF-8 manifest to `export-contractor`. The writer checks the reopened schedule and restricted fields before it publishes either file.
 
 Build `client/Dinext.Project.AddIn` with the Office/SharePoint Visual Studio tools, .NET Framework 4.8 targeting references and a development signing certificate. The diagnostic add-in reads `DINEXT_PROJECT_TRACE_CONFIG` from the test process. Run [Run-VstoTrace.ps1](tests/windows/Run-VstoTrace.ps1) with a signed local manifest, the native trace driver built from [InteropTraceSmoke.cs](tests/windows/InteropTraceSmoke.cs) and a synthetic plan. The script creates a temporary user registration and removes it after the run.
 

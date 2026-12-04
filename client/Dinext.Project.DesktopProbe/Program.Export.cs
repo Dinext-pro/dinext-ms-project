@@ -6,7 +6,7 @@ namespace Dinext.Project.DesktopProbe;
 internal static partial class Program
 {
     [SupportedOSPlatform("windows")]
-    private static int WriteSchedule(string manifestPath, string output, string result, int edition)
+    private static int WriteSchedule(string manifestPath, string output, string result, int edition, string kind)
     {
         if (!Path.GetExtension(manifestPath).Equals(".json", StringComparison.OrdinalIgnoreCase) ||
             !Path.GetExtension(output).Equals(".mpp", StringComparison.OrdinalIgnoreCase) ||
@@ -20,17 +20,21 @@ internal static partial class Program
         ScheduledMppManifest manifest;
         try
         {
-            manifest = ScheduledMpp.Parse(bytes);
+            manifest = ScheduledMpp.Parse(bytes, kind);
         }
         catch (InvalidDataException error)
         {
-            Save(result, new { ScheduledMpp.SchemaVersion, ScheduledMpp.Kind, ManifestSha256 = manifestSha256,
+            Save(result, new { ScheduledMpp.SchemaVersion, Kind = kind, ManifestSha256 = manifestSha256,
                 Passed = false, Failure = error.Message });
             Console.Error.WriteLine(error.Message);
             return 3;
         }
 
-        var scratch = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(output)!, $".dinext-schedule-{Guid.NewGuid():N}"));
+        var contractor = kind == ScheduledMpp.ContractorKind;
+        var stagingRoot = contractor
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Dinext", "Project")
+            : Path.GetDirectoryName(output)!;
+        var scratch = Directory.CreateDirectory(Path.Combine(stagingRoot, $".dinext-schedule-{Guid.NewGuid():N}"));
         try
         {
             var staged = Path.Combine(scratch.FullName, "schedule.mpp");
@@ -47,7 +51,7 @@ internal static partial class Program
                 var mismatch = error as ScheduledMppMismatch;
                 var failure = error is InvalidDataException or ScheduledMppMismatch
                     ? error.Message : "Project did not write or verify the schedule.";
-                Save(result, new { ScheduledMpp.SchemaVersion, ScheduledMpp.Kind, manifest.RevisionId,
+                Save(result, new { ScheduledMpp.SchemaVersion, manifest.Kind, manifest.RevisionId,
                     ManifestSha256 = manifestSha256, Writer = writer, Passed = false, Failure = failure,
                     HResult = ProjectDesktop.ErrorCode(error), ComparisonPhase = mismatch?.ComparisonPhase,
                     DifferenceFields = mismatch?.Fields, ProjectStartOffsetMinutes = mismatch?.ProjectStartOffsetMinutes,
@@ -58,13 +62,14 @@ internal static partial class Program
 
             var artifactSha256 = Digest(staged);
             var stagedReport = Path.Combine(scratch.FullName, "schedule-report.json");
-            Save(stagedReport, new { ScheduledMpp.SchemaVersion, ScheduledMpp.Kind, manifest.RevisionId,
+            Save(stagedReport, new { ScheduledMpp.SchemaVersion, manifest.Kind, manifest.RevisionId,
                 ManifestSha256 = manifestSha256, ArtifactSha256 = artifactSha256, Writer = writer,
-                Passed = true, VerifiedReadOnly = true, NativeFormat = nativeFormat });
-            File.Move(staged, output);
+                Passed = true, VerifiedReadOnly = true, ContractorFieldsVerified = contractor,
+                NativeFormat = nativeFormat });
+            PublishVerified(staged, output);
             try
             {
-                File.Move(stagedReport, result);
+                PublishVerified(stagedReport, result);
             }
             catch
             {
@@ -77,6 +82,20 @@ internal static partial class Program
         finally
         {
             scratch.Delete(recursive: true);
+        }
+    }
+
+    private static void PublishVerified(string source, string destination)
+    {
+        var pending = Path.Combine(Path.GetDirectoryName(destination)!, $".dinext-verified-{Guid.NewGuid():N}");
+        try
+        {
+            File.Copy(source, pending);
+            File.Move(pending, destination);
+        }
+        finally
+        {
+            File.Delete(pending);
         }
     }
 }
