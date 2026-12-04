@@ -42,15 +42,28 @@ public sealed partial class ScopedJournal
 
     internal bool IsForScope(PlanScope scope) => _scope == scope.Key;
 
+    public bool IsInitialized
+    {
+        get
+        {
+            using var connection = Open();
+            using var command = Command(connection, null, "SELECT 1 FROM plans WHERE scope = $scope");
+            return command.ExecuteScalar() is not null;
+        }
+    }
+
     public void Initialize(PlanCheckpoint checkpoint) => Write((connection, transaction) =>
     {
-        Execute(connection, transaction, """
-            INSERT INTO plans (scope, checkpoint) VALUES ($scope, $checkpoint) ON CONFLICT(scope) DO NOTHING
-            """, ("$checkpoint", Pack(checkpoint)));
+        InsertPlanIfMissing(connection, transaction, checkpoint);
         if (!ReadPlan(connection, transaction).Checkpoint.Matches(checkpoint))
             throw new JournalException("checkpoint_mismatch");
         return true;
     });
+
+    private bool InsertPlanIfMissing(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint) =>
+        Execute(connection, transaction, """
+            INSERT INTO plans (scope, checkpoint) VALUES ($scope, $checkpoint) ON CONFLICT(scope) DO NOTHING
+            """, ("$checkpoint", Pack(checkpoint))) == 1;
 
     public void StoreSnapshot(OfflineSnapshot snapshot)
     {
@@ -257,8 +270,15 @@ public sealed partial class ScopedJournal
     });
 
     // The caller must hold the managed file open exclusively and read the checkpoint from disk.
-    public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => Write((connection, transaction) =>
+    public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => Recover(persistedCheckpoint, initializeIfMissing: false);
+
+    internal RecoveryResult InitializeOrRecover(PlanCheckpoint persistedCheckpoint) => Recover(persistedCheckpoint, initializeIfMissing: true);
+
+    private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing) => Write((connection, transaction) =>
     {
+        if (initializeIfMissing && InsertPlanIfMissing(connection, transaction, persistedCheckpoint))
+            return RecoveryResult.Unchanged;
+
         var plan = ReadPlan(connection, transaction);
         if (plan.Pending is { } pending && pending.Matches(persistedCheckpoint))
         {

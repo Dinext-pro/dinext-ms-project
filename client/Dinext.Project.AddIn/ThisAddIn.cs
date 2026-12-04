@@ -12,6 +12,7 @@ namespace Dinext.Project.AddIn
     {
         private MSP.Application application;
         private ProjectEventTrace trace;
+        private ManagedJournalAutomation journalProbe;
 
         public ThisAddIn(Factory factory, IServiceProvider serviceProvider)
             : base(factory, serviceProvider, "AddIn", "ThisAddIn")
@@ -35,6 +36,20 @@ namespace Dinext.Project.AddIn
         {
         }
 
+        protected override object RequestComAddInAutomationService()
+        {
+            if (journalProbe != null)
+                return journalProbe;
+            var configurationPath = Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG");
+            var token = Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN");
+            if (string.IsNullOrWhiteSpace(configurationPath) || string.IsNullOrWhiteSpace(token))
+                return base.RequestComAddInAutomationService();
+
+            journalProbe = new ManagedJournalAutomation(application, configurationPath, token);
+            Environment.SetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN", null);
+            return journalProbe;
+        }
+
         private void StartTrace(object sender, EventArgs args)
         {
             var configurationPath = Environment.GetEnvironmentVariable("DINEXT_PROJECT_TRACE_CONFIG");
@@ -49,6 +64,8 @@ namespace Dinext.Project.AddIn
 
         private void StopTrace(object sender, EventArgs args)
         {
+            journalProbe?.Shutdown();
+            journalProbe = null;
             trace?.Dispose();
             trace = null;
         }

@@ -12,13 +12,18 @@ namespace Dinext.Project.AddIn
         private readonly MSP.Application application;
         private readonly MSP._EProjectApp2_Event events;
         private readonly TraceScenario scenario;
+        private readonly Func<MSP.Project, bool> matchesProject;
+        private readonly Func<string, int?, object, bool> cancelCommand;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
 
-        public ProjectEventTrace(MSP.Application application, TraceScenario scenario)
+        public ProjectEventTrace(MSP.Application application, TraceScenario scenario,
+            Func<MSP.Project, bool> matchesProject = null, Func<string, int?, object, bool> cancelCommand = null)
         {
             this.application = application;
             events = application;
             this.scenario = scenario;
+            this.matchesProject = matchesProject ?? (project => scenario.MatchesPlan(Read(() => project.FullName)));
+            this.cancelCommand = cancelCommand ?? ((action, uid, value) => scenario.ShouldCancel(scenario.PlanPath, action, value));
             Directory.CreateDirectory(Path.GetDirectoryName(scenario.TracePath));
             Record("AddIn.Startup");
             application.ProjectBeforeTaskChange2 += BeforeTaskChange;
@@ -87,13 +92,13 @@ namespace Dinext.Project.AddIn
         {
             foreach (MSP.Project project in application.Projects)
             {
-                if (project != null && scenario.MatchesPlan(Read(() => project.FullName)))
+                if (project != null && matchesProject(project))
                     return SameComIdentity(entity, findByUid(project)) ? project : null;
             }
             return null;
         });
 
-        private static bool SameComIdentity(object entity, object candidate)
+        internal static bool SameComIdentity(object entity, object candidate)
         {
             if (entity == null || candidate == null)
                 return false;
@@ -131,12 +136,11 @@ namespace Dinext.Project.AddIn
         {
             if (project == null)
                 return;
-            var path = Read(() => project.FullName);
-            if (!scenario.MatchesPlan(path))
+            if (!matchesProject(project))
                 return;
 
             var cancellationBefore = info.Cancel;
-            if (scenario.ShouldCancel(path, action, value))
+            if (cancelCommand(action, uniqueId, value))
                 info.Cancel = true;
             Record(action, field, uniqueId, cancellationBefore, info.Cancel);
         }
@@ -224,7 +228,7 @@ namespace Dinext.Project.AddIn
 
         private void RecordForPlan(MSP.Project project, string action)
         {
-            if (project != null && scenario.MatchesPlan(project.FullName))
+            if (project != null && matchesProject(project))
                 Record(action);
         }
 

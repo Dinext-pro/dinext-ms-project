@@ -117,6 +117,13 @@ public sealed class ManagedTitleWorkflow
     /// <summary>The caller must hold the managed file exclusively and read its persisted checkpoint.</summary>
     public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => _journal.Recover(persistedCheckpoint);
 
+    internal RecoveryResult OpenDocument(ScopedJournal journal, PlanCheckpoint persistedCheckpoint)
+    {
+        if (!ReferenceEquals(_journal, journal))
+            throw new JournalException("journal_mismatch");
+        return _journal.InitializeOrRecover(persistedCheckpoint);
+    }
+
     public TitleReconciliation Preview(ProjectSnapshot confirmed) =>
         TitleReconciler.Preview(Policy.Scope, confirmed, _authorization.Snapshot, _journal.ReadEdits());
 

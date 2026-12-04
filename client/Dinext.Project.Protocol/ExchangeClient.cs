@@ -34,7 +34,7 @@ public sealed class ExchangeClient
                 nameof(site));
         }
         _http = authenticatedClient ?? throw new ArgumentNullException(nameof(authenticatedClient));
-        _endpoint = new Uri(site.AbsoluteUri.TrimEnd('/') + "/api/method/dinext_msproject.api.");
+        _endpoint = new Uri(site.AbsoluteUri.TrimEnd('/') + "/api/method/");
     }
 
     public async Task<ProjectSnapshot> GetSnapshotAsync(string projectId, CancellationToken token = default)
@@ -326,7 +326,9 @@ public sealed class ExchangeClient
 
     private async Task<T> SendJsonAsync<T>(HttpMethod method, string path, string? body, CancellationToken token) where T : class
     {
-        using var request = new HttpRequestMessage(method, new Uri(_endpoint.AbsoluteUri + path));
+        // .NET Framework trims a final dot in a URI path segment. Build the
+        // complete Frappe method name before constructing the request URI.
+        using var request = new HttpRequestMessage(method, new Uri(_endpoint, "dinext_msproject.api." + path));
         if (body is not null)
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var response = await _http.SendAsync(request, token).ConfigureAwait(false);
