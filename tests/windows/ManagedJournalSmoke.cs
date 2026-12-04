@@ -19,8 +19,8 @@ internal static class ManagedJournalSmoke
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length == 2 && args[0] == "prepare")
-            return Prepare(Path.GetFullPath(args[1]));
+        if (args.Length == 2 && (args[0] == "prepare" || args[0] == "prepare-range"))
+            return Prepare(Path.GetFullPath(args[1]), range: args[0] == "prepare-range");
         if (args.Length != 4 || !int.TryParse(args[1], out var pid) || !OwnsProject(pid))
             return 2;
         var planPath = Path.GetFullPath(args[2]);
@@ -86,7 +86,7 @@ internal static class ManagedJournalSmoke
         }
     }
 
-    private static int Prepare(string path)
+    private static int Prepare(string path, bool range)
     {
         var session = Process.GetCurrentProcess().SessionId;
         if (File.Exists(path) || Process.GetProcessesByName("WINPROJ").Any(project => project.SessionId == session))
@@ -103,6 +103,11 @@ internal static class ManagedJournalSmoke
                 throw new InvalidOperationException("Project did not create the synthetic plan in a single Gantt pane.");
             var task = plan.Tasks.Add("Initial");
             task.Manual = true;
+            if (range)
+            {
+                plan.Tasks.Add("Second").Manual = true;
+                plan.Tasks.Add("Third").Manual = true;
+            }
             if (task.UniqueID != Uid || !app.FileSaveAs(Name: path, FormatID: "MSProject.mpp"))
                 throw new InvalidOperationException("Project did not save the planned synthetic MPP.");
             return 0;
@@ -236,6 +241,11 @@ internal static class ManagedJournalSmoke
         var addIn = Ready(() => FindAddIn(app));
         Check(addIn?.Connect == true, "working VSTO loaded", proof);
         var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("Working VSTO is absent.");
+        if (mode == "working-title-range" || mode == "working-title-range-resume")
+        {
+            RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
+            return;
+        }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
         if (mode == "working-online")
@@ -269,7 +279,9 @@ internal static class ManagedJournalSmoke
                 "legacy journal rejected the dirty MPP before pinning, then reopened the saved edition", proof);
             Call(service, "ShowGantt");
         }
-        var expected = mode == "working-offline" ? "Initial" : "Offline";
+        var laterEdit = config.TryGetValue("LaterEdit", out var later) && later is true;
+        var latestTitle = laterEdit ? "Latest" : "Offline";
+        var expected = mode == "working-offline" ? "Initial" : latestTitle;
         TryNative(() => { Task(app).Name = "Forbidden"; });
         Check(Task(app).Name == expected, "working gate protected linked MPP before journal opened", proof);
         if (mode == "working-offline" && (string)config["Choice"] == "UseServer")
@@ -295,39 +307,113 @@ internal static class ManagedJournalSmoke
                 "accepted offline edit saved in native MPP", proof);
             Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && (string)Call(service, "States") == "Queued",
                 "offline edit queued in SQLite", proof);
+            if (laterEdit)
+            {
+                Call(service, "Rename", Uid, latestTitle);
+                Call(service, "Save");
+                Check(Task(app).Name == latestTitle && (string)Call(service, "States") == "Queued,Saved",
+                    "the same task was edited and saved after the first package was queued", proof);
+            }
             return;
         }
         if (mode != "working-conflict")
             throw new ArgumentException("Use one of the working journal phases.");
 
-        var rejected = (string)Call(service, "Deliver");
+        var rejected = DeliverWithRetry(service);
         Check(rejected == "Conflict/stale_revision" || rejected == "Conflict/stale_task",
             "localhost rejected a stale package", proof);
         var entries = new JavaScriptSerializer().Deserialize<Dictionary<string, string>[]>((string)Call(service, "PreviewConflict"));
         var entry = entries.Single();
-        Check(entry["BaseTitle"] == "Initial" && entry["LocalTitle"] == "Offline" && entry["ServerTitle"] == "Server",
+        Check(entry["BaseTitle"] == "Initial" && entry["LocalTitle"] == latestTitle && entry["ServerTitle"] == "Server",
             "conflict showed base, Project and Dinext titles", proof);
         var choice = (string)config["Choice"];
+        var title = choice == "UseServer" ? "Server" : choice == "UseCorrected" ? "Merged" : latestTitle;
+        var retired = laterEdit ? "Retired,Retired" : "Retired";
         var replacement = (string)Call(service, "ResolveConflict", entry["TaskId"], choice,
             choice == "UseCorrected" ? "Merged" : "");
         if (choice == "UseServer")
         {
-            Check(replacement == "" && Task(app).Name == "Server" && (string)Call(service, "States") == "Retired",
+            Check(replacement == "" && Task(app).Name == title && (string)Call(service, "States") == retired,
                 "Dinext title saved to MPP and old operation retired", proof);
         }
         else
         {
-            var title = choice == "UseCorrected" ? "Merged" : "Offline";
             Check(Guid.TryParse(replacement, out _) && Task(app).Name == title &&
-                (string)Call(service, "States") == "Retired,Queued", "decision saved and a replacement queued", proof);
-            Check((string)Call(service, "Deliver") == "ReceiptStored", "localhost accepted the replacement", proof);
+                (string)Call(service, "States") == retired + ",Queued", "decision saved and a replacement queued", proof);
+            Check(DeliverWithRetry(service) == "ReceiptStored", "localhost accepted the replacement", proof);
             Call(service, "Confirm");
-            Check((string)Call(service, "States") == "Retired,Acknowledged",
+            Check((string)Call(service, "States") == retired + ",Acknowledged",
                 "replacement receipt confirmed against native title", proof);
         }
         Check(app.FileCloseEx(Save: Discard) && app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
-            Task(app).Name == (choice == "UseServer" ? "Server" : choice == "UseCorrected" ? "Merged" : "Offline"),
+            Task(app).Name == title,
             "resolved title reopened from the saved MPP", proof);
+    }
+
+    private static void RunTitleRange(MSP.Application app, string path, object service, List<string> proof, bool resume)
+    {
+        var initial = new[] { "Initial", "Second", "Third" };
+        var revised = new[] { "Accepted", "Second revised", "Third revised" };
+        string[] Titles() => app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null)
+            .OrderBy(task => task.UniqueID).Select(task => task.Name).ToArray();
+        if (resume)
+        {
+            Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
+                "no process token was supplied on restart", proof);
+            Check((string)Call(service, "OpenOffline") == "Unchanged" && Titles().SequenceEqual(revised)
+                && (string)Call(service, "States") == "Queued,Queued,Queued",
+                "the pending range and all three checkpointed titles survived restarting Project", proof);
+            DeliverTitleRange(service, proof);
+            return;
+        }
+        if (!app.ActiveProject.Saved)
+            Check(app.FileSave(), "saved the synthetic range fixture before binding", proof);
+        Check((string)Call(service, "Open") == "Unchanged" && Titles().SequenceEqual(initial),
+            "working journal bound all three native tasks on localhost", proof);
+        var saved = ReadSavedBytes(path);
+
+        Reject("UID 999 отсутствует", () => Call(service, "RenameMany",
+            "1\tAccepted\r\n999\tSecond revised\r\n3\tThird revised"));
+        Check(Titles().SequenceEqual(initial) && (string)Call(service, "States") == "",
+            "an unbound UID was rejected before any row reached Project", proof);
+        Reject("value_not_allowed (row 2)", () => Call(service, "RenameMany",
+            "1\tAccepted\r\n2\tForbidden\r\n3\tThird revised\r\n"));
+        Check(Titles().SequenceEqual(initial) && (string)Call(service, "States") == "" &&
+            ReadSavedBytes(path).SequenceEqual(saved),
+            "the forbidden middle row rejected the entire range before changing any native title or SQLite record", proof);
+        Check((int)Call(service, "RenameMany", "1\tAccepted\r\n2\tSecond revised\r\n3\tThird revised\r\n") == 3 &&
+            Titles().SequenceEqual(revised) && (string)Call(service, "States") == "Applied,Applied,Applied",
+            "the working journal applied the three valid names in Project", proof);
+        Check(ReadSavedBytes(path).SequenceEqual(saved), "valid range remained unsaved until the journal checkpoint", proof);
+
+        Call(service, "Save");
+        Check((string)Call(service, "States") == "Saved,Saved,Saved", "all three edits saved to one checkpoint", proof);
+        Check(app.FileCloseEx(Save: Discard), "closed the range fixture", proof);
+        Call(service, "DetachClosedDocument");
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            (string)Call(service, "OpenOffline") == "Unchanged" && Titles().SequenceEqual(revised),
+            "all three new names reopened from the saved MPP without a network refresh", proof);
+        Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && (string)Call(service, "States") == "Queued,Queued,Queued",
+            "one outgoing package contains all three saved names", proof);
+        DeliverTitleRange(service, proof);
+    }
+
+    private static void DeliverTitleRange(object service, List<string> proof)
+    {
+        var delivery = DeliverWithRetry(service, proof);
+        Check(delivery == "ReceiptStored", $"localhost acknowledged the range ({delivery})", proof);
+        Call(service, "Confirm");
+        Check((string)Call(service, "States") == "Acknowledged,Acknowledged,Acknowledged",
+            "the journal verified all three names against the Dinext receipt", proof);
+    }
+
+    private static string DeliverWithRetry(object service, List<string> proof = null)
+    {
+        var delivery = (string)Call(service, "Deliver");
+        if (delivery != "Deferred/transport_failed" && delivery != "Deferred/transport_timeout")
+            return delivery;
+        proof?.Add("first delivery deferred and the same saved package was retried");
+        return (string)Call(service, "Deliver");
     }
 
     private static void RunStandalone(MSP.Application app, string path, List<string> proof)

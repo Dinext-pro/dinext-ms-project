@@ -15,6 +15,27 @@ public interface IManagedTitleDocument
     PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected);
 }
 
+internal sealed class ManagedTitleProposal
+{
+    public ManagedTitleProposal(string taskId, string originalTitle, string proposedTitle, string beforeFingerprint,
+        string afterFingerprint, int? row = null)
+    {
+        TaskId = taskId;
+        OriginalTitle = originalTitle;
+        ProposedTitle = proposedTitle;
+        BeforeFingerprint = beforeFingerprint;
+        AfterFingerprint = afterFingerprint;
+        Row = row;
+    }
+
+    public string TaskId { get; }
+    public string OriginalTitle { get; }
+    public string ProposedTitle { get; }
+    public string BeforeFingerprint { get; }
+    public string AfterFingerprint { get; }
+    public int? Row { get; }
+}
+
 public sealed class ManagedTitleDocumentState
 {
     private readonly string _nonTitleFingerprint;
@@ -93,11 +114,54 @@ public sealed class ManagedTitleDocumentSession
         var before = _document.Capture();
         var originalTitle = before.TitleOf(taskId);
         var expected = before.WithTitle(taskId, title);
-        var operationId = _workflow.Prepare(_sessionId, taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint);
+        ApplyTitles(new[] { new ManagedTitleProposal(taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint) });
+    }
 
+    /// <summary>Validates and records the entire ordered set before changing any title in Project.</summary>
+    public int RenameMany(IReadOnlyList<KeyValuePair<string, string>> titles)
+    {
+        EnsureActive();
+        if (titles is null)
+            throw new ArgumentNullException(nameof(titles));
+        if (titles.Count > ManagedTitleWorkflow.MaximumBatchSize)
+            throw new JournalException("batch_too_large");
+        if (titles.Count == 0)
+            return 0;
+
+        var state = _document.Capture();
+        var proposals = new List<ManagedTitleProposal>();
+        var taskIds = new HashSet<string>(StringComparer.Ordinal);
+        for (var index = 0; index < titles.Count; index++)
+        {
+            var row = index + 1;
+            var (taskId, title) = (titles[index].Key, titles[index].Value);
+            if (!taskIds.Add(taskId))
+                throw new JournalException("duplicate_title_task", row);
+            if (string.IsNullOrEmpty(taskId) || !state.Titles.TryGetValue(taskId, out var originalTitle))
+                throw new JournalException("offline_edit_forbidden", row);
+            if (originalTitle == title)
+                continue;
+
+            var expected = state.WithTitle(taskId, title);
+            proposals.Add(new ManagedTitleProposal(taskId, originalTitle, title, state.Fingerprint, expected.Fingerprint, row));
+            state = expected;
+        }
+        if (proposals.Count != 0)
+            ApplyTitles(proposals);
+        return proposals.Count;
+    }
+
+    private void ApplyTitles(IReadOnlyList<ManagedTitleProposal> proposals)
+    {
+        var operationIds = _workflow.PrepareTitles(_sessionId, proposals);
         _requiresRecovery = true;
-        _document.Rename(taskId, title);
-        _workflow.MarkApplied(_sessionId, operationId, _document.Capture().Fingerprint);
+        for (var index = 0; index < proposals.Count; index++)
+        {
+            var proposal = proposals[index];
+            _workflow.VerifyApplyAuthority();
+            _document.Rename(proposal.TaskId, proposal.ProposedTitle);
+            _workflow.MarkApplied(_sessionId, operationIds[index], _document.Capture().Fingerprint);
+        }
         _requiresRecovery = false;
     }
 
@@ -149,12 +213,12 @@ public sealed class ManagedTitleDocumentSession
         {
             if (update.BeforeFingerprint == update.AfterFingerprint)
                 continue;
-            freshWorkflow.VerifyConflictAuthority();
+            freshWorkflow.VerifyApplyAuthority();
             _document.Rename(update.TaskId, update.Title);
             if (_document.Capture().Fingerprint != update.AfterFingerprint)
                 throw new JournalException("checkpoint_mismatch");
         }
-        freshWorkflow.VerifyConflictAuthority();
+        freshWorkflow.VerifyApplyAuthority();
         if (_document.Capture().Fingerprint != checkpoint.Fingerprint)
             throw new JournalException("checkpoint_mismatch");
         PersistCheckpoint(freshWorkflow, checkpoint);

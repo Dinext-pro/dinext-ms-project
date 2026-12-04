@@ -204,8 +204,13 @@ public sealed class FrozenBatch
 public sealed class JournalException : InvalidOperationException
 {
     public string Code { get; }
+    public int? Row { get; }
 
-    internal JournalException(string code) : base(code) => Code = code;
+    internal JournalException(string code, int? row = null) : base(row.HasValue ? $"{code} (row {row})" : code)
+    {
+        Code = code;
+        Row = row;
+    }
 }
 
 public sealed class VerifiedServerClock

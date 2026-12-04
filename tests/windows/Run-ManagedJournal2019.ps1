@@ -7,6 +7,7 @@ param(
     [switch] $CalendarBoundary,
     [switch] $ResumeConflict,
     [switch] $ViewAdmission,
+    [ValidateSet('Apply', 'Resume')][string] $TitleRange,
     [ValidateSet('Seed', 'Reopen')][string] $LegacyFixture,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
@@ -21,8 +22,12 @@ if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
 if ($LegacyFixture -and (!$Working -or $ResumeConflict -or $ViewAdmission)) {
     throw 'LegacyFixture requires -Working and its own synthetic project.'
 }
+if ($TitleRange -and (!$Working -or $ResumeConflict -or $ViewAdmission -or $LegacyFixture)) {
+    throw 'TitleRange requires -Working and its own synthetic project with three tasks.'
+}
 $resumeLegacy = $LegacyFixture -eq 'Reopen'
-$resume = $ResumeConflict -or $resumeLegacy
+$resumeTitleRange = $TitleRange -eq 'Resume'
+$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -47,11 +52,15 @@ $driver = Join-Path $out 'ManagedJournalSmoke.exe'
 $viewDriver = Join-Path $out 'ProjectJournalViewSmoke.exe'
 $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' } elseif ($resumeLegacy) {
     'legacy-environment.json'
+} elseif ($resumeTitleRange) {
+    'title-range-resume-environment.json'
 } elseif ($ViewAdmission) {
     'view-admission-environment.json'
 } else { 'native-environment.json' })
 if ($resume) {
-    $requiredReport = if ($resumeLegacy) { 'working-online.report.json' } else { 'working-offline.report.json' }
+    $requiredReport = if ($resumeLegacy) { 'working-online.report.json' } elseif ($resumeTitleRange) {
+        'working-title-range.report.json'
+    } else { 'working-offline.report.json' }
     if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out $requiredReport))) {
         throw 'Resume only the existing synthetic working probe for this phase.'
     }
@@ -72,7 +81,8 @@ if ($ViewAdmission) {
     if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
 }
 if (!$resume) {
-    & $driver 'prepare' $draft
+    $prepareMode = if ($TitleRange -eq 'Apply') { 'prepare-range' } else { 'prepare' }
+    & $driver $prepareMode $draft
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
     $preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
     if ($preparation -and @($preparation).Count -eq 1) {
@@ -137,6 +147,12 @@ try {
         if ($offlineExit -ne 0) { throw 'Legacy journal upgrade failed.' }
     } elseif ($ViewAdmission) {
         $managedExit = Invoke-NativeProbe 'working-views' $draft $viewDriver
+    } elseif ($resumeTitleRange) {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $managedExit = Invoke-NativeProbe 'working-title-range-resume' $draft
+        if ($managedExit -ne 0) { throw 'Title range delivery resume failed.' }
+    } elseif ($TitleRange) {
+        $managedExit = Invoke-NativeProbe 'working-title-range' $draft
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($Working) {
@@ -180,6 +196,7 @@ try {
         ManagedExit = $managedExit
         Working = [bool]$Working
         ViewAdmission = [bool]$ViewAdmission
+        TitleRange = $TitleRange
         LegacyFixture = $LegacyFixture
         OfflineExit = $offlineExit
         ConflictExit = $conflictExit

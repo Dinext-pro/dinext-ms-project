@@ -166,29 +166,27 @@ public sealed partial class ScopedJournal
 
     public void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
         DateTimeOffset? verifiedServerTime) =>
-        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint,
-            (connection, transaction) => ValidatePolicy(connection, transaction, verifiedServerTime));
+        Prepare(sessionId, (connection, transaction) => ValidatePolicy(connection, transaction, verifiedServerTime),
+            (_, _) => new[] { (change, beforeFingerprint, expectedAfterFingerprint) });
 
-    internal void PrepareManagedTitle(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
-        VerifiedServerClock clock, OfflineSnapshot expectedSnapshot, Guid generation, DateTimeOffset serverTime) =>
-        Prepare(sessionId, change, beforeFingerprint, expectedAfterFingerprint, (connection, transaction) =>
+    internal Guid[] PrepareManagedTitles(Guid sessionId, VerifiedServerClock clock, OfflineSnapshot expectedSnapshot,
+        Guid generation, DateTimeOffset serverTime,
+        Func<IReadOnlyList<JournalEdit>, IReadOnlyList<(LocalChange Change, string Before, string After)>> createEdits) =>
+        Prepare(sessionId, (connection, transaction) =>
         {
             ValidateActiveManagedAuthority(connection, transaction, expectedSnapshot, serverTime, generation, clock);
             return expectedSnapshot;
-        });
+        }, (connection, transaction) => createEdits(ReadEdits(connection, transaction)));
 
-    private void Prepare(Guid sessionId, LocalChange change, string beforeFingerprint, string expectedAfterFingerprint,
-        Func<SqliteConnection, SqliteTransaction, OfflineSnapshot> validateAuthority)
+    private Guid[] Prepare(Guid sessionId, Func<SqliteConnection, SqliteTransaction, OfflineSnapshot> validateAuthority,
+        Func<SqliteConnection, SqliteTransaction, IReadOnlyList<(LocalChange Change, string Before, string After)>> createEdits)
     {
         JournalValue.Required(sessionId, nameof(sessionId));
-        JournalValue.Required(beforeFingerprint, nameof(beforeFingerprint));
-        JournalValue.Required(expectedAfterFingerprint, nameof(expectedAfterFingerprint));
-        Write((connection, transaction) =>
+        return Write((connection, transaction) =>
         {
             var plan = ReadPlan(connection, transaction);
             EnsureNoPendingSave(plan);
             var policy = validateAuthority(connection, transaction);
-            CheckFields(policy, change);
             var last = LastDraft(connection, transaction);
             if (last is { } draft)
             {
@@ -197,11 +195,19 @@ public sealed partial class ScopedJournal
                 if (draft.State != EditState.Applied)
                     throw new JournalException("edit_not_applied");
             }
-            if (beforeFingerprint != (last?.AfterFingerprint ?? plan.Checkpoint.Fingerprint))
-                throw new JournalException("checkpoint_mismatch");
-
-            InsertEdit(connection, transaction, sessionId, change, beforeFingerprint, expectedAfterFingerprint, policy, EditState.Prepared);
-            return true;
+            var fingerprint = last?.AfterFingerprint ?? plan.Checkpoint.Fingerprint;
+            var edits = createEdits(connection, transaction);
+            foreach (var (change, before, after) in edits)
+            {
+                JournalValue.Required(before, nameof(before));
+                JournalValue.Required(after, nameof(after));
+                CheckFields(policy, change);
+                if (before != fingerprint)
+                    throw new JournalException("checkpoint_mismatch");
+                InsertEdit(connection, transaction, sessionId, change, before, after, policy, EditState.Prepared);
+                fingerprint = after;
+            }
+            return edits.Select(edit => edit.Change.OpId).ToArray();
         });
     }
 

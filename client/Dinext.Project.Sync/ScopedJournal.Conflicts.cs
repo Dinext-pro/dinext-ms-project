@@ -67,10 +67,12 @@ public sealed partial class ScopedJournal
             !new HashSet<Guid>(attached.Select(edit => edit.Change.OpId)).SetEquals(rejected.OperationIds))
             throw new JournalException("batch_resolution_forbidden");
         var taskIds = new HashSet<string>(attached.Select(edit => edit.Change.EntityId), StringComparer.Ordinal);
-        if (edits.Any(edit => edit.BatchId != rejectedId && taskIds.Contains(edit.Change.EntityId) &&
-            edit.State is EditState.Prepared or EditState.Applied or EditState.Saved or EditState.Queued))
+        var related = edits.Where(edit => taskIds.Contains(edit.Change.EntityId) &&
+            edit.State is EditState.Prepared or EditState.Applied or EditState.Saved or EditState.Queued).ToArray();
+        if (related.Any(edit => !(edit.State == EditState.Queued && edit.BatchId == rejectedId) &&
+            !(edit.State == EditState.Saved && edit.BatchId is null)))
             throw new JournalException("reconciliation_required");
-        return (rejected, attached);
+        return (rejected, related);
     }
 
     private void ConfirmTitleConflictSave(SqliteConnection connection, SqliteTransaction transaction,
@@ -93,7 +95,10 @@ public sealed partial class ScopedJournal
             ReadSnapshot(connection, transaction)?.Matches(resolution.Snapshot) != true)
             throw new JournalException("snapshot_changed");
 
-        var (rejected, _) = ReadConflictInputs(connection, transaction, resolution.RejectedBatchId);
+        var (rejected, edits) = ReadConflictInputs(connection, transaction, resolution.RejectedBatchId);
+        if (!edits.Where(edit => edit.State == EditState.Saved).Select(edit => edit.Change.OpId)
+            .SequenceEqual(resolution.LaterSavedOperationIds))
+            throw new JournalException("conflict_preview_changed");
         foreach (var update in resolution.Updates)
         {
             if (update.Change is { } change)
@@ -106,6 +111,13 @@ public sealed partial class ScopedJournal
             """, ("$retired", EditState.Retired), ("$batch", Id(rejected.BatchId)), ("$queued", EditState.Queued))
             != rejected.OperationIds.Count)
             throw new JournalException("batch_resolution_forbidden");
+        foreach (var opId in resolution.LaterSavedOperationIds)
+        {
+            if (Execute(connection, transaction, """
+                UPDATE edits SET state = $retired WHERE scope = $scope AND op_id = $op AND state = $saved
+                """, ("$retired", EditState.Retired), ("$op", Id(opId)), ("$saved", EditState.Saved)) != 1)
+                throw new JournalException("conflict_preview_changed");
+        }
 
         if (resolution.ReplacementBatchId is { } replacementId)
         {

@@ -20,11 +20,14 @@ public sealed partial class ManagedTitleWorkflow
         if (!ReferenceEquals(preview.Workflow, this))
             throw new JournalException("conflict_preview_changed");
         return _journal.StageTitleConflict(sessionId, preview.BatchId, checkpoint, Policy, _snapshotGeneration,
-            _snapshotServerTime, _clock, (rejected, edits) => PlanConflict(BuildConflict(rejected, edits), choices, document));
+            _snapshotServerTime, _clock, (rejected, edits) =>
+            {
+                var current = BuildConflict(rejected, edits);
+                if (!preview.LaterSavedOperationIds.SequenceEqual(current.LaterSavedOperationIds))
+                    throw new JournalException("conflict_preview_changed");
+                return PlanConflict(current, choices, document);
+            });
     }
-
-    internal void VerifyConflictAuthority() =>
-        _journal.VerifyOfflineManagedAuthority(Policy, _snapshotServerTime, _snapshotGeneration, _clock);
 
     internal FrozenBatch ReadReplacement(Guid batchId) =>
         _journal.ReadBatch(batchId) ?? throw new JournalException("batch_missing");
@@ -57,6 +60,9 @@ public sealed partial class ManagedTitleWorkflow
                 throw new JournalException("batch_request_mismatch");
             byTask.Remove(taskId);
 
+            var frozenCount = taskEdits.TakeWhile(edit => edit.State == EditState.Queued).Count();
+            if (frozenCount == 0 || taskEdits.Skip(frozenCount).Any(edit => edit.State != EditState.Saved))
+                throw new JournalException("reconciliation_required");
             var first = taskEdits[0];
             var baseTitle = ReadTitle(TitleChange(first).OriginalJson);
             var localTitle = baseTitle;
@@ -64,6 +70,7 @@ public sealed partial class ManagedTitleWorkflow
             {
                 var change = TitleChange(edit);
                 if (edit.Snapshot.Scope.Key != Policy.Scope.Key || edit.Snapshot.Revision != first.Snapshot.Revision ||
+                    !edit.Snapshot.SamePolicy(first.Snapshot) ||
                     edit.Change.ExpectedEntityVersion != first.Change.ExpectedEntityVersion ||
                     ReadTitle(change.OriginalJson) != localTitle)
                     throw new JournalException("reconciliation_required");
@@ -71,15 +78,17 @@ public sealed partial class ManagedTitleWorkflow
             }
 
             var frozenVersion = FrozenString(operation, "expectedVersion");
-            if (!ScopedJournal.PropertyGuidMatches(operation, "opId", taskEdits.Last().Change.OpId) ||
-                !ScopedJournal.PropertyStringMatches(operation, "title", localTitle))
+            var lastFrozen = TitleChange(taskEdits[frozenCount - 1]);
+            if (!ScopedJournal.PropertyGuidMatches(operation, "opId", taskEdits[frozenCount - 1].Change.OpId) ||
+                !ScopedJournal.PropertyStringMatches(operation, "title", ReadTitle(lastFrozen.ProposedJson)))
                 throw new JournalException("batch_request_mismatch");
             versionChanged |= task.Version != frozenVersion;
             entries.Add(new ManagedTitleConflictEntry(taskId, baseTitle, localTitle, task.Title));
         }
         if (revision == Policy.Revision && (rejected.ConflictCode == "stale_revision" || !versionChanged))
             throw new JournalException("conflict_requires_current_snapshot");
-        return new ManagedTitleConflict(rejected.BatchId, this, entries);
+        return new ManagedTitleConflict(rejected.BatchId, this, entries,
+            edits.Where(edit => edit.State == EditState.Saved).Select(edit => edit.Change.OpId).ToArray());
     }
 
     private PendingTitleConflict PlanConflict(ManagedTitleConflict current, IReadOnlyList<ManagedTitleConflictChoice> choices,
@@ -130,7 +139,7 @@ public sealed partial class ManagedTitleWorkflow
             request = ExchangeClient.PrepareManagedTitleBatch(_authorization, new TitleBatch(replacement.Value, Policy.Revision, operations));
         }
         return new PendingTitleConflict(current.BatchId, _snapshotGeneration, _snapshotServerTime, Policy, updates.ToArray(),
-            replacement, request);
+            replacement, request, current.LaterSavedOperationIds);
     }
 
     private static string ChosenTitle(ManagedTitleConflictEntry entry, ManagedTitleConflictChoice choice)

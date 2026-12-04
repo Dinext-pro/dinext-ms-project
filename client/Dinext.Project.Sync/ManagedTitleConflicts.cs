@@ -46,13 +46,16 @@ public sealed class ManagedTitleConflict
     public string ServerRevision { get; }
     public IReadOnlyList<ManagedTitleConflictEntry> Entries { get; }
     internal ManagedTitleWorkflow Workflow { get; }
+    internal Guid[] LaterSavedOperationIds { get; }
 
-    internal ManagedTitleConflict(Guid batchId, ManagedTitleWorkflow workflow, List<ManagedTitleConflictEntry> entries)
+    internal ManagedTitleConflict(Guid batchId, ManagedTitleWorkflow workflow, List<ManagedTitleConflictEntry> entries,
+        Guid[] laterSavedOperationIds)
     {
         BatchId = batchId;
         Workflow = workflow;
         ServerRevision = workflow.Policy.Revision;
         Entries = entries.AsReadOnly();
+        LaterSavedOperationIds = laterSavedOperationIds;
     }
 }
 
@@ -65,9 +68,11 @@ internal sealed class PendingTitleConflict
     public ResolvedManagedTitle[] Updates { get; }
     public Guid? ReplacementBatchId { get; }
     public string? ReplacementRequest { get; }
+    public Guid[] LaterSavedOperationIds { get; }
 
     public PendingTitleConflict(Guid rejectedBatchId, Guid generation, DateTimeOffset serverTime, OfflineSnapshot snapshot,
-        ResolvedManagedTitle[] updates, Guid? replacementBatchId, string? replacementRequest)
+        ResolvedManagedTitle[] updates, Guid? replacementBatchId, string? replacementRequest,
+        Guid[]? laterSavedOperationIds = null)
     {
         RejectedBatchId = rejectedBatchId;
         Generation = generation;
@@ -76,6 +81,7 @@ internal sealed class PendingTitleConflict
         Updates = updates;
         ReplacementBatchId = replacementBatchId;
         ReplacementRequest = replacementRequest;
+        LaterSavedOperationIds = laterSavedOperationIds ?? Array.Empty<Guid>();
     }
 }
 

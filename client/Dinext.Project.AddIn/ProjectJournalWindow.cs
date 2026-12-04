@@ -18,6 +18,7 @@ namespace Dinext.Project.AddIn
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(600, 0) };
         private readonly Label queue = new Label { AutoSize = true };
         private readonly Button rename;
+        private readonly Button renameRange;
         private readonly Button save;
         private readonly Button publish;
         private readonly Button resolve;
@@ -59,6 +60,7 @@ namespace Dinext.Project.AddIn
                 status.Text = "Правка применена. Сохраните MPP через журнал.";
                 LoadTasks(chosen.Key);
             });
+            renameRange = Button("Вставить названия", RenameRange);
             save = Button("Сохранить MPP", () =>
             {
                 host.Save();
@@ -66,7 +68,7 @@ namespace Dinext.Project.AddIn
             });
             publish = Button("Отправить в Dinext", Publish);
             resolve = Button("Разрешить конфликт", Resolve);
-            commands.Controls.AddRange(new Control[] { rename, save, publish, resolve });
+            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve });
             layout.Controls.Add(commands);
             Shown += (sender, args) => Run(() =>
             {
@@ -105,6 +107,17 @@ namespace Dinext.Project.AddIn
             var index = selected.HasValue ? values.ToList().FindIndex(pair => pair.Key == selected.Value) : 0;
             if (values.Count != 0)
                 tasks.SelectedIndex = index < 0 ? 0 : index;
+        }
+
+        private void RenameRange()
+        {
+            using var dialog = new ProjectJournalTitleRangeWindow(host);
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+            LoadTasks();
+            status.Text = dialog.ChangedTitles == 0
+                ? "В MPP уже указаны эти названия."
+                : $"Изменено названий — {dialog.ChangedTitles}. Сохраните MPP через журнал.";
         }
 
         private void Publish()
@@ -158,7 +171,7 @@ namespace Dinext.Project.AddIn
             {
                 UseWaitCursor = false;
                 var available = host.CanEdit;
-                tasks.Enabled = title.Enabled = rename.Enabled = save.Enabled = available;
+                tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
                 var batch = host.Batch;
                 publish.Enabled = available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = available && batch?.State == BatchState.Conflict;
@@ -168,17 +181,25 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        internal static string Explain(Exception error) => error switch
+        internal static string Explain(Exception error)
         {
-            JournalException journal when journal.Code == "snapshot_expired" => "Срок действия снимка истёк. Получите новый снимок Dinext.",
-            JournalException journal when journal.Code == "snapshot_invalidated" => "Снимок отозван. Получите новый снимок Dinext.",
-            JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права менять название этой задачи.",
-            MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
-            ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
-            HttpRequestException _ => "Связь с Dinext недоступна.",
-            TaskCanceledException _ => "Dinext не ответил вовремя.",
-            _ => error.Message,
-        };
+            var message = error switch
+            {
+                JournalException journal when journal.Code == "snapshot_expired" => "Срок действия снимка истёк. Получите новый снимок Dinext.",
+                JournalException journal when journal.Code == "snapshot_invalidated" => "Снимок отозван. Получите новый снимок Dinext.",
+                JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права менять название этой задачи.",
+                JournalException journal when journal.Code == "invalid_title" => "Введите название задачи длиной до 140 символов в одной строке.",
+                JournalException journal when journal.Code == "value_not_allowed" => "Название запрещено правилами Dinext.",
+                JournalException journal when journal.Code == "duplicate_title_task" => "UID задачи повторяется.",
+                JournalException journal when journal.Code == "batch_too_large" => "В одном пакете может быть до 100 строк.",
+                MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
+                ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
+                HttpRequestException _ => "Связь с Dinext недоступна.",
+                TaskCanceledException _ => "Dinext не ответил вовремя.",
+                _ => error.Message,
+            };
+            return error is JournalException rejected && rejected.Row is int row ? $"Строка {row}. {message}" : message;
+        }
 
         private Button Button(string label, Action action)
         {

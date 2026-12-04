@@ -95,6 +95,147 @@ public sealed class ManagedTitleDocumentSessionTests : IDisposable
     }
 
     [Fact]
+    [Trait("CaseId", "U02")]
+    public void InvalidMiddleRowRejectsTheRangeBeforeAnyNativeOrJournalWrite()
+    {
+        var document = NewRangeDocument();
+        _snapshot.EffectiveProfile.Profile.Rules =
+        [
+            new() { Id = "allowed-title", Field = "task.caption", Operator = "oneOf", Version = 1,
+                Severity = "block", Parameters = JsonSerializer.SerializeToElement(new { values = new[] { "A", "B", "C" } }) },
+        ];
+        var (session, _) = Open(document);
+        var before = document.Capture().Fingerprint;
+        document.BeforeRename = () => throw new InvalidOperationException("A rejected range reached the native model.");
+
+        var error = Assert.Throws<JournalException>(() => session.RenameMany(
+            [new("T1", "A"), new("T2", "Forbidden"), new("T3", "C")]));
+
+        Assert.Equal("value_not_allowed", error.Code);
+        Assert.Equal(2, error.Row);
+        Assert.Equal(before, document.Capture().Fingerprint);
+        Assert.Empty(Journal.ReadEdits());
+    }
+
+    [Fact]
+    [Trait("CaseId", "U02")]
+    public void RangeStagesEveryIntentBeforeTheFirstWriteAndSavesOneCheckpoint()
+    {
+        var document = NewRangeDocument();
+        var (session, workflow) = Open(document);
+        var writes = 0;
+        document.BeforeRename = () =>
+        {
+            var state = Journal.ReadEdits().Select(edit => edit.State);
+            Assert.Equal(Enumerable.Repeat(EditState.Applied, writes).Concat(Enumerable.Repeat(EditState.Prepared, 3 - writes)), state);
+            writes++;
+        };
+
+        Assert.Equal(3, session.RenameMany([new("T1", "A"), new("T2", "B"), new("T3", "C")]));
+        var operations = Journal.ReadEdits().Select(edit => edit.Change.OpId).ToArray();
+        AssertCode("edit_not_saved", () => workflow.FreezeSaved(Guid.NewGuid(), operations));
+        var checkpoint = session.Save();
+
+        Assert.Equal(checkpoint.Id, document.PersistedCheckpoint.Id);
+        Assert.Equal(new[] { "A", "B", "C" }, document.Reopen().Capture().Titles.Values);
+        var batch = workflow.FreezeSaved(Guid.NewGuid(), operations);
+        using var request = JsonDocument.Parse(batch.RequestJson);
+        Assert.Equal(3, request.RootElement.GetProperty("operations").GetArrayLength());
+    }
+
+    [Fact]
+    public void InterruptedRangeCannotSaveAndDiscardsAsOneUnsavedDraftAfterReopen()
+    {
+        var document = NewRangeDocument();
+        var (session, _) = Open(document);
+        var writes = 0;
+        document.BeforeRename = () =>
+        {
+            if (++writes == 2)
+                throw new IOException("Native write interrupted.");
+        };
+
+        Assert.Throws<IOException>(() => session.RenameMany([new("T1", "A"), new("T2", "B"), new("T3", "C")]));
+        AssertCode("recovery_required", () => session.Save());
+
+        var reopened = document.Reopen();
+        var (recovered, _) = Open(reopened);
+        Assert.Equal(RecoveryResult.UnsavedDiscarded, recovered.Recovery);
+        Assert.Equal(new[] { "Original", "Another task", "Third task" }, reopened.Capture().Titles.Values);
+        Assert.All(Journal.ReadEdits(), edit => Assert.Equal(EditState.Discarded, edit.State));
+    }
+
+    [Fact]
+    public void RevokedAuthorityStopsTheRangeBeforeTheNextNativeRow()
+    {
+        var document = NewRangeDocument();
+        var (session, _) = Open(document);
+        var writes = 0;
+        document.BeforeRename = () =>
+        {
+            if (++writes == 1)
+                Journal.InvalidateSnapshot();
+        };
+
+        AssertCode("snapshot_invalidated", () => session.RenameMany(
+            [new("T1", "A"), new("T2", "B"), new("T3", "C")]));
+
+        Assert.Equal(1, writes);
+        Assert.Equal("Another task", document.Capture().Titles["T2"]);
+        AssertCode("recovery_required", () => session.Save());
+        Assert.Equal("Original", document.Reopen().Title);
+    }
+
+    [Fact]
+    public void DuplicateRangeIdentityCannotChangeTheModelAndUnchangedTitlesCreateNoEdit()
+    {
+        var document = NewDocument();
+        var (session, _) = Open(document);
+
+        var error = Assert.Throws<JournalException>(() => session.RenameMany([new("T1", "Revised"), new("T1", "Original")]));
+
+        Assert.Equal("duplicate_title_task", error.Code);
+        Assert.Equal(2, error.Row);
+        Assert.Equal("Original", document.Title);
+        Assert.Empty(Journal.ReadEdits());
+
+        Assert.Equal(1, session.RenameMany([new("T1", "Original"), new("T2", "Revised")]));
+        Assert.Equal("T2", Assert.Single(Journal.ReadEdits()).Change.EntityId);
+    }
+
+    [Fact]
+    public void MoreThanOneRequestOfSavedTitlesKeepsTheRemainingTaskForTheNextPublish()
+    {
+        var document = NewDocument();
+        var extra = Enumerable.Range(3, 99).Select(index => new TaskValue
+        {
+            TaskId = $"T{index}", Title = $"Original {index}", Version = $"version-{index}",
+        }).ToArray();
+        _snapshot.Snapshot.Tasks = [.. _snapshot.Snapshot.Tasks, .. extra];
+        _snapshot.EditableTaskIds = _snapshot.Snapshot.Tasks.Select(task => task.TaskId).ToArray();
+        foreach (var task in extra)
+            document.Rename(task.TaskId, task.Title);
+        document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        var (session, workflow) = Open(document);
+        var firstRange = _snapshot.Snapshot.Tasks.Take(100)
+            .Select(task => new KeyValuePair<string, string>(task.TaskId, $"Revised {task.TaskId}")).ToArray();
+        session.RenameMany(firstRange);
+        session.Rename("T101", "Revised T101");
+        session.Rename("T1", "Latest title");
+        session.Save();
+
+        var batch = Assert.IsType<FrozenBatch>(workflow.FreezeNextSaved(Guid.NewGuid()));
+
+        using var request = JsonDocument.Parse(batch.RequestJson);
+        var operations = request.RootElement.GetProperty("operations").EnumerateArray().ToArray();
+        Assert.Equal(100, operations.Length);
+        Assert.Equal("Latest title", operations.Single(operation => operation.GetProperty("taskId").GetString() == "T1")
+            .GetProperty("title").GetString());
+        Assert.Equal(101, batch.OperationIds.Count);
+        Assert.Equal("T101", Assert.Single(Journal.ReadEdits(), edit => edit.State == EditState.Saved).Change.EntityId);
+    }
+
+    [Fact]
     public void UnexpectedNativeMutationStopsTheSessionBeforeAnySave()
     {
         var document = NewDocument();
@@ -419,17 +560,61 @@ public sealed class ManagedTitleDocumentSessionTests : IDisposable
         Assert.Equal(state, Journal.ReadOpenBatch()?.State);
     }
 
+    [Theory]
+    [InlineData(TitleConflictResolution.KeepLocal, "Later local title")]
+    [InlineData(TitleConflictResolution.UseServer, "From Dinext")]
+    public void ResolvesTheLatestSavedTitleOnTheRejectedTask(TitleConflictResolution resolution, string expectedTitle)
+    {
+        var document = NewDocument();
+        var (journal, session, rejected) = RejectTitle(document, saveUnrelated: true);
+        session.Rename("T1", "Later local title");
+        session.Save();
+        var fresh = Refresh(journal);
+
+        var preview = session.PreviewConflict(fresh, rejected.BatchId);
+        var task = Assert.Single(preview.Entries);
+        Assert.Equal(("Original", "Later local title", "From Dinext"), (task.BaseTitle, task.LocalTitle, task.ServerTitle));
+        document.BeforeSave = () =>
+        {
+            Assert.Equal(rejected.BatchId, Journal.ReadOpenBatch()?.BatchId);
+            Assert.Equal(EditState.Saved, Journal.ReadEdits().Last().State);
+        };
+
+        var replacement = session.ResolveConflict(fresh, preview, [new("T1", resolution)]);
+
+        Assert.Equal(expectedTitle, document.Reopen().Title);
+        Assert.Equal(rejected.RequestJson, Journal.ReadBatch(rejected.BatchId)?.RequestJson);
+        Assert.Equal(EditState.Saved, Journal.ReadEdits().Single(edit => edit.Change.EntityId == "T2").State);
+        Assert.All(Journal.ReadEdits().Where(edit => edit.Change.EntityId == "T1").Take(3),
+            edit => Assert.Equal(EditState.Retired, edit.State));
+        if (resolution == TitleConflictResolution.UseServer)
+        {
+            Assert.Null(replacement);
+            Assert.Null(Journal.ReadOpenBatch());
+            return;
+        }
+        var outgoing = Assert.IsType<FrozenBatch>(replacement);
+        using var request = JsonDocument.Parse(outgoing.RequestJson);
+        var operation = Assert.Single(request.RootElement.GetProperty("operations").EnumerateArray());
+        Assert.Equal(expectedTitle, operation.GetProperty("title").GetString());
+        Assert.Equal("task-version-2", operation.GetProperty("expectedVersion").GetString());
+    }
+
     [Fact]
-    public void ASeparateSavedEditOnTheRejectedTaskHoldsTheWholeBatch()
+    public void CancellingTheConflictSaveRetainsTheLaterSavedTitleAndItsEdit()
     {
         var document = NewDocument();
         var (journal, session, rejected) = RejectTitle(document);
         session.Rename("T1", "Later local title");
         session.Save();
         var fresh = Refresh(journal);
+        var preview = session.PreviewConflict(fresh, rejected.BatchId);
+        document.CancelSave = true;
 
-        AssertCode("reconciliation_required", () => session.PreviewConflict(fresh, rejected.BatchId));
+        AssertCode("checkpoint_mismatch", () =>
+            session.ResolveConflict(fresh, preview, [new("T1", TitleConflictResolution.UseServer)]));
 
+        Assert.Equal(RecoveryResult.UnsavedDiscarded, Open(document.Reopen()).Session.Recovery);
         Assert.Equal(rejected.BatchId, Journal.ReadOpenBatch()?.BatchId);
         Assert.Equal("Later local title", document.Reopen().Title);
         Assert.Equal(EditState.Saved, Journal.ReadEdits().Last().State);
@@ -475,6 +660,17 @@ public sealed class ManagedTitleDocumentSessionTests : IDisposable
     }
 
     private TestDocument NewDocument() => TestDocument.Create(Path.Combine(_directory, "document.json"));
+
+    private TestDocument NewRangeDocument()
+    {
+        var document = NewDocument();
+        _snapshot.EditableTaskIds = ["T1", "T2", "T3"];
+        _snapshot.Snapshot.Tasks =
+            [.. _snapshot.Snapshot.Tasks, new() { TaskId = "T3", Title = "Third task", Version = "third-task-version" }];
+        document.Rename("T3", "Third task");
+        document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        return document;
+    }
 
     private (ManagedTitleDocumentSession Session, ManagedTitleWorkflow Workflow) Open(TestDocument document,
         PlanCheckpoint? checkpoint = null, ScopedJournal? journal = null)

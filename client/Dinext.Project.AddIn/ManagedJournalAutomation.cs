@@ -97,6 +97,8 @@ namespace Dinext.Project.AddIn
 
         public void Rename(int uniqueId, string title) => RequireHost().Rename(uniqueId, title);
 
+        public int RenameMany(string text) => RequireHost().RenameMany(text);
+
         public string Save() => RequireHost().Save().Id.ToString("D");
 
         public void SimulateInterruptedSave() => RequireHost().SaveWithInterruption();

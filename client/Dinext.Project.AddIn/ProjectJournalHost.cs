@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -118,6 +119,25 @@ namespace Dinext.Project.AddIn
             RequireSession().Rename(taskId, title);
         }
 
+        public int RenameMany(string text)
+        {
+            var current = RequireSession();
+            if (string.IsNullOrWhiteSpace(text))
+                throw new FormatException("Вставьте UID задачи и новое название.");
+            var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n').Split('\n');
+            var titles = new List<KeyValuePair<string, string>>();
+            for (var index = 0; index < lines.Length; index++)
+            {
+                var fields = lines[index].Split('\t');
+                if (fields.Length != 2 || !int.TryParse(fields[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
+                    throw new FormatException($"Строка {index + 1}. Укажите UID задачи и новое название в двух столбцах.");
+                if (!connection.TaskIds.TryGetValue(uid, out var taskId))
+                    throw new FormatException($"Строка {index + 1}. UID {uid} отсутствует в привязке.");
+                titles.Add(new KeyValuePair<string, string>(taskId, fields[1]));
+            }
+            return current.RenameMany(titles);
+        }
+
         public bool CancelCommand(string action, int? uid, object value) =>
             document?.CancelCommand(action, uid, value) ?? action != "Project.Close";
 
@@ -134,10 +154,8 @@ namespace Dinext.Project.AddIn
         public FrozenBatch Freeze()
         {
             VerifySavedDocument();
-            var saved = Edits.Where(edit => edit.State == EditState.Saved).Select(edit => edit.Change.OpId).ToArray();
-            if (saved.Length == 0)
-                throw new InvalidOperationException("В журнале нет сохранённых правок для отправки.");
-            return workflow.FreezeSaved(Guid.NewGuid(), saved);
+            return workflow.FreezeNextSaved(Guid.NewGuid())
+                ?? throw new InvalidOperationException("В журнале нет сохранённых правок для отправки.");
         }
 
         public ManagedTitleDelivery Deliver()

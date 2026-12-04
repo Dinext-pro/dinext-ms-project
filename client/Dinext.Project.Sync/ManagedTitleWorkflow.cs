@@ -10,6 +10,7 @@ public sealed partial class ManagedTitleWorkflow
 {
     private const string TitleField = "task.title";
     private const int MaxTitleCharacters = 140;
+    internal const int MaximumBatchSize = 100;
     private readonly ScopedJournal _journal;
     private readonly VerifiedServerClock _clock;
     private readonly DateTimeOffset _snapshotServerTime;
@@ -86,27 +87,46 @@ public sealed partial class ManagedTitleWorkflow
 
     /// <summary>Persists the authorized intent before the caller allows a native mutation.</summary>
     public Guid Prepare(Guid sessionId, string taskId, string originalTitle, string proposedTitle,
-        string beforeFingerprint, string expectedAfterFingerprint)
+        string beforeFingerprint, string expectedAfterFingerprint) =>
+        PrepareTitles(sessionId, new[] { new ManagedTitleProposal(taskId, originalTitle, proposedTitle,
+            beforeFingerprint, expectedAfterFingerprint) }).Single();
+
+    internal Guid[] PrepareTitles(Guid sessionId, IReadOnlyList<ManagedTitleProposal> proposals)
     {
         ScopedJournal.EnsureFresh(Policy, _clock.UtcNow);
-        var task = CheckProposal(taskId, proposedTitle);
-        var expectedTitle = ReadCurrentLocalTitle(task);
-        if (originalTitle != expectedTitle)
-            throw new JournalException("title_baseline_mismatch");
-        if (originalTitle == proposedTitle)
-            throw new JournalException("title_unchanged");
+        return _journal.PrepareManagedTitles(sessionId, _clock, Policy, _snapshotGeneration, _snapshotServerTime,
+            edits => proposals.Select(proposal => ValidateTitle(proposal, edits)).ToArray());
+    }
 
-        var operation = new LocalChange(Guid.NewGuid(), "Task", taskId, task.Version, new[]
+    private (LocalChange Change, string Before, string After) ValidateTitle(ManagedTitleProposal proposal,
+        IReadOnlyList<JournalEdit> edits)
+    {
+        try
         {
-            new FieldChange(TitleField, JsonSerializer.Serialize(originalTitle), JsonSerializer.Serialize(proposedTitle)),
-        });
-        _journal.PrepareManagedTitle(sessionId, operation, beforeFingerprint, expectedAfterFingerprint,
-            _clock, Policy, _snapshotGeneration, _snapshotServerTime);
-        return operation.OpId;
+            var task = CheckProposal(proposal.TaskId, proposal.ProposedTitle);
+            if (proposal.OriginalTitle != ReadCurrentLocalTitle(task, edits))
+                throw new JournalException("title_baseline_mismatch");
+            if (proposal.OriginalTitle == proposal.ProposedTitle)
+                throw new JournalException("title_unchanged");
+
+            var operation = new LocalChange(Guid.NewGuid(), "Task", proposal.TaskId, task.Version, new[]
+            {
+                new FieldChange(TitleField, JsonSerializer.Serialize(proposal.OriginalTitle),
+                    JsonSerializer.Serialize(proposal.ProposedTitle)),
+            });
+            return (operation, proposal.BeforeFingerprint, proposal.AfterFingerprint);
+        }
+        catch (JournalException error) when (proposal.Row.HasValue)
+        {
+            throw new JournalException(error.Code, proposal.Row);
+        }
     }
 
     public void MarkApplied(Guid sessionId, Guid operationId, string observedAfterFingerprint) =>
         _journal.MarkApplied(sessionId, operationId, observedAfterFingerprint);
+
+    internal void VerifyApplyAuthority() =>
+        _journal.VerifyOfflineManagedAuthority(Policy, _snapshotServerTime, _snapshotGeneration, _clock);
 
     public PlanCheckpoint BeginSave(Guid sessionId, string observedFingerprint) =>
         _journal.BeginSave(sessionId, observedFingerprint);
@@ -133,6 +153,19 @@ public sealed partial class ManagedTitleWorkflow
     {
         var ids = operationIds.ToArray();
         return _journal.FreezeManagedTitleBatch(batchId, ids, _clock, Policy, edits => BuildRequest(batchId, ids, edits));
+    }
+
+    /// <summary>Queues the oldest saved tasks up to the request limit, taking each selected task's full edit chain.</summary>
+    public FrozenBatch? FreezeNextSaved(Guid batchId)
+    {
+        var saved = _journal.ReadEdits().Where(edit => edit.State == EditState.Saved).ToArray();
+        if (saved.Length == 0)
+            return null;
+
+        var taskIds = new HashSet<string>(saved.Select(edit => edit.Change.EntityId)
+            .Distinct(StringComparer.Ordinal).Take(MaximumBatchSize), StringComparer.Ordinal);
+        var operations = saved.Where(edit => taskIds.Contains(edit.Change.EntityId)).Select(edit => edit.Change.OpId).ToArray();
+        return FreezeSaved(batchId, operations);
     }
 
     /// <summary>Explicitly replaces a rejected version after a fresh snapshot confirms compatible titles and policy.</summary>
@@ -169,7 +202,7 @@ public sealed partial class ManagedTitleWorkflow
                 throw new JournalException("reconciliation_required");
             operations.Add(CollapseTitleChanges(taskEdits.Key, prefix));
         }
-        if (operations.Count > 100)
+        if (operations.Count > MaximumBatchSize)
             throw new JournalException("batch_too_large");
         var batch = new TitleBatch(batchId, Policy.Revision, operations);
         return ExchangeClient.PrepareManagedTitleBatch(_authorization, batch);
@@ -244,9 +277,9 @@ public sealed partial class ManagedTitleWorkflow
             values.Add(field, JsonSerializer.SerializeToElement(ResolveTitle(_subjectMappings[field], title)));
     }
 
-    private string ReadCurrentLocalTitle(TaskValue task)
+    private string ReadCurrentLocalTitle(TaskValue task, IReadOnlyList<JournalEdit> edits)
     {
-        var last = _journal.ReadEdits().LastOrDefault(edit => edit.Change.EntityId == task.TaskId &&
+        var last = edits.LastOrDefault(edit => edit.Change.EntityId == task.TaskId &&
             edit.State is EditState.Applied or EditState.Saved or EditState.Queued or EditState.Acknowledged);
         if (last is null)
             return task.Title;
