@@ -6,7 +6,7 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed partial class ProjectDesktop
 {
-    public MppExtraction ExtractSchedule(string copyPath, string title)
+    public MppExtraction ExtractSchedule(string copyPath, string title, bool includeTaskText8)
     {
         var calculationMode = Get(_application, "Calculation");
         Set(_application, "Calculation", ManualCalculation);
@@ -21,15 +21,18 @@ internal sealed partial class ProjectDesktop
                 if (Get(project, "ReadOnly") is not true)
                     throw new InvalidDataException("Project did not open the inspection copy read-only.");
 
-                var (onOpen, issues) = ReadSourceSnapshot(project, title);
+                var savedText8 = includeTaskText8 ? new Dictionary<int, string>() : null;
+                var (onOpen, issues) = ReadSourceSnapshot(project, title, savedText8);
                 try
                 {
                     Recalculate();
-                    var (recalculated, computedIssues) = ReadSourceSnapshot(project, title);
+                    var calculatedText8 = includeTaskText8 ? new Dictionary<int, string>() : null;
+                    var (recalculated, computedIssues) = ReadSourceSnapshot(project, title, calculatedText8);
                     var reportIssues = issues.Concat(computedIssues)
                         .Concat(MppPreview.CheckRecalculatedInputs(onOpen, recalculated)).Distinct().ToArray();
                     return new MppExtraction(nativeFormat, onOpen, recalculated, reportIssues,
-                        MppPreview.CompareSchedules(onOpen.Model, recalculated.Model));
+                        MppPreview.CompareSchedules(onOpen.Model, recalculated.Model),
+                        TaskText8: savedText8 is not null && calculatedText8 is not null ? new(savedText8, calculatedText8) : null);
                 }
                 catch (Exception error) when (IsReadFailure(error))
                 {
@@ -48,7 +51,8 @@ internal sealed partial class ProjectDesktop
         }
     }
 
-    private static (MppSourceSnapshot Snapshot, MppPreviewIssue[] Issues) ReadSourceSnapshot(object project, string title)
+    private static (MppSourceSnapshot Snapshot, MppPreviewIssue[] Issues) ReadSourceSnapshot(
+        object project, string title, Dictionary<int, string>? taskText8 = null)
     {
         var tasks = CollectionItems(Get(project, "Tasks")).ToArray();
         var resources = CollectionItems(Get(project, "Resources")).ToArray();
@@ -63,6 +67,18 @@ internal sealed partial class ProjectDesktop
                 referencedCalendars.Contains(calendar.Name))
             .Prepend((projectCalendarName, projectCalendar)).ToArray();
         var model = ReadSchedule(project, tasks, resources, calendars, includeCalendarExceptionDetails: true);
+        if (taskText8 is not null)
+        {
+            for (var index = 0; index < tasks.Length; index++)
+            {
+                var task = model.Tasks[index];
+                var native = tasks[index];
+                var code = GetNullable(native, "Text8");
+                if (code is not (string or null) || !taskText8.TryAdd(task.UniqueId, (string?)code ?? ""))
+                    throw new InvalidDataException("Project did not return one Text8 value for each task UID.");
+                model.Tasks[index] = NormalizeDraftPlaceholder(task, ReadDraftTaskFields(native), native);
+            }
+        }
         var issues = MppPreview.CheckStructure(model).ToList();
 
         var position = new List<MppTaskPosition>(tasks.Length);

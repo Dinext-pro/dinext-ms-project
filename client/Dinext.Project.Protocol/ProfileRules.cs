@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -246,6 +248,54 @@ public sealed class CatalogSnapshot
         if (matches.Length != 1)
             throw new ExchangeException(422, matches.Length == 0 ? "unknown_catalog_value" : "catalog_ambiguous");
         return importToDinext ? matches[0].Id : matches[0].Code;
+    }
+
+    internal bool VersionMatchesEntries()
+    {
+        // Match the existing server digest: preserve row order, sort keys and write Unicode as UTF-8.
+        var canonical = new StringBuilder("[");
+        for (var index = 0; index < Entries.Count; index++)
+        {
+            var entry = Entries[index];
+            if (index != 0)
+                canonical.Append(',');
+            canonical.Append("{\"code\":");
+            AppendJsonString(canonical, entry.Code);
+            canonical.Append(",\"id\":");
+            AppendJsonString(canonical, entry.Id);
+            canonical.Append('}');
+        }
+        canonical.Append(']');
+
+        using var sha256 = SHA256.Create();
+        var hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(canonical.ToString()));
+        var expected = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+        return string.Equals(Version, expected, StringComparison.Ordinal);
+    }
+
+    private static void AppendJsonString(StringBuilder json, string value)
+    {
+        json.Append('"');
+        foreach (var character in value)
+        {
+            switch (character)
+            {
+                case '"': json.Append("\\\""); break;
+                case '\\': json.Append("\\\\"); break;
+                case '\b': json.Append("\\b"); break;
+                case '\f': json.Append("\\f"); break;
+                case '\n': json.Append("\\n"); break;
+                case '\r': json.Append("\\r"); break;
+                case '\t': json.Append("\\t"); break;
+                default:
+                    if (character < ' ')
+                        json.Append("\\u").Append(((int)character).ToString("x4", CultureInfo.InvariantCulture));
+                    else
+                        json.Append(character);
+                    break;
+            }
+        }
+        json.Append('"');
     }
 
     internal static bool ValidValue(string? value)

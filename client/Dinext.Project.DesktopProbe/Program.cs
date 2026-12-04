@@ -21,6 +21,7 @@ internal static partial class Program
         if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2019 or 2021 or 2024) ||
             !((args[0] is "write" or "write-f14" or "inspect" or "extract" && args.Length == 4) ||
               (args[0] is "verify" or "verify-f14" or "write-draft" && args.Length == 5) ||
+              (args[0] == "extract" && edition == 2019 && args.Length == 5 && args[4] == "--task-text8") ||
               (args[0] is "export-schedule" or "export-contractor" && edition == 2019 && args.Length == 5)))
         {
             Console.Error.WriteLine("Usage: write <2019|2021|2024> <fixture.mpp> <writer.json>");
@@ -29,6 +30,7 @@ internal static partial class Program
             Console.Error.WriteLine("       verify-f14 <2019|2021|2024> <fixture.mpp> <writer.json> <pair.json>");
             Console.Error.WriteLine("       inspect <2019|2021|2024> <source.mpp> <inspection.json>");
             Console.Error.WriteLine("       extract <2019|2021|2024> <source.mpp> <preview.json>");
+            Console.Error.WriteLine("       extract 2019 <source.mpp> <preview.json> --task-text8");
             Console.Error.WriteLine("       write-draft <2019|2021|2024> <manifest.json> <fresh.mpp> <report.json>");
             Console.Error.WriteLine("       export-schedule 2019 <manifest.json> <fresh.mpp> <report.json>");
             Console.Error.WriteLine("       export-contractor 2019 <manifest.json> <fresh.mpp> <report.json>");
@@ -68,7 +70,7 @@ internal static partial class Program
         if (args[0] == "inspect")
             return Inspect(mpp, writerReport, edition);
         if (args[0] == "extract")
-            return Extract(mpp, writerReport, edition);
+            return Extract(mpp, writerReport, edition, includeTaskText8: args.Length == 5);
         if (args[0] == "write-f14")
             return WriteF14(mpp, writerReport, edition);
         if (args[0] == "verify-f14")

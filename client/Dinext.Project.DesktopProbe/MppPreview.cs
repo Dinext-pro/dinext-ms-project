@@ -13,8 +13,10 @@ internal sealed record MppScheduleDifference(int TaskUniqueId, string Field, Jso
 internal sealed record MppTaskPosition(int TaskUniqueId, int RowId, int? ParentUniqueId);
 internal sealed record MppSourceSnapshot(string Title, DateTime? ProjectStart, DateTime? ProjectFinish, bool ScheduleFromStart,
     string ProjectCalendar, DesktopSchedule Model, MppTaskPosition[] Positions);
+internal sealed record MppTaskText8(IReadOnlyDictionary<int, string> OnOpen, IReadOnlyDictionary<int, string> Recalculated);
 internal sealed record MppExtraction(string NativeFormat, MppSourceSnapshot OnOpen, MppSourceSnapshot? Recalculated,
-    MppPreviewIssue[] Issues, MppScheduleDifference[] ScheduleDifferences, string? Failure = null, string? HResult = null);
+    MppPreviewIssue[] Issues, MppScheduleDifference[] ScheduleDifferences, string? Failure = null, string? HResult = null,
+    MppTaskText8? TaskText8 = null);
 
 internal static class MppPreview
 {

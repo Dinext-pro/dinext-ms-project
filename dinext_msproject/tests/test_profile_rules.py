@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from dinext_msproject.exchange import ExchangeError
+from dinext_msproject.exchange import ExchangeError, _digest
 from dinext_msproject.rules import catalog_lookup, evaluate_rules
 
 VECTORS = json.loads((Path(__file__).parent / "data" / "profile-rule-vectors.json").read_text(encoding="utf-8"))
@@ -39,3 +39,8 @@ class ProfileRuleTests(unittest.TestCase):
         entries = [*VECTORS["catalogEntries"], {"id": "doc.9", "code": "Б"}]
         with self.assertRaisesRegex(ExchangeError, "catalog_ambiguous"):
             catalog_lookup(entries, "Б", import_to_dinext=True)
+
+    def test_shared_catalog_versions_match_the_server_digest(self):
+        for item in VECTORS["catalogVersions"]:
+            with self.subTest(case=item["case"]):
+                self.assertEqual(_digest(item["entries"]), item["version"])

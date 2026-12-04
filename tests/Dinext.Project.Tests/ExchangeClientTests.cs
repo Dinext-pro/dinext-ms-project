@@ -9,6 +9,7 @@ namespace Dinext.Project.Tests;
 
 public sealed class ExchangeClientTests
 {
+    private const string WorkZoneVersion = "8ffb92ce5ddb728d779e6ec33e22b16175e24aad641215948105041f989934e4";
     private const string PublishedProfile = """
         {"message":{"projectId":"P / 001","profileId":"site-default","profileVersion":3,"templateVersion":1,
           "profileHash":"fb0a5eb737217b68297f7b918b588aa97bcdea1c3caac20398d8c5cbd8654687",
@@ -39,9 +40,7 @@ public sealed class ExchangeClientTests
     [Fact]
     public async Task ResolvesVersionedLookupWithPublishedCatalog()
     {
-        var published = PublishedProfile
-            .Replace("\"direction\":\"both\"", "\"direction\":\"both\",\"transform\":{\"id\":\"lookupByCode\",\"version\":1,\"catalog\":\"catalog.workZone\"}")
-            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"catalogs\":{{\"catalog.workZone\":{{\"version\":\"{new string('b', 64)}\",\"entries\":[{{\"id\":\"work-zone-1\",\"code\":\"A\"}}]}}}},\"profile\":");
+        var published = PublishedProfileWithCatalog(WorkZoneVersion, """[{"id":"work-zone-1","code":"A"}]""");
         using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, published)));
         var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
 
@@ -49,6 +48,91 @@ public sealed class ExchangeClientTests
 
         Assert.Equal(new string('a', 64), result.RulesVersion);
         Assert.Equal("work-zone-1", result.Catalogs["catalog.workZone"].Lookup("A", importToDinext: true));
+    }
+
+    [Theory]
+    [MemberData(nameof(CatalogVersions))]
+    public async Task AcceptsServerCatalogVersionForTheDecodedEntries(string testCase, string version, string entries)
+    {
+        var published = PublishedProfileWithCatalog(version, entries);
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, published)));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var result = await client.GetEffectiveProfileAsync("P / 001", "managed-plan", "site-default");
+
+        Assert.True(result.Catalogs["catalog.workZone"].Version == version, testCase);
+    }
+
+    public static IEnumerable<object[]> CatalogVersions()
+    {
+        using var vectors = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "profile-rule-vectors.json")));
+        foreach (var item in vectors.RootElement.GetProperty("catalogVersions").EnumerateArray())
+            yield return [item.GetProperty("case").GetString()!, item.GetProperty("version").GetString()!,
+                item.GetProperty("entries").GetRawText()];
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectsCatalogEntriesThatDoNotMatchTheirVersion(bool managedSnapshot)
+    {
+        var changed = PublishedProfileWithCatalog(WorkZoneVersion, """[{"id":"work-zone-1","code":"B"}]""");
+        var response = managedSnapshot ? ManagedSnapshotResponse(changed) : changed;
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, response)));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var error = await Assert.ThrowsAsync<ExchangeException>(async () =>
+        {
+            if (managedSnapshot)
+                await client.GetManagedSnapshotAsync("P / 001", ManagedPlanId, "site-default");
+            else
+                await client.GetEffectiveProfileAsync("P / 001", "managed-plan", "site-default");
+        });
+
+        Assert.Equal("invalid_profile_catalogs", error.Code);
+    }
+
+    [Fact]
+    public async Task RejectsManagedCapabilityWithAnUnsupportedPublishedRuleVersion()
+    {
+        var published = PublishedProfile.Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":")
+            .Replace("\"mappings\":[", """
+                "rules":[{"id":"zone-values","field":"task.zone","operator":"oneOf","version":2,
+                  "severity":"warning","parameters":{"values":["A"]}}],"mappings":[
+                """);
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, ManagedSnapshotResponse(published))));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+            client.GetManagedSnapshotAsync("P / 001", ManagedPlanId, "site-default"));
+
+        Assert.Equal("profile_rule_unsupported", error.Code);
+    }
+
+    private static string PublishedProfileWithCatalog(string version, string entries) => PublishedProfile
+        .Replace("\"direction\":\"both\"", """
+            "direction":"both","transform":{"id":"lookupByCode","version":1,"catalog":"catalog.workZone"}
+            """)
+        .Replace("\"profile\":", $$"""
+            "rulesVersion":"{{new string('a', 64)}}",
+            "catalogs":{ "catalog.workZone": {"version":"{{version}}","entries":{{entries}} } },"profile":
+            """);
+
+    private static readonly Guid ManagedPlanId = Guid.Parse("0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9");
+
+    private static string ManagedSnapshotResponse(string published)
+    {
+        using var profile = JsonDocument.Parse(published);
+        var effective = profile.RootElement.GetProperty("message").GetRawText();
+        return """
+            {"message":{"planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9","siteId":"localhost",
+              "userId":"reader@example.test","serverTime":"2026-12-03T08:00:00+00:00",
+              "validFrom":"2026-12-03T08:00:00+00:00","validUntil":"2026-12-03T09:00:00+00:00",
+              "canWriteProject":true,"editableTaskIds":["T-1"],
+              "snapshot":{"schemaVersion":1,"projectId":"P / 001","revision":"r17","tasks":[
+                {"taskId":"T-1","title":"Montage","version":"v1"},{"taskId":"T-2","title":"Inspection","version":"v2"}]},
+              "effectiveProfile":PROFILE}}
+            """.Replace("PROFILE", effective);
     }
 
     [Theory]
@@ -92,19 +176,9 @@ public sealed class ExchangeClientTests
     [Fact]
     public async Task ReadsADinextSnapshotForTheBoundPlanOnLocalhost()
     {
-        var plan = Guid.Parse("0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9");
+        var plan = ManagedPlanId;
         var published = PublishedProfile.Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
-        using var profile = JsonDocument.Parse(published);
-        var effective = profile.RootElement.GetProperty("message").GetRawText();
-        var response = """
-            {"message":{"planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9","siteId":"localhost",
-              "userId":"reader@example.test","serverTime":"2026-12-03T08:00:00+00:00",
-              "validFrom":"2026-12-03T08:00:00+00:00","validUntil":"2026-12-03T09:00:00+00:00",
-              "canWriteProject":true,"editableTaskIds":["T-1"],
-              "snapshot":{"schemaVersion":1,"projectId":"P / 001","revision":"r17","tasks":[
-                {"taskId":"T-1","title":"Montage","version":"v1"},{"taskId":"T-2","title":"Inspection","version":"v2"}]},
-              "effectiveProfile":PROFILE}}
-            """.Replace("PROFILE", effective);
+        var response = ManagedSnapshotResponse(published);
         var handler = new Transport(_ => Reply(HttpStatusCode.OK, response));
         using var http = new HttpClient(handler);
         var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));

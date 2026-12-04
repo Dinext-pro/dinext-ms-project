@@ -187,7 +187,8 @@ public sealed class ExchangeClient
         catalog.Entries is not null && catalog.Entries.Count <= 5000 &&
         catalog.Entries.All(entry => entry is not null && CatalogSnapshot.ValidValue(entry.Id) && CatalogSnapshot.ValidValue(entry.Code)) &&
         catalog.Entries.Select(entry => entry.Id).Distinct(StringComparer.Ordinal).Count() == catalog.Entries.Count &&
-        catalog.Entries.Select(entry => entry.Code).Distinct(StringComparer.Ordinal).Count() == catalog.Entries.Count;
+        catalog.Entries.Select(entry => entry.Code).Distinct(StringComparer.Ordinal).Count() == catalog.Entries.Count &&
+        catalog.VersionMatchesEntries();
 
     private static bool ValidMapping(ProfileMapping mapping, string purpose) =>
         mapping is not null && LogicalKey.IsMatch(mapping.Key ?? "") &&

@@ -182,6 +182,25 @@ public sealed class MppPreviewTests
         Assert.Equal(0, full.GetProperty("period").GetInt32());
     }
 
+    [Fact]
+    public void ExtractedText8IsKeptOutsideTheScheduleShapeUsedByExports()
+    {
+        var snapshot = new MppSourceSnapshot("Synthetic", Start, Start.AddHours(2), true, "Standard",
+            Model(), [new(7, 1, null), new(17, 2, null)]);
+        var extraction = new MppExtraction("MSProject.MPP", snapshot, snapshot, [], []);
+        var ordinary = Program.CreateExtractionReport("compatibility_review_required", "MSProject.MPP14",
+            new string('a', 64), null, true, extraction);
+        var codes = new Dictionary<int, string> { [7] = "Зона Б", [17] = "" };
+        var extended = Program.CreateExtractionReport("compatibility_review_required", "MSProject.MPP14",
+            new string('a', 64), null, true, extraction with { TaskText8 = new(codes, codes) });
+
+        Assert.False(ordinary.ContainsKey("taskText8"));
+        Assert.Equal(ordinary["onOpen"]!.ToJsonString(), extended["onOpen"]!.ToJsonString());
+        Assert.Equal(ordinary["recalculated"]!.ToJsonString(), extended["recalculated"]!.ToJsonString());
+        Assert.Equal("Зона Б", extended["taskText8"]!["onOpen"]!["7"]!.GetValue<string>());
+        Assert.Equal("", extended["taskText8"]!["recalculated"]!["17"]!.GetValue<string>());
+    }
+
     [Theory]
     [InlineData(0, 7, false)]
     [InlineData(0, 4, false)]

@@ -154,7 +154,11 @@ public sealed class ManagedTitleWorkflowTests : IDisposable
         snapshot.EffectiveProfile.Profile.Mappings = [.. snapshot.EffectiveProfile.Profile.Mappings, alias];
         snapshot.EffectiveProfile.Catalogs = new Dictionary<string, CatalogSnapshot>
         {
-            ["catalog.titles"] = new() { Version = new string('c', 64), Entries = [new() { Id = "Old", Code = "Original" }] },
+            ["catalog.titles"] = new()
+            {
+                Version = "1ffa162a982b06b53da66906502040d7eecfb44e978e33ee3b61c90ebc56f590",
+                Entries = [new() { Id = "Old", Code = "Original" }],
+            },
         };
 
         Assert.NotEqual(Guid.Empty, Prepare(Open(snapshot)));

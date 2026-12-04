@@ -75,15 +75,17 @@ internal sealed partial class ProjectDesktop
         if (calendarIssues.FirstOrDefault() is { } issue)
             throw new InvalidDataException($"The draft contains an unsupported calendar feature '{issue.Code}'.");
         var model = ReadSchedule(project, tasks, resources, [(calendarName, calendar)]);
-        var fields = tasks.Select(task => new DraftTaskFields(Number(task, "UniqueID"),
-            GetNullable(task, "StartText") as string, GetNullable(task, "FinishText") as string,
-            GetNullable(task, "DurationText") as string)).ToArray();
+        var fields = tasks.Select(ReadDraftTaskFields).ToArray();
         var draftTasks = model.Tasks.Select((task, index) =>
             NormalizeDraftPlaceholder(task, fields[index], tasks[index])).ToArray();
         model = model with { Tasks = draftTasks };
         return new DraftReadback(title, calendarName, model, fields, Date(project, "ProjectStart"),
             Date(project, "ProjectFinish"), (bool)Get(project, "ScheduleFromStart"));
     }
+
+    private static DraftTaskFields ReadDraftTaskFields(object task) => new(Number(task, "UniqueID"),
+        GetNullable(task, "StartText") as string, GetNullable(task, "FinishText") as string,
+        GetNullable(task, "DurationText") as string);
 
     private static DesktopTask NormalizeDraftPlaceholder(DesktopTask task, DraftTaskFields fields, object nativeTask)
     {

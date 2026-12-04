@@ -212,7 +212,8 @@ def _insert_tasks(project_id: str, tasks: dict[int, dict], target_dates: dict) -
         if not task.has_permission("read"):
             raise ExchangeError("task_not_readable", 403)
         if (task.project != project_id or task.subject != fields["subject"] or task.status != "Open"
-                or _task_dates(task) != target_dates or task.docstatus != 0):
+                or _task_dates(task) != target_dates or task.docstatus != 0
+                or "type" in fields and (task.type or None) != fields["type"]):
             raise ExchangeError("native_task_changed", 422)
         result[str(uid)] = task.name
     return result

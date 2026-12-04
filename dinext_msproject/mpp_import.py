@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 
-from dinext_msproject import mpp_schedule
+from dinext_msproject import mpp_schedule, rules
 from dinext_msproject.exchange import ExchangeError, _digest, _valid_line
 from dinext_msproject.mpp_schedule import issue as _issue
 
@@ -232,6 +232,57 @@ def valid_worker_bindings(bindings: object) -> bool:
     )
 
 
+def _task_text8(value: object, saved: dict[int, dict], recalculated: dict[int, dict]) -> dict:
+    capture = _record(value, "onOpen", "recalculated")
+    for phase, tasks in (("onOpen", saved), ("recalculated", recalculated)):
+        values = capture[phase]
+        _require(isinstance(values, dict) and values.keys() == {str(uid) for uid in tasks}
+                 and all(isinstance(code, str) and len(code) <= 255 for code in values.values()))
+    return capture
+
+
+def _profile_task_types(profile: dict, capture: dict | None, edition: int | None, issues: list[dict], *,
+                        schedule_projection: bool) -> dict[int, tuple[str, str | None, str | None]]:
+    definition = profile["profile"]
+    mappings, active_rules = definition.get("mappings", []), definition.get("rules", [])
+    if not mappings and not active_rules and capture is None:
+        return {}
+    mapping = mappings[0] if len(mappings) == 1 else {}
+    transform = mapping.get("transform", {})
+    catalog = profile["catalogs"].get(transform.get("catalog"))
+    if (schedule_projection or mapping.get("direction") != "import"
+            or mapping.get("source") != {"doctype": "Task", "field": "type"}
+            or mapping.get("target") != {"entity": "Task", "field": "pjTaskText8"}
+            or transform.get("id") != "lookupByCode" or transform.get("version") != 1 or catalog is None
+            or capture is None):
+        issues.append(_issue("profile_fields_not_extracted", "profile", profile["profileId"], field=mapping.get("key")))
+        return {}
+    if edition != 2019:
+        issues.append(_issue("profile_text8_reader_unsupported", "profile", profile["profileId"], field=mapping["key"]))
+        return {}
+
+    key = mapping["key"]
+    resolved = {}
+    for uid, value in capture["onOpen"].items():
+        task_id = int(uid)
+        if capture["recalculated"].get(uid) != value:
+            issues.append(_issue("source_profile_value_changed", "task", task_id, field=key))
+            continue
+        code = value if value != "" else None
+        try:
+            task_type = rules.catalog_lookup(catalog["entries"], code, import_to_dinext=True)
+        except ExchangeError as error:
+            issues.append(_issue(error.code, "task", task_id, field=key))
+            continue
+        violations = rules.evaluate_rules(active_rules, {key: code}, online=True)
+        for violation in violations:
+            issue = _issue(violation["code"], "task", task_id, field=violation["field"], severity=violation["severity"])
+            issues.append({**issue, "ruleId": violation["id"]})
+        if not any(violation["severity"] == "block" for violation in violations):
+            resolved[task_id] = (key, code, task_type)
+    return resolved
+
+
 def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibility_confirmed: bool,
            worker_access: Callable[[str], bool] = lambda _id: False,
            schedule_projection: bool = False, accept_additional_baseline_loss: bool = False) -> tuple[dict, dict[int, dict]]:
@@ -244,9 +295,10 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
         detail = {key: extracted[key] for key in ("failure", "hResult") if _valid_line(extracted.get(key))}
         return {"status": status, "issues": [_issue(status, "source", source=detail or None)]}, {}
     _require(status in _EXTRACTED and extracted.get("readOnly") is True)
+    has_text8 = "taskText8" in extracted
     _record(extracted, "schemaVersion", "status", "sourceSha256", "format", "nativeFormat", "reader", "readOnly",
             "authorVersion", "onOpen", "recalculated", "issues", "scheduleDifferences", "inspectionCopyUnchanged",
-            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult")
+            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult", *(("taskText8",) if has_text8 else ()))
     _require(isinstance(extracted["nativeFormat"], str) and bool(_NATIVE_FORMAT.fullmatch(extracted["nativeFormat"]))
              and isinstance(extracted["format"], str) and extracted["format"].lower() in ("msproject.mpp14", "msproject.mpp.14"))
     _require(extracted["inspectionCopyUnchanged"] is True and extracted["calculationBeforeOpen"] == "manual"
@@ -259,6 +311,7 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     snap, recalculated = extracted["onOpen"], extracted["recalculated"]
     model, tasks, positions = _model(snap)
     adjusted, new_tasks, new_positions = _model(recalculated)
+    capture = _task_text8(extracted["taskText8"], tasks, new_tasks) if has_text8 else None
     issues = []
     if not compatibility_confirmed:
         issues.append(_issue("compatibility_confirmation_required", "source"))
@@ -321,8 +374,8 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     calendars = _calendar_review(snap["projectCalendar"], model, issues)
     if not schedule_projection and (len(calendars) > 1 or model["exceptions"] or model["statusDate"] is not None or not snap["scheduleFromStart"]):
         issues.append(_issue("project_calendar_not_supported", "project", source=sorted(calendars)))
-    if profile["profile"].get("mappings") or profile["profile"].get("rules"):
-        issues.append(_issue("profile_fields_not_extracted", "profile", profile["profileId"]))
+    profile_values = _profile_task_types(profile, capture, reader["edition"], issues,
+                                        schedule_projection=schedule_projection)
     sections = sum(task["summary"] for task in tasks.values())
     milestones = sum(task["milestone"] and not task["summary"] for task in tasks.values())
     counts = {"sections": sections, "tasks": len(tasks) - sections - milestones, "milestones": milestones,
@@ -330,11 +383,19 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
               "resources": len(resources), "assignments": len(model["assignments"])}
     order = sorted(tasks, key=lambda uid: positions[uid]["rowId"])
     rows = []
+    insert_tasks = {}
     for uid in order:
         task = tasks[uid]
         kind = "section" if task["summary"] else "milestone" if task["milestone"] else "task"
-        rows.append({**positions[uid], "name": task["name"], "kind": kind, "wbs": task["wbs"],
-                     "stored": _schedule_dates(task), "recalculated": _schedule_dates(new_tasks.get(uid))})
+        row = {**positions[uid], "name": task["name"], "kind": kind, "wbs": task["wbs"],
+               "stored": _schedule_dates(task), "recalculated": _schedule_dates(new_tasks.get(uid))}
+        fields = {"subject": task["name"]}
+        if uid in profile_values:
+            key, code, task_type = profile_values[uid]
+            row["customValues"] = {key: code}
+            fields["type"] = task_type
+        rows.append(row)
+        insert_tasks[uid] = fields
     result = {"status": status, "authorVersion": extracted["authorVersion"], "title": snap["title"], "period": {
         "stored": {"start": snap["projectStart"], "finish": snap["projectFinish"]},
         "recalculated": {"start": recalculated["projectStart"], "finish": recalculated["projectFinish"]},
@@ -342,7 +403,7 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     if schedule_projection:
         result.update({"projectionMode": "schedule_reference", "nativeRelations": native_relations})
         return result, native_tasks
-    return result, {uid: {"subject": tasks[uid]["name"]} for uid in order}
+    return result, insert_tasks
 
 
 def profile_pin(profile: dict) -> dict:
