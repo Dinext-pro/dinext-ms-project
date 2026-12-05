@@ -4,6 +4,7 @@ import base64
 import json
 import unittest
 from contextlib import ExitStack
+from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -207,6 +208,31 @@ class TestFrappeMppImport(FrappeTestCase):
         self.assertEqual(stored.get_content(), source)
         self.assertEqual(previous_path.read_bytes(), original)
         self.assertNotEqual(stored.file_url, previous.file_url)
+
+    def test_import_receipt_rejects_a_recreated_task_with_the_same_name(self):
+        preview = self.api.preview_import(**self.inputs)
+        self.assertTrue(preview["canCommit"], preview)
+        request = {**self.inputs, "preview_token": preview["previewToken"], "request_id": str(uuid4())}
+        result = self.api.commit_import(**request)
+        self.assertEqual(result.get("status"), "draft", result)
+        task_id = result["taskIds"]["9"]
+        original_creation = frappe.db.get_value("Task", task_id, "creation")
+        review_json = frappe.db.get_value(self.api._IMPORT, self.project.name, "review_json")
+        legacy_review = json.loads(review_json)
+        legacy_review.pop("taskCreatedAt", None)
+        frappe.db.set_value(self.api._IMPORT, self.project.name, "review_json", json.dumps(legacy_review))
+        self.assertEqual(self.api.commit_import(**request), result)
+
+        frappe.delete_doc("Task", task_id)
+        replacement = frappe.get_doc({"doctype": "Task", "subject": "Synthetic replacement",
+                                      "project": self.project.name}).insert()
+        self.assertEqual(replacement.name, task_id)
+        with self.subTest("historical receipt whose Task name is now used by a newer Task"):
+            self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
+        frappe.db.set_value(self.api._IMPORT, self.project.name, "review_json", review_json)
+        frappe.db.set_value("Task", task_id, "creation", original_creation - timedelta(seconds=1), update_modified=False)
+        with self.subTest("receipt with the original task creation time stored rejects an older substitute"):
+            self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
 
     def test_import_keeps_same_name_attachments_distinct_in_project(self):
         identifier = uuid4()
