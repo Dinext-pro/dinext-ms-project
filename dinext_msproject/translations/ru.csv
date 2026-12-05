@@ -98,3 +98,106 @@ Value is outside the allowed list.,Значение отсутствует в с
 Value is outside the configured range.,Значение выходит за пределы заданного диапазона.
 Values needed to evaluate the rule are unavailable.,Данные для проверки правила недоступны.
 Tasks {0},Задач · {0}
+A project with that name already exists.,Проект с таким названием уже существует.
+An import is still in progress. Try the confirmation again.,Импорт ещё выполняется. Повторите подтверждение.
+Assignment,Назначение
+Assignments,Назначения
+Blocked,Импорт заблокирован
+Calendar,Календарь
+Calendars,Календари
+Checking the import…,Проверяем данные импорта…
+Choose the MPP and its JSON report from the Windows diagnostic tool.,Выберите MPP и его отчёт JSON из диагностического инструмента Windows.
+Confirm that the additional baseline will stay in the source MPP.,Подтвердите хранение дополнительного базового плана в исходном MPP.
+Confirm the compatibility check in Microsoft Project.,Подтвердите проверку совместимости в Microsoft Project.
+Create draft from MPP,Создать черновик из MPP
+Creating the draft…,Создаём черновик…
+Dependencies,Связи
+Dependency,Связь
+Difference in minutes,Разница в минутах
+Enter the project name and company on the Project form first.,Сначала укажите название и компанию в карточке проекта.
+Expected value,Ожидаемое значение
+External resource,Внешний ресурс
+Field,Поле
+Finish,Окончание
+I checked compatibility in Microsoft Project,Я проверил совместимость в Microsoft Project
+Import failed ({0}).,Импорт завершился ошибкой ({0}).
+Import from MPP,Импорт из MPP
+Import preview,Предпросмотр импорта
+Import profile ID,ID профиля импорта
+"Import profile {0}, version {1}","Профиль импорта {0}, версия {1}"
+Keep additional baselines only in the source MPP,Оставить дополнительные базовые планы только в исходном MPP
+Leave blank to use the default import profile.,"Оставьте поле пустым, чтобы применить профиль импорта по умолчанию."
+MPP draft created.,Черновик из MPP создан.
+Microsoft Project could not read the damaged MPP.,Microsoft Project не прочитал повреждённый MPP.
+Milestones,Вехи
+Minute dependencies are stored in the imported revision.,Связи с минутной точностью сохранены в редакции графика.
+Object,Объект
+Preview import,Предпросмотр импорта
+Project,Проект
+Project recalculation changed the saved value.,При пересчёте в Project сохранённое значение изменилось.
+Reason,Причина
+Recalculated in Project,После пересчёта в Project
+Resolve the blocking issues before creating a draft.,Устраните причины блокировки перед созданием черновика.
+Resource,Ресурс
+Resource assignments are stored in the imported revision.,Назначения ресурсов сохранены в редакции графика.
+Resource mapping,Сопоставление ресурсов
+Resources,Ресурсы
+Result,Результат
+Review the result and confirm to create the draft.,Проверьте результат и подтвердите создание черновика.
+Save the Project form before importing its schedule.,Сохраните карточку проекта перед импортом графика.
+Saved in MPP,Сохранено в MPP
+Schedule,График
+Select a published import profile for this project.,Укажите опубликованный профиль импорта для этого проекта.
+Select a valid Windows diagnostic report for the MPP.,Выберите корректный отчёт диагностики MPP в Windows.
+"Select a worker or external resource for each named MPP resource, then preview again.",Сопоставьте каждый именованный ресурс с работником или отметьте его как внешний. Затем повторите предпросмотр.
+Select both the MPP file and its diagnostic report.,Выберите MPP и его диагностический отчёт.
+Source MPP file,Исходный файл MPP
+Source file,Исходный файл
+Source value,Исходное значение
+Start,Начало
+Summary tasks,Сводные задачи
+Task,Задача
+Tasks,Задачи
+The additional baseline will stay in the source MPP.,Дополнительный базовый план будет доступен в исходном MPP.
+The diagnostic report belongs to a different MPP file.,Диагностический отчёт относится к другому файлу MPP.
+"The draft uses the name, company, type and payment scheme from this Project form.","Для черновика используются название, компания, тип и схема оплаты из карточки проекта."
+The minute schedule is stored in the revision. Dinext recalculation is unverified.,График с точностью до минут сохранится в редакции. Пересчёт в Dinext ещё требует проверки.
+The project already has an initial MPP import.,Первичный импорт MPP в этот проект уже выполнен.
+The project or import profile changed. Preview the import again.,Проект или профиль импорта изменился. Повторите предпросмотр.
+The selected worker is unavailable.,Выбранный работник недоступен.
+The server response was lost. Try again.,Ответ сервера не получен. Повторите действие.
+The source MPP is password protected.,Исходный MPP защищён паролем.
+The source file is outside the supported MPP format.,Формат исходного файла MPP не поддерживается.
+The target project already has tasks.,В выбранном проекте уже есть задачи.
+The target project is outside its initial draft state.,Выбранный проект уже вышел из состояния черновика.
+The task falls outside the summary dates allowed by Dinext.,Даты задачи выходят за допустимые в Dinext границы сводной работы.
+Windows diagnostic report,Отчёт диагностики Windows
+Worker,Работник
+You do not have permission to import this schedule.,У вас нет права на импорт этого графика.
+{0} · UID {1},{0} · UID {1}
+Target project,Целевой проект
+Target project {0},Целевой проект {0}
+Company,Компания
+Payment scheme,Схема оплаты
+Tasks in the MPP,Задачи в исходном MPP
+Summary task,Сводная задача
+Milestone,Веха
+UID,UID
+WBS,ИСР
+Name,Название
+Kind,Вид
+Saved start,Исходное начало
+Saved finish,Исходное окончание
+Recalculated start,Пересчитанное начало
+Recalculated finish,Пересчитанное окончание
+Profile fields,Поля профиля
+The MPP and its report exceed the site's upload limit.,Размер MPP и отчёта превышает ограничение загрузки на сайте.
+Could not read the selected MPP file.,Не удалось прочитать выбранный файл MPP.
+Choose a file with the .mpp extension.,Выберите файл с расширением .mpp.
+Task relations are unavailable in the target project.,В целевом проекте недоступны связи задач.
+This MPP format is unsupported.,Этот формат MPP не поддерживается.
+Microsoft Project could not open the MPP.,Microsoft Project не открыл файл MPP.
+Microsoft Project did not produce a complete diagnostic report.,Microsoft Project не сформировал полный диагностический отчёт.
+"Summary task {0}, saved finish {1}","Сводная задача {0}, исходное окончание {1}"
+Diagnostic {0},Код проверки {0}
+Close,Закрыть

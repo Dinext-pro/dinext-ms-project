@@ -39,7 +39,7 @@ def main() -> None:
             "new_password": os.environ["DINEXT_MSP_BROWSER_PASSWORD"],
             "send_welcome_email": 0,
             "language": "en",
-            "roles": [{"role": "Projects Manager"}],
+            "roles": [{"role": "Projects Manager"}, {"role": "Projects User"}],
         })
         user.insert()
         for name, roles in (

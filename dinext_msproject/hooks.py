@@ -7,6 +7,8 @@ app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
 
+doctype_js = {"Project": "public/js/project_mpp_import.js"}
+
 fixtures = [{"dt": "Role", "filters": [["name", "in", [
     "MS Project Contractor Exporter", "MS Project Profile Editor", "MS Project Profile Publisher",
 ]]]}]
