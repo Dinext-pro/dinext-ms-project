@@ -71,7 +71,39 @@ class TestMppImport(unittest.TestCase):
         self.assertEqual(report["tasks"], [{"taskUniqueId": 9, "name": "Подготовка", "kind": "task",
                                            "wbs": "1", "rowId": 1, "parentUniqueId": None,
                                            "stored": {"start": None, "finish": None},
-                                           "recalculated": {"start": None, "finish": None}}])
+                                           "recalculated": {"start": None, "finish": None},
+                                           "baseline": {"start": None, "finish": None, "workMinutes": 0},
+                                           "progress": {"workMinutes": 0, "actualWorkMinutes": 0,
+                                                        "percentComplete": 0, "percentWorkComplete": 0},
+                                           "recalculatedProgress": {"workMinutes": 0, "actualWorkMinutes": 0,
+                                                                    "percentComplete": 0, "percentWorkComplete": 0}}])
+
+    def test_empty_actual_dates_do_not_make_an_unscheduled_draft_unsupported(self):
+        plan = extraction()
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["tasks"][0]["progress"]["actualDates"] = {"start": None, "finish": None}
+        report, tasks = mpp_import.review(plan, effective_profile(), {}, compatibility_confirmed=True)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(tasks, {9: {"subject": "Подготовка"}})
+        self.assertEqual(report["tasks"][0]["progress"]["actualDates"], {"start": None, "finish": None})
+
+    def test_rejects_malformed_actual_date_data(self):
+        for actual_dates in (
+            None,
+            [],
+            {"start": None},
+            {"start": None, "finish": None, "notes": "Not in the contract"},
+            {"start": True, "finish": None},
+            {"start": "2027-02-29T09:00:00", "finish": None},
+            {"start": None, "finish": "2027-03-09T09:00:00+03:00"},
+            {"start": "2027-03-09T09:00:00.000000١", "finish": None},
+            {"start": "2027-03-09", "finish": None},
+        ):
+            with self.subTest(actual_dates=actual_dates), self.assertRaisesRegex(ExchangeError, "invalid_mpp_extraction"):
+                plan = extraction()
+                for phase in ("onOpen", "recalculated"):
+                    plan[phase]["model"]["tasks"][0]["progress"]["actualDates"] = actual_dates
+                mpp_import.review(plan, effective_profile(), {}, compatibility_confirmed=True)
 
     def test_recalculates_comparison_from_both_snapshots_and_blocks_shift(self):
         plan = extraction()

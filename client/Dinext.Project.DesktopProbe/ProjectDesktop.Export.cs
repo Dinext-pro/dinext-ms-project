@@ -241,16 +241,19 @@ internal sealed partial class ProjectDesktop
         foreach (var spec in model.Tasks.Where(task => !task.Summary))
         {
             var task = tasks[spec.UniqueId];
-            if (!assignedTasks.Contains(spec.UniqueId) && spec.Progress.WorkMinutes is > 0 and var work)
+            var progress = spec.Progress;
+            if (!assignedTasks.Contains(spec.UniqueId) && progress.WorkMinutes is > 0 and var work)
                 Set(task, "Work", work);
-            if (spec.Progress.PercentComplete is > 0 and var percent)
-            {
-                Set(task, "ActualStart", spec.Schedule.Start!.Value);
+            var percent = progress.PercentComplete;
+            var dates = progress.ActualDates ?? new DesktopActualDates(
+                percent > 0 ? spec.Schedule.Start : null, percent == 100 ? spec.Schedule.Finish : null);
+            if (dates.Start is { } actualStart)
+                Set(task, "ActualStart", actualStart);
+            if (percent is > 0)
                 Set(task, "PercentComplete", percent);
-                if (percent == 100)
-                    Set(task, "ActualFinish", spec.Schedule.Finish!.Value);
-            }
-            if (!assignedTasks.Contains(spec.UniqueId) && spec.Progress.ActualWorkMinutes is > 0 and var actual)
+            if (dates.Finish is { } actualFinish)
+                Set(task, "ActualFinish", actualFinish);
+            if (!assignedTasks.Contains(spec.UniqueId) && progress.ActualWorkMinutes is > 0 and var actual)
                 Set(task, "ActualWork", actual);
         }
 

@@ -100,12 +100,29 @@
         addTable(tasks, headers, report.tasks.map(task => [task.taskUniqueId, task.wbs, task.name, kinds[task.kind],
           task.stored?.start, task.stored?.finish, task.recalculated?.start, task.recalculated?.finish,
           task.customValues]));
+        if (report.tasks.some(task => task.baseline || task.progress)) {
+          $("<h6>").text(__("Baseline and actual progress")).appendTo(tasks);
+          const actualHeaders = [__("UID"), __("Name"), __("Baseline start"), __("Baseline finish"),
+            __("Baseline work (minutes)"), __("Actual start"), __("Actual finish"), __("Work (minutes)"),
+            __("Actual work (minutes)"), __("Duration complete (%)"), __("Work complete (%)")];
+          const notCaptured = __("Not captured");
+          addTable(tasks, actualHeaders, report.tasks.map(task => {
+            const baseline = task.baseline;
+            const progress = task.progress;
+            const actual = progress?.actualDates;
+            return [task.taskUniqueId, task.name, baseline?.start, baseline?.finish, baseline?.workMinutes,
+              actual ? actual.start : notCaptured, actual ? actual.finish : notCaptured, progress?.workMinutes,
+              progress?.actualWorkMinutes, progress?.percentComplete, progress?.percentWorkComplete];
+          }));
+        }
       });
     }
     if (!report.issues.length) return;
     const reasons = {
       compatibility_confirmation_required: __("Confirm the compatibility check in Microsoft Project."),
       source_schedule_changed: __("Project recalculation changed the saved value."),
+      source_task_actual_date_changed: __("Project recalculation changed the saved actual dates."),
+      source_task_progress_changed: __("Project recalculation changed the saved progress."),
       task_outside_native_parent_dates: __("The task falls outside the summary dates allowed by Dinext."),
       target_not_empty: __("The target project already has tasks."),
       target_not_draft: __("The target project is outside its initial draft state."),
@@ -130,6 +147,12 @@
       source: __("Source file"), project: __("Project"), task: __("Task"), calendar: __("Calendar"),
       dependency: __("Dependency"), resource: __("Resource"), assignment: __("Assignment"),
     };
+    const progressFields = {
+      "progress.actualDates": __("Actual dates"), "progress.actualDates.start": __("Actual start"),
+      "progress.actualDates.finish": __("Actual finish"), "progress.workMinutes": __("Work (minutes)"),
+      "progress.actualWorkMinutes": __("Actual work (minutes)"), "progress.percentComplete": __("Duration complete (%)"),
+      "progress.percentWorkComplete": __("Work complete (%)"),
+    };
     addTable(panel, [__("Result"), __("Object"), __("Field"), __("Reason"), __("Source value"),
       __("Expected value"), __("Difference in minutes")], report.issues.map(issue => {
       const {type, id} = issue.object;
@@ -140,11 +163,12 @@
       }
       const objectLabel = object.filter(value => value != null).join(" · ");
       const reason = Object.hasOwn(reasons, issue.code) ? reasons[issue.code] : __("Diagnostic {0}", [issue.code]);
+      const field = Object.hasOwn(progressFields, issue.field) ? progressFields[issue.field] : issue.field;
       const valueDelta = typeof issue.source === "number" && typeof issue.expected === "number"
         && ["durationMinutes", "totalSlackMinutes", "freeSlackMinutes"].includes(issue.field)
         ? issue.expected - issue.source : null;
       return [issue.severity === "block" ? __("Blocked") : __("Warning"), objectLabel,
-        issue.field, reason, issue.source, issue.expected, issue.minutesDelta ?? valueDelta];
+        field, reason, issue.source, issue.expected, issue.minutesDelta ?? valueDelta];
     }));
   }
 

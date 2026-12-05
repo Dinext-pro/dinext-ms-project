@@ -32,23 +32,77 @@ public sealed class ScheduledMppTests
         Assert.Equal("Planning calendar", manifest.Snapshot.ProjectCalendar);
     }
 
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("2027-03-05T09:17:00", null)]
+    [InlineData("2027-03-05T09:17:00", "2027-03-05T10:53:00")]
+    public void ManifestPreservesKnownActualDatesAndExplicitEmptyDates(string? start, string? finish)
+    {
+        var envelope = Envelope(Snapshot());
+        var progress = envelope["snapshot"]!["model"]!["tasks"]![1]!["progress"]!;
+        progress["actualDates"] = new JsonObject { ["start"] = start, ["finish"] = finish };
+
+        var manifest = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json));
+        var dates = JsonSerializer.SerializeToElement(manifest.Snapshot.Model.Tasks[1].Progress, Json)
+            .GetProperty("actualDates");
+
+        Assert.Equal(start, dates.GetProperty("start").GetString());
+        Assert.Equal(finish, dates.GetProperty("finish").GetString());
+        Assert.False(JsonSerializer.SerializeToElement(manifest.Snapshot.Model.Tasks[2].Progress, Json)
+            .TryGetProperty("actualDates", out _));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{\"start\":null}")]
+    [InlineData("{\"start\":null,\"finish\":null,\"planned\":null}")]
+    [InlineData("{\"start\":\"2027-03-05T09:17:00+03:00\",\"finish\":null}")]
+    [InlineData("{\"start\":null,\"finish\":\"2027-03-05T10:53:01\"}")]
+    public void RejectsMalformedActualDatesInTheStrictManifest(string dates)
+    {
+        var envelope = Envelope(Snapshot());
+        envelope["snapshot"]!["model"]!["tasks"]![1]!["progress"]!["actualDates"] = JsonNode.Parse(dates);
+
+        AssertInvalid(envelope);
+    }
+
+    [Fact]
+    public void ChecksLeafActualDatesOnReopenAndSummaryDatesAfterCalculation()
+    {
+        var source = Snapshot();
+        var envelope = Envelope(source);
+        var tasks = envelope["snapshot"]!["model"]!["tasks"]!;
+        tasks[0]!["progress"]!["actualDates"] = JsonNode.Parse("""{"start":"2027-03-05T09:17:00","finish":null}""");
+        tasks[1]!["progress"]!["actualDates"] = JsonNode.Parse("""{"start":"2027-03-05T09:17:00","finish":null}""");
+        var expected = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)).Snapshot;
+
+        ScheduledMpp.AssertPreserved(source, expected, beforeCalculation: false);
+        tasks[0]!["progress"]!["actualDates"]!["start"] = null;
+        var reopened = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)).Snapshot;
+
+        ScheduledMpp.AssertPreserved(expected, reopened, beforeCalculation: true);
+        var summaryMismatch = Assert.Throws<ScheduledMppMismatch>(() =>
+            ScheduledMpp.AssertPreserved(expected, reopened, beforeCalculation: false));
+        Assert.Equal(["Model.Tasks[0].Progress.ActualDates.Start"], summaryMismatch.Fields);
+
+        tasks[1]!["progress"]!["actualDates"]!["start"] = "2027-03-05T09:18:00";
+        reopened = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)).Snapshot;
+        var leafMismatch = Assert.Throws<ScheduledMppMismatch>(() =>
+            ScheduledMpp.AssertPreserved(expected, reopened, beforeCalculation: true));
+        Assert.Equal(["Model.Tasks[1].Progress.ActualDates.Start"], leafMismatch.Fields);
+
+        tasks[1]!["progress"]!.AsObject().Remove("actualDates");
+        reopened = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)).Snapshot;
+        var missingDates = Assert.Throws<ScheduledMppMismatch>(() =>
+            ScheduledMpp.AssertPreserved(expected, reopened, beforeCalculation: true));
+        Assert.Equal(["Model.Tasks[1].Progress.ActualDates"], missingDates.Fields);
+    }
+
     [Fact]
     public void ContractorExportRequiresItsOwnManifestKind()
     {
         const string kind = "contractor-schedule";
-        var snapshot = Snapshot();
-        var model = snapshot.Model;
-        var envelope = Envelope(snapshot with
-        {
-            Title = "Contractor schedule (draft)",
-            ProjectCalendar = "Calendar 1",
-            Model = model with
-            {
-                Tasks = model.Tasks.Select((task, index) => task with { Name = $"Task {index + 1}" }).ToArray(),
-                Resources = [model.Resources[0] with { Name = "Resource 1", BaseCalendar = "Calendar 1" }],
-                Weekdays = model.Weekdays.Select(day => day with { Calendar = "Calendar 1" }).ToArray(),
-            },
-        });
+        var envelope = Envelope(ContractorSnapshot());
         Assert.Throws<InvalidDataException>(() =>
             ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
 
@@ -64,6 +118,21 @@ public sealed class ScheduledMppTests
         Assert.DoesNotContain("Internal worksite", rejected.Message, StringComparison.Ordinal);
         task["name"] = "Task 1";
         task["wbs"] = "CUSTOM-ID";
+        Assert.Throws<InvalidDataException>(() =>
+            ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("2027-03-05T09:17:00")]
+    public void ContractorManifestCannotAddActualDatesOutsideItsProjection(string? start)
+    {
+        const string kind = "contractor-schedule";
+        var envelope = Envelope(ContractorSnapshot());
+        envelope["kind"] = kind;
+        envelope["snapshot"]!["model"]!["tasks"]![1]!["progress"]!["actualDates"] =
+            new JsonObject { ["start"] = start, ["finish"] = null };
+
         Assert.Throws<InvalidDataException>(() =>
             ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
     }
@@ -274,6 +343,23 @@ public sealed class ScheduledMppTests
 
     private static void AssertInvalid(JsonObject envelope) => Assert.Throws<InvalidDataException>(() =>
         ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)));
+
+    private static MppSourceSnapshot ContractorSnapshot()
+    {
+        var snapshot = Snapshot();
+        var model = snapshot.Model;
+        return snapshot with
+        {
+            Title = "Contractor schedule (draft)",
+            ProjectCalendar = "Calendar 1",
+            Model = model with
+            {
+                Tasks = model.Tasks.Select((task, index) => task with { Name = $"Task {index + 1}" }).ToArray(),
+                Resources = [model.Resources[0] with { Name = "Resource 1", BaseCalendar = "Calendar 1" }],
+                Weekdays = model.Weekdays.Select(day => day with { Calendar = "Calendar 1" }).ToArray(),
+            },
+        };
+    }
 
     private static MppSourceSnapshot Snapshot()
     {

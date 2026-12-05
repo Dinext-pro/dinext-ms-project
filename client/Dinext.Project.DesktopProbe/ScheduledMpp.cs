@@ -51,13 +51,16 @@ internal static class ScheduledMpp
 
         CheckSnapshot(manifest.Snapshot);
         if (expectedKind == ContractorKind)
-            CheckContractorLabels(manifest.Snapshot);
+            CheckContractorProjection(manifest.Snapshot);
         return manifest;
     }
 
-    private static void CheckContractorLabels(MppSourceSnapshot snapshot)
+    private static void CheckContractorProjection(MppSourceSnapshot snapshot)
     {
         var model = snapshot.Model;
+        if (model.Tasks.Any(task => task.Progress.ActualDates is not null))
+            throw new InvalidDataException("The contractor schedule contains actual dates outside its projection.");
+
         if (snapshot.Title != "Contractor schedule (draft)" || snapshot.ProjectCalendar != "Calendar 1" ||
             !HasLabels(model.Weekdays.Select(day => day.Calendar).Distinct(StringComparer.Ordinal), "Calendar") ||
             !HasLabels(model.Resources.Select(resource => resource.Name), "Resource") ||
@@ -96,7 +99,8 @@ internal static class ScheduledMpp
     public static void AssertPreserved(MppSourceSnapshot expected, MppSourceSnapshot observed, bool beforeCalculation,
         string? phase = null)
     {
-        var fields = DesktopSnapshotComparison.Find(NormalizeIds(expected), NormalizeIds(observed))
+        var fields = DesktopSnapshotComparison.Find(NormalizeForComparison(expected, beforeCalculation),
+                NormalizeForComparison(observed, beforeCalculation))
             .Where(difference => !beforeCalculation || !difference.DerivedBeforeCalculation)
             .Select(difference => difference.Field).ToArray();
         if (fields.Length != 0)
@@ -120,7 +124,16 @@ internal static class ScheduledMpp
     private static void RequireKnownFields(JsonTypeInfo type)
     {
         foreach (var property in type.Properties)
+        {
+            if (type.Type == typeof(DesktopProgress) && property.Name == "actualDates")
+            {
+                var set = property.Set!;
+                property.Set = (progress, value) => set(progress,
+                    value ?? throw new JsonException("Expected an object with actual start and finish dates."));
+                continue;
+            }
             property.IsRequired = true;
+        }
     }
 
     private static void CheckDuplicateFields(JsonElement value)
@@ -187,6 +200,7 @@ internal static class ScheduledMpp
             (task.Constraint.Type < 2 || task.Constraint.Date.HasValue)) &&
         LocalMinute(task.Baseline.Start) && LocalMinute(task.Baseline.Finish) &&
         task.Baseline.Start.HasValue == task.Baseline.Finish.HasValue && task.Baseline.WorkMinutes is not < 0 &&
+        (task.Progress.ActualDates is not { } dates || (LocalMinute(dates.Start) && LocalMinute(dates.Finish))) &&
         task.Progress.WorkMinutes is not < 0 && task.Progress.ActualWorkMinutes is not < 0 &&
         task.Progress.ActualWorkMinutes <= task.Progress.WorkMinutes &&
         task.Progress.PercentComplete is >= 0 and <= 100 && task.Progress.PercentWorkComplete is >= 0 and <= 100;
@@ -271,7 +285,7 @@ internal static class ScheduledMpp
     private static bool LocalMinute(DateTime? value) => value is null ||
         value.Value.Kind == DateTimeKind.Unspecified && value.Value.Ticks % TimeSpan.TicksPerMinute == 0;
 
-    private static MppSourceSnapshot NormalizeIds(MppSourceSnapshot snapshot)
+    private static MppSourceSnapshot NormalizeForComparison(MppSourceSnapshot snapshot, bool beforeCalculation)
     {
         var model = snapshot.Model;
         var positions = snapshot.Positions.OrderBy(position => position.RowId).ToArray();
@@ -285,7 +299,12 @@ internal static class ScheduledMpp
                 position.ParentUniqueId is { } parent ? taskIds[parent] : null)).ToArray(),
             Model = model with
             {
-                Tasks = model.Tasks.Select(task => task with { UniqueId = taskIds[task.UniqueId] }).OrderBy(task => task.UniqueId).ToArray(),
+                Tasks = model.Tasks.Select(task => task with
+                {
+                    UniqueId = taskIds[task.UniqueId],
+                    Progress = beforeCalculation && task.Summary
+                        ? task.Progress with { ActualDates = null } : task.Progress,
+                }).OrderBy(task => task.UniqueId).ToArray(),
                 Resources = model.Resources.Select(resource => resource with { UniqueId = resourceIds[resource.UniqueId] }).ToArray(),
                 Dependencies = model.Dependencies.Select(link => link with
                 {

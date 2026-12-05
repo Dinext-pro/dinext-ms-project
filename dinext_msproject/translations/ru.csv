@@ -201,3 +201,17 @@ Microsoft Project did not produce a complete diagnostic report.,Microsoft Projec
 "Summary task {0}, saved finish {1}","Сводная задача {0}, исходное окончание {1}"
 Diagnostic {0},Код проверки {0}
 Close,Закрыть
+Baseline and actual progress,Базовый план и фактический ход
+Baseline start,Базовое начало
+Baseline finish,Базовое окончание
+Baseline work (minutes),Базовые трудозатраты в минутах
+Actual start,Фактическое начало
+Actual finish,Фактическое окончание
+Work (minutes),Трудозатраты в минутах
+Actual work (minutes),Фактические трудозатраты в минутах
+Duration complete (%),"Готовность по длительности, %"
+Work complete (%),"Готовность по трудозатратам, %"
+Not captured,Нет в отчёте
+Project recalculation changed the saved actual dates.,При пересчёте в Project сохранённые фактические даты изменились.
+Project recalculation changed the saved progress.,При пересчёте в Project сохранённый ход работ изменился.
+Actual dates,Фактические даты

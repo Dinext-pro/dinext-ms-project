@@ -64,6 +64,30 @@ class TestScheduleManifest(unittest.TestCase):
         })
         self.assertIn("Монтаж", manifest)
 
+    def test_internal_manifest_preserves_captured_actual_dates(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        snapshot = self.snapshot()
+        snapshot["model"]["tasks"][1]["progress"].update(
+            percentComplete=100, actualDates={"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"},
+        )
+        model = json.loads(schedule_manifest(str(uuid4()), snapshot))["snapshot"]["model"]
+        self.assertEqual(model["tasks"][1]["progress"]["actualDates"],
+                         {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"})
+        self.assertNotIn("actualDates", model["tasks"][2]["progress"])
+
+    def test_internal_manifest_rejects_actual_dates_outside_minute_precision(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        for actual_dates in (
+            {"start": "2027-03-09T09:17:01", "finish": None},
+            {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00.0000001"},
+        ):
+            with self.subTest(actual_dates=actual_dates), self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                snapshot = self.snapshot()
+                snapshot["model"]["tasks"][1]["progress"]["actualDates"] = actual_dates
+                schedule_manifest(str(uuid4()), snapshot)
+
     def test_schedule_manifest_blocks_mixed_or_nonfinite_input(self):
         from dinext_msproject.mpp_export import schedule_manifest
 
@@ -104,6 +128,43 @@ class TestScheduleManifest(unittest.TestCase):
 
 
 class TestContractorScheduleManifest(unittest.TestCase):
+    def test_reproducible_actual_dates_are_kept_out_of_the_contractor_manifest(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest
+
+        for percent, start, finish in (
+            (0, None, None),
+            (50, "2027-03-09T09:00:00", None),
+            (100, "2027-03-09T09:00:00.0000000", "2027-03-10T11:00:00"),
+        ):
+            with self.subTest(percent=percent):
+                snapshot = TestScheduleManifest.snapshot()
+                snapshot["model"]["tasks"][1]["progress"].update(
+                    percentComplete=percent, actualDates={"start": start, "finish": finish},
+                )
+                manifest = json.loads(contractor_schedule_manifest(str(uuid4()), snapshot))
+                task = manifest["snapshot"]["model"]["tasks"][1]
+                self.assertEqual(task["progress"], {"workMinutes": 0, "actualWorkMinutes": 0,
+                                                    "percentComplete": percent, "percentWorkComplete": 0})
+
+    def test_contractor_manifest_rejects_actual_dates_its_projection_cannot_reproduce(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest
+
+        for percent, start, finish in (
+            (0, "2027-03-09T09:00:00", None),
+            (50, "2027-03-09T09:01:00", None),
+            (50, "2027-03-09T09:00:00", "2027-03-10T11:00:00"),
+            (100, "2027-03-09T09:00:00", "2027-03-10T10:59:00"),
+            (100, "2027-03-09T09:00:00", None),
+        ):
+            with self.subTest(percent=percent, start=start, finish=finish), self.assertRaisesRegex(
+                ExchangeError, "unsupported_export_schedule",
+            ):
+                snapshot = TestScheduleManifest.snapshot()
+                snapshot["model"]["tasks"][1]["progress"].update(
+                    percentComplete=percent, actualDates={"start": start, "finish": finish},
+                )
+                contractor_schedule_manifest(str(uuid4()), snapshot)
+
     def test_rejects_dates_and_lags_outside_native_writer_limits(self):
         from dinext_msproject.mpp_export import contractor_schedule_manifest
 

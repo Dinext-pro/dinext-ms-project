@@ -78,6 +78,24 @@ class TestFrappeMppSchedule(FrappeTestCase):
         revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"], lock=True)
         self.assertEqual(revision["recalculated"]["model"]["dependencies"][0]["lagUnit"], 7)
 
+    def test_actual_dates_remain_in_revision_without_posting_native_progress(self):
+        actual_dates = {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"}
+        progress = {"workMinutes": 480, "actualWorkMinutes": 480, "percentComplete": 100,
+                    "percentWorkComplete": 100, "actualDates": actual_dates}
+        for phase in ("onOpen", "recalculated"):
+            self.inputs["extraction"][phase]["model"]["tasks"][1]["progress"] = progress
+
+        result = self.confirm()
+        revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"])
+        for phase in ("stored", "recalculated"):
+            self.assertEqual(revision[phase]["model"]["tasks"][1]["progress"], progress)
+        task = frappe.get_doc("Task", result["taskIds"]["10"])
+        self.assertEqual(task.status, "Open")
+        for field in ("act_start_date", "act_end_date", "progress", "actual_time"):
+            self.assertFalse(task.get(field), field)
+        for doctype in ("Timesheet Detail", "GL Entry"):
+            self.assertFalse(frappe.db.exists(doctype, {"project": self.project.name}), doctype)
+
     def _resource_workers(self):
         marker = uuid4().hex
         users = [frappe.get_doc({"doctype": "User", "email": f"mpp-worker-{index}-{marker}@example.invalid",

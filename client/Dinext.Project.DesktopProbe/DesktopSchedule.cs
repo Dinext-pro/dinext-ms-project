@@ -5,7 +5,12 @@ namespace Dinext.Project.DesktopProbe;
 internal sealed record DesktopTaskSchedule(DateTime? Start, DateTime? Finish, int? DurationMinutes, bool? Critical,
     int? TotalSlackMinutes, int? FreeSlackMinutes);
 internal sealed record DesktopBaseline(DateTime? Start, DateTime? Finish, int? WorkMinutes);
-internal sealed record DesktopProgress(int? WorkMinutes, int? ActualWorkMinutes, int? PercentComplete, int? PercentWorkComplete);
+internal sealed record DesktopActualDates(DateTime? Start, DateTime? Finish);
+internal sealed record DesktopProgress(int? WorkMinutes, int? ActualWorkMinutes, int? PercentComplete, int? PercentWorkComplete)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DesktopActualDates? ActualDates { get; init; }
+}
 internal sealed record DesktopConstraint(int? Type, DateTime? Date, DateTime? Deadline);
 internal sealed record DesktopTask(int UniqueId, string Name, string Wbs, int OutlineLevel, bool Manual, bool Summary,
     bool Milestone, int? Type, bool? EffortDriven, string? Calendar, DesktopTaskSchedule Schedule, DesktopBaseline Baseline,

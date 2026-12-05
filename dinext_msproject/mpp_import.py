@@ -17,9 +17,11 @@ from dinext_msproject.profiles import _column_kind
 _OLE_SIGNATURE = bytes.fromhex("d0cf11e0a1b11ae1")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _NATIVE_FORMAT = re.compile(r"MSProject\.MPP(?:\.\d+)?", re.IGNORECASE)
-_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?")
+_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?", re.ASCII)
 _MODEL_ARRAYS = ("tasks", "dependencies", "assignments", "resources", "weekdays", "exceptions")
 _SCHEDULE = ("start", "finish", "durationMinutes", "critical", "totalSlackMinutes", "freeSlackMinutes")
+_PROGRESS_MINUTE_FIELDS = ("workMinutes", "actualWorkMinutes")
+_PROGRESS_FIELDS = (*_PROGRESS_MINUTE_FIELDS, "percentComplete", "percentWorkComplete")
 _PROFILE_IDENTITY = ("profileId", "profileVersion", "templateVersion", "profileHash", "rulesVersion")
 _MAX_ROWS = 5000
 _REJECTED = ("wrong_format", "unsupported_mpp_format", "corrupt_mpp", "password_protected",
@@ -123,8 +125,14 @@ def _model(snapshot: object) -> tuple[dict, dict[int, dict], dict[int, dict]]:
         _date(baseline["start"])
         _date(baseline["finish"])
         _require(baseline["workMinutes"] is None or type(baseline["workMinutes"]) is int)
-        progress = _record(task["progress"], "workMinutes", "actualWorkMinutes", "percentComplete", "percentWorkComplete")
-        _require(all(value is None or type(value) is int for value in progress.values()))
+        progress = task["progress"]
+        optional_fields = ("actualDates",) if isinstance(progress, dict) and "actualDates" in progress else ()
+        _record(progress, *_PROGRESS_FIELDS, *optional_fields)
+        _require(all(progress[field] is None or type(progress[field]) is int for field in _PROGRESS_FIELDS))
+        if optional_fields:
+            actual_dates = _record(progress["actualDates"], "start", "finish")
+            _date(actual_dates["start"])
+            _date(actual_dates["finish"])
         constraint = _record(task["constraint"], "type", "date", "deadline")
         _date(constraint["date"])
         _date(constraint["deadline"])
@@ -146,8 +154,9 @@ def _compare(saved: dict[int, dict], recalculated: dict[int, dict], report: list
             report.append(_issue("source_task_set_changed", "task", uid, source=before is not None,
                                  expected=after is not None))
             continue
-        if any(before[key] != after[key] for key in before if key != "schedule"):
+        if any(before[key] != after[key] for key in before if key not in ("schedule", "progress")):
             report.append(_issue("source_task_changed", "task", uid))
+        _compare_progress(uid, before["progress"], after["progress"], report)
         for field in _SCHEDULE:
             original, calculated = before["schedule"][field], after["schedule"][field]
             if original == calculated:
@@ -158,6 +167,42 @@ def _compare(saved: dict[int, dict], recalculated: dict[int, dict], report: list
             severity = "warning" if schedule_projection and field in ("critical", "totalSlackMinutes", "freeSlackMinutes") else "block"
             report.append(_issue("source_schedule_changed", "task", uid, field=field, source=original,
                                  expected=calculated, delta=delta, severity=severity))
+
+
+def _compare_progress(uid: int, before: dict, after: dict, report: list[dict]) -> None:
+    for field in _PROGRESS_FIELDS:
+        original, calculated = before[field], after[field]
+        if original == calculated:
+            continue
+        delta = None
+        if field in _PROGRESS_MINUTE_FIELDS and original is not None and calculated is not None:
+            delta = calculated - original
+        report.append(_issue("source_task_progress_changed", "task", uid, field=f"progress.{field}",
+                             source=original, expected=calculated, delta=delta))
+    _compare_actual_dates(uid, before.get("actualDates"), after.get("actualDates"), report)
+
+
+def _compare_actual_dates(uid: int, before: dict | None, after: dict | None, report: list[dict]) -> None:
+    if before == after:
+        return
+    if before is None or after is None:
+        report.append(_issue("source_task_actual_date_changed", "task", uid, field="progress.actualDates",
+                             source=before, expected=after))
+        return
+    for field in ("start", "finish"):
+        original, calculated = before[field], after[field]
+        if original == calculated:
+            continue
+        delta = None
+        if original is not None and calculated is not None:
+            seconds = (_date(calculated) - _date(original)).total_seconds()
+            # Project timestamps can include a seventh fractional digit.
+            seconds += (int(calculated[26:] or "0") - int(original[26:] or "0")) * 1e-7
+            if not seconds:
+                continue
+            delta = seconds / 60
+        report.append(_issue("source_task_actual_date_changed", "task", uid, field=f"progress.actualDates.{field}",
+                             source=original, expected=calculated, delta=delta))
 
 
 def _unsupported_task(task: dict, position: dict) -> list[str]:
@@ -171,7 +216,8 @@ def _unsupported_task(task: dict, position: dict) -> list[str]:
         unsupported.append("task_schedule_not_supported")
     if baseline["start"] is not None or baseline["finish"] is not None or baseline["workMinutes"] not in (None, 0):
         unsupported.append("task_baseline_not_supported")
-    if any(value not in (None, 0) for value in progress.values()):
+    if (any(progress[field] not in (None, 0) for field in _PROGRESS_FIELDS)
+            or any(value is not None for value in progress.get("actualDates", {}).values())):
         unsupported.append("task_progress_not_supported")
     if constraint["date"] is not None or constraint["deadline"] is not None or constraint["type"] not in (None, 0):
         unsupported.append("task_constraint_not_supported")
@@ -401,9 +447,12 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     insert_tasks = {}
     for uid in order:
         task = tasks[uid]
+        recalculated_task = new_tasks.get(uid)
         kind = "section" if task["summary"] else "milestone" if task["milestone"] else "task"
         row = {**positions[uid], "name": task["name"], "kind": kind, "wbs": task["wbs"],
-               "stored": _schedule_dates(task), "recalculated": _schedule_dates(new_tasks.get(uid))}
+               "stored": _schedule_dates(task), "recalculated": _schedule_dates(recalculated_task),
+               "baseline": dict(task["baseline"]), "progress": deepcopy(task["progress"]),
+               "recalculatedProgress": deepcopy(recalculated_task["progress"]) if recalculated_task is not None else None}
         fields = {"subject": task["name"]}
         if uid in profile_values:
             key, code, task_type = profile_values[uid]

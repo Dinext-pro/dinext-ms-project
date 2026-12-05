@@ -155,6 +155,8 @@ def schedule_manifest(revision_id: str, snapshot: dict) -> str:
 def contractor_schedule_manifest(revision_id: str, snapshot: dict) -> str:
     """Build a native schedule from explicitly allowed fields and release-local aliases."""
     model, tasks, positions = _check_export_schedule(snapshot)
+    if any(not _contractor_actual_dates_reproducible(task) for task in tasks.values()):
+        raise ExchangeError("unsupported_export_schedule", 422)
     calendars = _calendar_aliases(snapshot["projectCalendar"], model)
     ordered_positions = sorted(positions.values(), key=lambda position: position["rowId"])
     task_ids = {row["taskUniqueId"]: index for index, row in enumerate(ordered_positions, 1)}
@@ -252,6 +254,19 @@ def _fields(row: dict, *names: str) -> dict:
     return {name: row[name] for name in names}
 
 
+def _contractor_actual_dates_reproducible(task: dict) -> bool:
+    progress = task["progress"]
+    dates = progress.get("actualDates")
+    if dates is None:
+        return True
+    # The contractor writer receives the numeric progress fields and forecast dates.
+    percent = progress["percentComplete"] or 0
+    start = task["schedule"]["start"] if percent > 0 else None
+    finish = task["schedule"]["finish"] if percent == 100 else None
+    return (mpp_import._date(dates["start"]) == mpp_import._date(start)
+            and mpp_import._date(dates["finish"]) == mpp_import._date(finish))
+
+
 def _check_export_schedule(snapshot: dict) -> tuple[dict, dict[int, dict], dict[int, dict]]:
     # The snapshot comes from the validated, permission-checked schedule revision.
     model, tasks, positions = mpp_import._model(snapshot)
@@ -299,7 +314,7 @@ def _exportable_task(task: dict) -> bool:
     schedule = task["schedule"]
     baseline = task["baseline"]
     dates = (schedule["start"], schedule["finish"], constraint["date"], constraint["deadline"],
-             baseline["start"], baseline["finish"])
+             baseline["start"], baseline["finish"], *task["progress"].get("actualDates", {}).values())
     if (not _valid_line(task["wbs"]) or task["outlineLevel"] > 32767 or not all(map(_whole_minute, dates))
             or (task["milestone"] and schedule["durationMinutes"] != 0)):
         return False

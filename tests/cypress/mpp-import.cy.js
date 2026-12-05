@@ -30,7 +30,10 @@ describe('Initial MPP import from a Project form', () => {
       target: {projectName: 'Synthetic target', company: 'Synthetic company'},
       tasks: [{taskUniqueId: 11, name: 'Review concrete', wbs: '1.2', kind: 'task',
         stored: {start: '2019-08-12T08:00:00', finish: '2019-08-12T09:00:00'},
-        recalculated: {start: '2019-08-12T08:30:00', finish: '2019-08-12T09:30:00'}}],
+        recalculated: {start: '2019-08-12T08:30:00', finish: '2019-08-12T09:30:00'},
+        baseline: {start: '2019-08-09T08:00:00', finish: '2019-08-09T09:00:00', workMinutes: 60},
+        progress: {workMinutes: 60, actualWorkMinutes: 12, percentComplete: 45, percentWorkComplete: 20,
+          actualDates: {start: '2019-08-12T08:15:00', finish: null}}}],
       issues: [{ severity: 'block', code: 'source_schedule_changed', object: {type: 'task', id: 11},
         field: 'start', source: '2019-08-12T08:00:00',
         expected: '2019-08-12T08:30:00', minutesDelta: 30,
@@ -47,6 +50,11 @@ describe('Initial MPP import from a Project form', () => {
     modal().should('contain.text', 'Synthetic target');
     modal().contains('summary', 'Tasks in the MPP').click();
     modal().find('details').should('contain.text', 'Review concrete').and('contain.text', '2019-08-12T09:30:00');
+    modal().contains('h6', 'Baseline and actual progress').should('be.visible');
+    modal().contains('td', /^2019-08-09T08:00:00$/).should('exist');
+    modal().contains('td', /^2019-08-12T08:15:00$/).should('exist');
+    modal().contains('td', /^45$/).should('exist');
+    modal().contains('td', /^20$/).should('exist');
     cy.window().then(win => win.frappe.ui.set_theme('dark'));
     cy.get('html').should('have.attr', 'data-theme', 'dark');
     modal().should('contain.text', 'Blocked').and('contain.text', '2019-08-12T08:30:00');

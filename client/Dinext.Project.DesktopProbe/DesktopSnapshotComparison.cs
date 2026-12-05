@@ -27,7 +27,10 @@ internal static class DesktopSnapshotComparison
             foreach (var property in expected.EnumerateObject())
             {
                 var path = string.IsNullOrEmpty(field) ? property.Name : $"{field}.{property.Name}";
-                FindDifferences(property.Value, actual.GetProperty(property.Name), path, differences);
+                if (actual.TryGetProperty(property.Name, out var observed))
+                    FindDifferences(property.Value, observed, path, differences);
+                else
+                    differences.Add(new DesktopDifference(path, property.Value, JsonSerializer.SerializeToElement<object?>(null)));
             }
         }
         else if (expected.ValueKind == JsonValueKind.Array && actual.ValueKind == JsonValueKind.Array)

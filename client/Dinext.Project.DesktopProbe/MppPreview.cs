@@ -89,8 +89,10 @@ internal static class MppPreview
                 continue;
             }
 
-            var oldValues = before[id].Single().Schedule;
-            var newValues = after[id].Single().Schedule;
+            var oldTask = before[id].Single();
+            var newTask = after[id].Single();
+            var oldValues = oldTask.Schedule;
+            var newValues = newTask.Schedule;
             AddChange(changes, id, "start", oldValues.Start, newValues.Start, (newValues.Start - oldValues.Start)?.TotalMinutes, true);
             AddChange(changes, id, "finish", oldValues.Finish, newValues.Finish, (newValues.Finish - oldValues.Finish)?.TotalMinutes, true);
             AddChange(changes, id, "durationMinutes", oldValues.DurationMinutes, newValues.DurationMinutes,
@@ -100,6 +102,13 @@ internal static class MppPreview
                 newValues.TotalSlackMinutes - oldValues.TotalSlackMinutes, false);
             AddChange(changes, id, "freeSlackMinutes", oldValues.FreeSlackMinutes, newValues.FreeSlackMinutes,
                 newValues.FreeSlackMinutes - oldValues.FreeSlackMinutes, false);
+            if (oldTask.Progress.ActualDates is { } oldActual && newTask.Progress.ActualDates is { } newActual)
+            {
+                AddChange(changes, id, "actualStart", oldActual.Start, newActual.Start,
+                    (newActual.Start - oldActual.Start)?.TotalMinutes, true);
+                AddChange(changes, id, "actualFinish", oldActual.Finish, newActual.Finish,
+                    (newActual.Finish - oldActual.Finish)?.TotalMinutes, true);
+            }
         }
         return changes.ToArray();
     }
@@ -124,8 +133,8 @@ internal static class MppPreview
             yield return new("recalculation_changed_project_settings");
         }
 
-        var originalTasks = original.Tasks.Select(task => task with { Schedule = EmptyTaskSchedule }).ToHashSet();
-        var calculatedTasks = calculated.Tasks.Select(task => task with { Schedule = EmptyTaskSchedule });
+        var originalTasks = original.Tasks.Select(TaskInputs).ToHashSet();
+        var calculatedTasks = calculated.Tasks.Select(TaskInputs);
         if (!originalTasks.SetEquals(calculatedTasks) || !saved.Positions.ToHashSet().SetEquals(recalculated.Positions))
             yield return new("recalculation_changed_task_inputs");
         if (!original.Dependencies.ToHashSet().SetEquals(calculated.Dependencies))
@@ -139,6 +148,12 @@ internal static class MppPreview
         {
             yield return new("recalculation_changed_calendars");
         }
+
+        static DesktopTask TaskInputs(DesktopTask task) => task with
+        {
+            Schedule = EmptyTaskSchedule,
+            Progress = task.Progress with { ActualDates = null },
+        };
     }
 
     public static IReadOnlyList<MppPreviewIssue> CheckStructure(DesktopSchedule model)

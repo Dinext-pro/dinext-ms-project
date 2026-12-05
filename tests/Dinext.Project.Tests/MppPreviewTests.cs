@@ -21,6 +21,44 @@ public sealed class MppPreviewTests
     }
 
     [Fact]
+    public void ActualDateChangeProducesAPreviewDifferenceWithItsMinuteOffset()
+    {
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var before = JsonSerializer.Deserialize<DesktopProgress>(
+            """{"percentComplete":50,"actualDates":{"start":"2027-03-05T09:17:00","finish":null}}""", json)!;
+        var after = JsonSerializer.Deserialize<DesktopProgress>(
+            """{"percentComplete":50,"actualDates":{"start":"2027-03-05T09:18:00","finish":null}}""", json)!;
+        var model = Model();
+        var saved = model with { Tasks = [model.Tasks[0] with { Progress = before }, model.Tasks[1]] };
+        var recalculated = model with { Tasks = [model.Tasks[0] with { Progress = after }, model.Tasks[1]] };
+        var original = new MppSourceSnapshot("Synthetic", Start, Start.AddHours(2), true, "Standard",
+            saved, [new(7, 1, null), new(17, 2, null)]);
+
+        Assert.Empty(MppPreview.CheckRecalculatedInputs(original, original with { Model = recalculated }));
+        var difference = Assert.Single(MppPreview.CompareSchedules(saved, recalculated));
+        Assert.Equal(7, difference.TaskUniqueId);
+        Assert.Equal("actualStart", difference.Field);
+        Assert.Equal("2027-03-05T09:17:00", difference.Saved.GetString());
+        Assert.Equal("2027-03-05T09:18:00", difference.Recalculated.GetString());
+        Assert.Equal(1, difference.MinutesDelta);
+        Assert.True(difference.RequiresReview);
+    }
+
+    [Fact]
+    public void RecalculationStillReportsNumericProgressAsChangedTaskInput()
+    {
+        var model = Model();
+        var task = model.Tasks[0];
+        var updated = task with { Progress = task.Progress with { PercentComplete = 50 } };
+        var original = new MppSourceSnapshot("Synthetic", Start, Start.AddHours(2), true, "Standard",
+            model, [new(7, 1, null), new(17, 2, null)]);
+        var recalculated = original with { Model = model with { Tasks = [updated, model.Tasks[1]] } };
+
+        var issue = Assert.Single(MppPreview.CheckRecalculatedInputs(original, recalculated));
+        Assert.Equal("recalculation_changed_task_inputs", issue.Code);
+    }
+
+    [Fact]
     public void CalculatedSlackIsReportedSeparatelyFromSavedScheduleDates()
     {
         var saved = Model();

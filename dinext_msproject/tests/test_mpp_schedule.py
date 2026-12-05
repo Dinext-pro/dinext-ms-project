@@ -159,6 +159,99 @@ class TestMppSchedule(TestCase):
         codes = {issue["code"] for issue in report["issues"] if issue["severity"] == "block"}
         self.assertTrue({"unsupported_minute_lag", "source_schedule_changed"} <= codes, report)
 
+    def test_actual_minutes_are_visible_in_preview_and_retained_in_both_revision_snapshots(self):
+        plan = scheduled_plan()
+        baseline = {"start": "2027-03-09T08:00:00", "finish": "2027-03-10T10:00:00", "workMinutes": 510}
+        actual_dates = {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"}
+        progress = {"workMinutes": 480, "actualWorkMinutes": 480, "percentComplete": 100,
+                    "percentWorkComplete": 100, "actualDates": actual_dates}
+        for phase in ("onOpen", "recalculated"):
+            task = plan[phase]["model"]["tasks"][1]
+            task.update(baseline=deepcopy(baseline), progress=deepcopy(progress))
+
+        report, tasks = self.review(plan)
+        self.assertFalse(any(item["severity"] == "block" for item in report["issues"]), report)
+        row = next(row for row in report["tasks"] if row["taskUniqueId"] == 10)
+        self.assertEqual(row["baseline"], baseline)
+        self.assertEqual(row["stored"], {"start": "2027-03-09T09:00:00", "finish": "2027-03-10T11:00:00"})
+        self.assertEqual(row["progress"], progress)
+        self.assertEqual(row["recalculatedProgress"], progress)
+        self.assertEqual(tasks[10], {"subject": "Монтаж", "start": "2027-03-09", "finish": "2027-03-10",
+                                     "isGroup": False, "isMilestone": False, "parentUid": 9})
+
+        snapshot = mpp_import.revision_snapshot(plan, effective_profile(), {}, {"9": "Group", "10": "A", "11": "B"})
+        plan["onOpen"]["model"]["tasks"][1]["progress"]["actualDates"]["start"] = None
+        for phase in ("stored", "recalculated"):
+            self.assertEqual(snapshot[phase]["model"]["tasks"][1]["progress"], progress)
+
+    def test_actual_date_changes_report_values_and_signed_minute_difference(self):
+        plan = scheduled_plan()
+        plan["onOpen"]["model"]["tasks"][1]["progress"]["actualDates"] = {
+            "start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00",
+        }
+        plan["recalculated"]["model"]["tasks"][1]["progress"]["actualDates"] = {
+            "start": "2027-03-09T09:11:00", "finish": None,
+        }
+
+        report, _ = self.review(plan)
+        issues = [item for item in report["issues"] if item["severity"] == "block"]
+        self.assertEqual(issues, [
+            {"code": "source_task_actual_date_changed", "severity": "block", "object": {"type": "task", "id": 10},
+             "field": "progress.actualDates.start", "source": "2027-03-09T09:17:00", "expected": "2027-03-09T09:11:00",
+             "minutesDelta": -6},
+            {"code": "source_task_actual_date_changed", "severity": "block", "object": {"type": "task", "id": 10},
+             "field": "progress.actualDates.finish", "source": "2027-03-10T10:43:00", "expected": None,
+             "minutesDelta": None},
+        ])
+
+    def test_progress_changes_report_each_field_and_only_deltas_in_minutes(self):
+        plan = scheduled_plan()
+        plan["onOpen"]["model"]["tasks"][1]["progress"].update(
+            workMinutes=480, actualWorkMinutes=120, percentComplete=25, percentWorkComplete=25,
+        )
+        recalculated = plan["recalculated"]["model"]["tasks"]
+        recalculated[1]["progress"].update(
+            workMinutes=465, actualWorkMinutes=129, percentComplete=30, percentWorkComplete=28,
+        )
+        recalculated[2]["progress"]["workMinutes"] = None
+
+        report, _ = self.review(plan)
+        self.assertEqual([item for item in report["issues"] if item["severity"] == "block"], [
+            {"code": "source_task_progress_changed", "severity": "block", "object": {"type": "task", "id": uid},
+             "field": field, "source": source, "expected": expected, "minutesDelta": delta}
+            for uid, field, source, expected, delta in (
+                (10, "progress.workMinutes", 480, 465, -15),
+                (10, "progress.actualWorkMinutes", 120, 129, 9),
+                (10, "progress.percentComplete", 25, 30, None),
+                (10, "progress.percentWorkComplete", 25, 28, None),
+                (11, "progress.workMinutes", 0, None, None),
+            )
+        ])
+
+    def test_missing_recalculated_actual_dates_are_not_treated_as_captured_empty_dates(self):
+        plan = scheduled_plan()
+        plan["onOpen"]["model"]["tasks"][1]["progress"]["actualDates"] = {"start": None, "finish": None}
+
+        report, _ = self.review(plan)
+        self.assertEqual([item for item in report["issues"] if item["severity"] == "block"], [
+            {"code": "source_task_actual_date_changed", "severity": "block", "object": {"type": "task", "id": 10},
+             "field": "progress.actualDates", "source": {"start": None, "finish": None}, "expected": None,
+             "minutesDelta": None},
+        ])
+
+    def test_actual_date_comparison_preserves_fractional_precision(self):
+        plan = scheduled_plan()
+        plan["onOpen"]["model"]["tasks"][1]["progress"]["actualDates"] = {"start": "2027-03-09T09:17:00", "finish": None}
+        progress = plan["recalculated"]["model"]["tasks"][1]["progress"]
+        progress["actualDates"] = {"start": "2027-03-09T09:17:00.0000000", "finish": None}
+        report, _ = self.review(plan)
+        self.assertFalse(any(item["severity"] == "block" for item in report["issues"]), report)
+
+        progress["actualDates"]["start"] = "2027-03-09T09:17:00.0000001"
+        report, _ = self.review(plan)
+        difference = next(item for item in report["issues"] if item["code"] == "source_task_actual_date_changed")
+        self.assertAlmostEqual(difference["minutesDelta"], 1e-7 / 60, places=15)
+
     def test_preserves_unassigned_unnamed_resources_and_blocks_anonymous_assignments(self):
         plan = scheduled_plan()
         for phase in ("onOpen", "recalculated"):

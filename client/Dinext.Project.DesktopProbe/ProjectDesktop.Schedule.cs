@@ -67,7 +67,10 @@ internal sealed partial class ProjectDesktop
                 manual ? null : ReadNumber(task, "FreeSlack")),
             new DesktopBaseline(Date(task, "BaselineStart"), Date(task, "BaselineFinish"), ReadNumber(task, "BaselineWork")),
             new DesktopProgress(ReadNumber(task, "Work"), ReadNumber(task, "ActualWork"), ReadNumber(task, "PercentComplete"),
-                ReadNumber(task, "PercentWorkComplete")),
+                ReadNumber(task, "PercentWorkComplete"))
+            {
+                ActualDates = new(ReadActualDate(task, "ActualStart"), ReadActualDate(task, "ActualFinish")),
+            },
             new DesktopConstraint(summary ? null : Number(task, "ConstraintType"),
                 summary ? null : Date(task, "ConstraintDate"), summary ? null : Date(task, "Deadline")));
     }
@@ -152,6 +155,9 @@ internal sealed partial class ProjectDesktop
         var value = ReadDate(GetNullable(item, property));
         return value is { } date ? date.AddTicks(-(date.Ticks % TimeSpan.TicksPerMinute)) : null;
     }
+
+    private static DateTime? ReadActualDate(object task, string property) =>
+        ReadDate(GetNullable(task, property)) is { } date ? DateTime.SpecifyKind(date, DateTimeKind.Unspecified) : null;
 
     private static int? Time(object item, string property)
     {
