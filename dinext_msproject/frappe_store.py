@@ -42,13 +42,18 @@ class FrappeExchangeStore:
     def authorize_project(self, project_id: str) -> None:
         self.read_project(project_id)
 
-    def visible_tasks(self, project_id: str) -> list[TaskRecord]:
+    def visible_tasks(self, project_id: str, *, task_ids: set[str] | None = None) -> list[TaskRecord]:
         if "subject" not in get_permitted_fields("Task", permission_type="read"):
             raise ExchangeError("task_title_not_readable", 403)
+        filters: dict = {"project": project_id}
+        if task_ids is not None:
+            if not task_ids:
+                return []
+            filters["name"] = ("in", sorted(task_ids))
         try:
             rows = frappe.get_list(
                 "Task",
-                filters={"project": project_id},
+                filters=filters,
                 fields=["name", "subject", "modified"],
                 order_by="name asc",
                 page_length=_TASK_LIMIT + 1,

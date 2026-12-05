@@ -106,6 +106,7 @@ class TestFrappeMppImport(FrappeTestCase):
         result = self.api.commit_import(**request)
         self.assertEqual(result.get("status"), "draft", result)
         self.assertEqual(self.api.commit_import(**request), result)
+        self.assertEqual(frappe.db.get_value("MS Project Initial Import", self.project.name, "project"), self.project.name)
         self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 1)
         task = frappe.get_doc("Task", result["taskIds"]["9"])
         self.assertEqual(task.subject, "Подготовка")

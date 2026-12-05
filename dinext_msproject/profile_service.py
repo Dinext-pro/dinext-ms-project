@@ -22,8 +22,7 @@ PUBLISHER = "MS Project Profile Publisher"
 _PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
-class EffectiveProfileResponse(TypedDict):
-    projectId: str
+class PublishedProfile(TypedDict):
     profileId: str
     profileVersion: int
     templateVersion: int
@@ -31,6 +30,10 @@ class EffectiveProfileResponse(TypedDict):
     rulesVersion: str
     profile: dict
     catalogs: dict[str, rules.CatalogSnapshot]
+
+
+class EffectiveProfileResponse(PublishedProfile):
+    projectId: str
 
 
 def authorize(*allowed: str) -> set[str]:
@@ -325,9 +328,14 @@ def activate(profile_id: str, request_id: str, preview_token: str, expected_acti
 
 def resolve(project_id: str, purpose: str, profile_id: str | None, *, lock: bool = False) -> EffectiveProfileResponse:
     project = FrappeExchangeStore().read_project(project_id)
+    project_type = frappe.db.get_value("Project Type", project.project_type, "name") if project.project_type else None
+    return {"projectId": project.name, **resolve_for_project_type(project_type, purpose, profile_id, lock=lock)}
+
+
+def resolve_for_project_type(project_type: str | None, purpose: str, profile_id: str | None,
+                             *, lock: bool = False) -> PublishedProfile:
     if purpose not in profiles.TEMPLATES:
         raise ExchangeError("unsupported_template", 422)
-    project_type = frappe.db.get_value("Project Type", project.project_type, "name") if project.project_type else None
     filters = {"purpose": purpose, "active_version": [">", 0]}
     if profile_id is not None:
         filters["name"] = _validate_id(profile_id)
@@ -348,5 +356,5 @@ def resolve(project_id: str, purpose: str, profile_id: str | None, *, lock: bool
     if report["profileHash"] != record.profile_hash:
         raise ExchangeError("profile_incompatible", 409)
     return {**_pin(selected.name, selected.active_version, profile, record.profile_hash),
-            "projectId": project.name, "profile": profile, "catalogs": snapshots,
+            "profile": profile, "catalogs": snapshots,
             "rulesVersion": rules.rules_version(profile.get("rules", []))}

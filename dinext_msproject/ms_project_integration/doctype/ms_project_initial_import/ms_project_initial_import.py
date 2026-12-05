@@ -2,4 +2,5 @@ from frappe.model.document import Document
 
 
 class MSProjectInitialImport(Document):
-    pass
+    def autoname(self):
+        self.name = self.project

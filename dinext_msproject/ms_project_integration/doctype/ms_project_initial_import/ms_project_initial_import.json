@@ -1,6 +1,5 @@
 {
  "actions": [],
- "autoname": "field:project",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": ["project", "request_id", "fingerprint", "response_json", "review_json"],
@@ -14,7 +13,7 @@
  "links": [],
  "module": "MS Project Integration",
  "name": "MS Project Initial Import",
- "naming_rule": "By fieldname",
+ "naming_rule": "By script",
  "permissions": [],
  "sort_field": "creation",
  "sort_order": "DESC",
