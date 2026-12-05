@@ -145,6 +145,62 @@ public sealed class ExchangeClientTests
             .Replace("custom_zone", "type"))
         .Replace("\"effectiveProfile\":", $"\"taskTypes\":{taskTypes},\"effectiveProfile\":");
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ManagedDeletionReceiptConfirmsTheFrozenRequestAndTaskGeneration(bool wrongGeneration, bool oldRevision)
+    {
+        const string projectId = "P / 001";
+        const string creation = "2026-12-03 08:00:00.123456";
+        var batchId = Guid.NewGuid();
+        var revision = new string('b', 64);
+        var previewToken = new string('c', 64);
+        var profile = PublishedProfile.Replace("\"mappings\":[", "\"allowTaskDeletion\":true,\"mappings\":[")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        var payload = ManagedSnapshotResponse(profile).Replace("\"r17\"", $"\"{revision}\"");
+        var transport = new Transport(_ => Reply(HttpStatusCode.OK, payload));
+        using var http = new HttpClient(transport);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        var plan = await client.GetManagedSnapshotAsync(projectId, ManagedPlanId);
+
+        payload = $$"""
+            {"message":{"validUntil":1796289000,"previewToken":"{{previewToken}}",
+              "deletion":{"taskId":"T-1","previousVersion":"v1","creation":"{{creation}}"} } }
+            """;
+        var frozen = await client.PrepareManagedTaskDeletionAsync(plan, "T-1", batchId);
+        using var request = JsonDocument.Parse(transport.Body!);
+        var intent = request.RootElement.GetProperty("intent");
+        Assert.Equal("/api/method/dinext_msproject.api.managed_structure.preview_task_deletion", transport.Uri!.AbsolutePath);
+        Assert.Equal(projectId, request.RootElement.GetProperty("project_id").GetString());
+        Assert.Equal(ManagedPlanId, intent.GetProperty("planId").GetGuid());
+        Assert.Equal(batchId, intent.GetProperty("batchId").GetGuid());
+        Assert.Equal(revision, intent.GetProperty("baseRevision").GetString());
+        Assert.Equal("v1", intent.GetProperty("expectedVersion").GetString());
+
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(frozen))).ToLowerInvariant();
+        var generation = wrongGeneration ? "2026-12-03 08:00:00.654321" : creation;
+        var receiptRevision = oldRevision ? revision : new string('d', 64);
+        payload = $$"""
+            {"message":{"batchId":"{{batchId}}","revision":"{{receiptRevision}}","applied":1,
+              "requestSha256":"{{digest}}","deletion":{"taskId":"T-1","previousVersion":"v1","creation":"{{generation}}"} } }
+            """;
+        if (wrongGeneration || oldRevision)
+        {
+            var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.GetManagedTaskDeletionReceiptAsync(projectId, ManagedPlanId, batchId, frozen));
+            Assert.Equal("deletion_receipt_mismatch", error.Code);
+            return;
+        }
+        var result = await client.ApplyManagedTaskDeletionAsync(projectId, ManagedPlanId, batchId, frozen);
+        Assert.Equal("/api/method/dinext_msproject.api.managed_structure.apply_task_deletion", transport.Uri!.AbsolutePath);
+        using var confirmation = JsonDocument.Parse(transport.Body!);
+        Assert.Equal(frozen, confirmation.RootElement.GetProperty("command").GetString());
+        Assert.Equal(creation, result.Deletion!.Creation);
+        Assert.Equal(digest, (await client.GetManagedTaskDeletionReceiptAsync(projectId, ManagedPlanId, batchId, frozen))
+            ?.RequestSha256);
+    }
+
     [Fact]
     public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
     {

@@ -96,8 +96,10 @@ class FrappeExchangeStore:
 
     @contextmanager
     def write_scope(self, project_id: str) -> Iterator[None]:
-        self.authorize_project(project_id)
-        # Lock Task rows in revision() before native Task.save can lock Project.
+        # The Dinext Task controller locks Project before loading the saved Task.
+        # Stock ERPNext locks its Task first and updates Project during save.
+        project_first = "dinext_project_scope" in frappe.get_installed_apps()
+        self.read_project(project_id, for_update=project_first)
         self._writing = True
         try:
             yield

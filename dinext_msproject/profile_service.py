@@ -250,6 +250,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
             inputs.append(catalog_versions)
         token = _digest(inputs)
     previous_profile = active["profile"] if active else {}
+    previous_deletion = previous_profile.get("allowTaskDeletion") is True
+    next_deletion = profile.get("allowTaskDeletion") is True
     return {
         **report, "previewToken": token, "activeRevision": active_revision, "activeVersion": row.active_version or None,
         "changes": _changes({item["key"]: item for item in previous_profile.get("mappings", [])},
@@ -257,6 +259,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
         "ruleChanges": _changes({item["id"]: item for item in previous_profile.get("rules", [])},
                                 {item["id"]: item for item in profile.get("rules", [])}),
         "catalogChanges": _changes((active or {}).get("catalogBindings", {}), payload.get("catalogBindings", {})),
+        "taskDeletionChange": {"before": previous_deletion, "after": next_deletion}
+        if previous_deletion != next_deletion else None,
         "catalogVersions": catalog_versions,
         "previousScope": _scope(active) if active else None, "scope": _scope(payload), "sample": sample,
     }

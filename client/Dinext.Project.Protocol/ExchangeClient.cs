@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 namespace Dinext.Project.Protocol;
 
-public sealed class ExchangeClient
+public sealed partial class ExchangeClient
 {
     internal const int SchemaVersion = 1;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -149,7 +149,8 @@ public sealed class ExchangeClient
             throw new ExchangeException(409, "profile_schema_unsupported");
         if (result.TemplateVersion != 1 || result.Profile.Template.Version != result.TemplateVersion)
             throw new ExchangeException(409, "profile_template_unsupported");
-        if (result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
+        if ((result.Profile.AllowTaskDeletion && purpose != "managed-plan") ||
+            result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
             result.Profile.Mappings.Any(mapping => !ValidMapping(mapping, purpose)) ||
             result.Profile.Mappings.Select(mapping => mapping.Key).Distinct(StringComparer.Ordinal).Count() !=
                 result.Profile.Mappings.Count)
@@ -303,12 +304,18 @@ public sealed class ExchangeClient
     public async Task<BatchReceipt?> GetManagedReceiptAsync(string projectId, Guid planId, Guid batchId, string frozenBatch,
         CancellationToken token = default)
     {
+        var receipt = await ReadManagedReceiptAsync(projectId, planId, batchId, token).ConfigureAwait(false);
+        return receipt is null ? null : CheckManagedReceipt(receipt, batchId, frozenBatch);
+    }
+
+    private Task<BatchReceipt?> ReadManagedReceiptAsync(string projectId, Guid planId, Guid batchId,
+        CancellationToken token)
+    {
         if (planId == Guid.Empty || batchId == Guid.Empty)
             throw new ArgumentException("Plan and batch IDs are required.");
         var path = "managed.receipt?project_id=" + Encode(projectId) + "&plan_id=" + planId.ToString("D") +
             "&batch_id=" + batchId.ToString("D");
-        var receipt = await ReadReceiptAsync(path, batchId, token).ConfigureAwait(false);
-        return receipt is null ? null : CheckManagedReceipt(receipt, batchId, frozenBatch);
+        return ReadReceiptAsync(path, batchId, token);
     }
 
     public async Task<BatchReceipt?> GetReceiptAsync(string projectId, Guid batchId, CancellationToken token = default)

@@ -75,6 +75,19 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(report["issues"], [])
         self.assertIsNotNone(report["profileHash"])
 
+    def test_task_deletion_permission_is_boolean_and_scoped_to_managed_plans(self):
+        managed = draft(mapping(field="subject"))
+        baseline = self.preview(managed)
+        allowed = self.preview({**managed, "allowTaskDeletion": True})
+        self.assertEqual(allowed["issues"], [])
+        self.assertNotEqual(allowed["profileHash"], baseline["profileHash"])
+        for profile in (
+            {**managed, "allowTaskDeletion": "true"},
+            {**draft(mapping(field="subject", direction="export"), template="contractor-export"),
+             "allowTaskDeletion": True},
+        ):
+            self.assertEqual(self.preview(profile)["issues"], [{"key": "", "code": "invalid_task_deletion_policy"}])
+
     def test_contractors_cannot_receive_an_unclassified_catalog_result(self):
         item = mapping(field="subject", direction="export")
         item["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.internalContacts"}

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace Dinext.Project.Protocol;
 
@@ -56,4 +57,13 @@ public sealed class BatchReceipt
     public string Revision { get; set; } = "";
     public int Applied { get; set; }
     public string? RequestSha256 { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DeletedTask? Deletion { get; set; }
+}
+
+public sealed class DeletedTask
+{
+    public string TaskId { get; set; } = "";
+    public string PreviousVersion { get; set; } = "";
+    public string Creation { get; set; } = "";
 }

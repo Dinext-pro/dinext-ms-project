@@ -41,8 +41,15 @@ class Snapshot(TypedDict):
     tasks: list[TaskValue]
 
 
+class DeletedTask(TypedDict):
+    taskId: str
+    creation: str
+    previousVersion: str
+
+
 class _ReceiptProof(TypedDict, total=False):
     requestSha256: str
+    deletion: DeletedTask
 
 
 class Receipt(_ReceiptProof):

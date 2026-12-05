@@ -69,6 +69,10 @@ Template,Шаблон
 Project type,Тип проекта
 Default for this scope,По умолчанию для этой области
 Task field mappings,Сопоставления полей задач
+Allow deletion of unstarted standalone tasks,Разрешить удалять отдельные задачи до начала работ
+The managed plan template requires a true or false deletion setting.,Для управляемого плана задайте логическое значение разрешения на удаление.
+Deletion allowed,Удаление разрешено
+Deletion blocked,Удаление запрещено
 Logical key,Логический ключ
 Dinext field,Поле Dinext
 Project column,Колонка Project

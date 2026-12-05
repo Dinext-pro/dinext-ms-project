@@ -4,6 +4,7 @@ import hashlib
 import json
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 from uuid import uuid4
 
 from dinext_msproject.tests.test_profiles import draft, mapping
@@ -30,6 +31,11 @@ def managed_batch(snapshot, updates):
         "operations": [{"opId": str(uuid4()), "taskId": task_id, "expectedVersion": versions[task_id], **changes}
                        for task_id, changes in updates.items()],
     }
+
+
+def deletion_command(intent, preview):
+    return {"intent": intent, "creation": preview["deletion"]["creation"],
+            "validUntil": preview["validUntil"], "previewToken": preview["previewToken"]}
 
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
@@ -71,11 +77,13 @@ class TestManagedPlan(FrappeTestCase):
         self.assertEqual(plan_snapshot(self.project.name, binding["planId"], uuid4().hex),
                          {"code": "profile_not_available"})
 
-    def publish_title_profile(self, profile_id=None, revision=None, only_title=None):
+    def publish_title_profile(self, profile_id=None, revision=None, only_title=None, *, allow_deletion=None):
         from dinext_msproject.api import profiles
 
         profile_id = profile_id or uuid4().hex
         profile = draft(mapping("task.title", "subject"))
+        if allow_deletion is not None:
+            profile["allowTaskDeletion"] = allow_deletion
         if only_title is not None:
             profile["rules"] = [{
                 "id": "title-option", "field": "task.title", "operator": "oneOf", "version": 1,
@@ -156,6 +164,159 @@ class TestManagedPlan(FrappeTestCase):
         profile_id, revision = self.publish_title_profile(only_title=only_title)
         result = plan_snapshot(self.project.name, plan_id, profile_id)
         return task.name, managed_batch(result, {task.name: {"title": "After"}}), revision
+
+    def start_deletion(self, *, allow_deletion=True):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        task = frappe.get_doc({"doctype": "Task", "project": self.project.name, "subject": "Removable leaf"}).insert()
+        plan_id = bind(self.project.name)["planId"]
+        profile_id, draft_revision = self.publish_title_profile(allow_deletion=allow_deletion)
+        plan = plan_snapshot(self.project.name, plan_id, profile_id)
+        return task, {
+            "batchId": str(uuid4()), "planId": plan_id, "profileId": profile_id,
+            "profileVersion": plan["effectiveProfile"]["profileVersion"],
+            "profileHash": plan["effectiveProfile"]["profileHash"], "baseRevision": plan["snapshot"]["revision"],
+            "taskId": task.name, "expectedVersion": str(task.modified),
+        }, draft_revision
+
+    def test_task_deletion_receipt_survives_expiry_and_reused_task_name(self):
+        from dinext_msproject.api import managed_structure
+        from dinext_msproject.api.managed import receipt
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        self.assertIn("previewToken", grant, grant)
+        self.assertTrue(frappe.db.exists("Task", task.name))
+        self.assertEqual(receipt(project_id, intent["planId"], intent["batchId"]), {"code": "receipt_missing"})
+
+        command = deletion_command(intent, grant)
+        frozen = json.dumps(command)
+        confirmed = managed_structure.apply_task_deletion(project_id, frozen)
+        self.assertEqual(confirmed["deletion"], {
+            "taskId": task.name, "creation": str(task.creation), "previousVersion": str(task.modified),
+        })
+        self.assertEqual((confirmed["batchId"], confirmed["applied"]), (intent["batchId"], 1))
+        self.assertEqual(confirmed["requestSha256"], hashlib.sha256(frozen.encode("utf-8")).hexdigest())
+        self.assertNotEqual(confirmed["revision"], intent["baseRevision"])
+        self.assertFalse(frappe.db.exists("Task", task.name))
+        self.assertTrue(frappe.db.exists("Deleted Document", {"deleted_doctype": "Task", "deleted_name": task.name}))
+
+        next_task = frappe.get_doc({
+            "doctype": "Task", "project": project_id, "subject": "Next native task",
+        }).insert()
+        self.assertNotEqual(next_task.name, task.name)
+        replacement = frappe.get_doc({
+            "doctype": "Task", "project": project_id, "subject": "Replacement generation",
+        }).insert(set_name=task.name)
+        self.assertEqual(replacement.name, task.name)
+        self.assertNotEqual(replacement.creation, task.creation)
+        with patch.object(managed_structure, "time", return_value=grant["validUntil"] + 1):
+            self.assertEqual(managed_structure.apply_task_deletion(project_id, frozen), confirmed)
+        self.assertEqual(receipt(project_id, intent["planId"], intent["batchId"]), confirmed)
+        self.assertEqual(managed_structure.apply_task_deletion(
+            project_id, json.dumps({**command, "validUntil": grant["validUntil"] + 1}),
+        ), {"code": "batch_id_reused"})
+        self.assertEqual(frappe.db.get_value("Task", replacement.name, "subject"), "Replacement generation")
+
+    def test_task_deletion_requires_opt_in_and_live_access(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, revision = self.start_deletion(allow_deletion=None)
+        project_id = self.project.name
+        self.assertEqual(managed_structure.preview_task_deletion(project_id, intent), {"code": "task_deletion_disabled"})
+        self.publish_title_profile(intent["profileId"], revision, allow_deletion=True)
+        self.assertEqual(managed_structure.preview_task_deletion(project_id, intent), {"code": "policy_changed"})
+        frappe.set_user("Guest")
+        try:
+            self.assertEqual(managed_structure.preview_task_deletion(project_id, intent), {"code": "forbidden"})
+        finally:
+            frappe.set_user("Administrator")
+        self.assertTrue(frappe.db.exists("Task", task.name))
+
+    def test_task_deletion_blocks_a_native_edit_after_preview(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        task.subject = "Concurrent native edit"
+        task.save()
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                         {"code": "stale_revision"})
+        self.assertEqual(frappe.db.get_value("Task", task.name, "subject"), "Concurrent native edit")
+
+    def test_task_deletion_blocks_a_confirmation_after_policy_revocation(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, revision = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        self.publish_title_profile(intent["profileId"], revision, allow_deletion=False)
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                         {"code": "policy_changed"})
+        self.assertTrue(frappe.db.exists("Task", task.name))
+
+    def test_task_deletion_blocks_an_assignment_added_after_preview(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        assignment = frappe.get_doc({
+            "doctype": "ToDo", "reference_type": "Task", "reference_name": task.name,
+            "allocated_to": frappe.session.user, "description": "Test assignment",
+        }).insert()
+        self.assertEqual(frappe.db.get_value("Task", task.name, "modified"), task.modified)
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                         {"code": "task_deletion_protected"})
+        self.assertTrue(frappe.db.exists("Task", task.name))
+        self.assertTrue(frappe.db.exists("ToDo", assignment.name))
+
+    def test_task_deletion_preserves_a_comment_added_after_preview(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        comment = task.add_comment("Comment", "A discussion on this leaf")
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                         {"code": "task_deletion_protected"})
+        self.assertTrue(frappe.db.exists("Task", task.name))
+        self.assertTrue(frappe.db.exists("Comment", comment.name))
+
+    def test_task_deletion_preserves_the_project_when_the_initial_read_is_stale(self):
+        from dinext_msproject.api import managed_structure
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        earlier_project = frappe.get_doc("Project", project_id)
+        frappe.db.set_value("Project", project_id, "project_name", "Concurrent project name", update_modified=False)
+        native_read = FrappeExchangeStore.read_project
+
+        def read_project(store, name, *, for_update=False):
+            return native_read(store, name, for_update=True) if for_update else earlier_project
+
+        with patch.object(FrappeExchangeStore, "read_project", read_project):
+            self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                             {"code": "stale_project"})
+        self.assertEqual(frappe.db.get_value("Project", project_id, "project_name"), "Concurrent project name")
+        self.assertTrue(frappe.db.exists("Task", task.name))
+
+    def test_task_deletion_rejects_a_preview_reused_for_a_new_request(self):
+        from dinext_msproject.api import managed_structure
+
+        task, intent, _ = self.start_deletion()
+        project_id = self.project.name
+        grant = managed_structure.preview_task_deletion(project_id, intent)
+        new_request = deletion_command({**intent, "batchId": str(uuid4())}, grant)
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(new_request)), {"code": "preview_changed"})
+        with patch.object(managed_structure, "time", return_value=grant["validUntil"]):
+            self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                             {"code": "preview_expired"})
+        self.assertTrue(frappe.db.exists("Task", task.name))
 
     def start_type_exchange(self, *, restrict_types=False):
         from dinext_msproject.api import profiles
