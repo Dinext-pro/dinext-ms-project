@@ -44,7 +44,7 @@ def capture_native_schedule(
     return snapshot, scope, revision
 
 
-def check_native_export_scope(project_id: str, scope: NativeExportScope, *, lock: bool) -> None:
+def check_native_export_scope(project_id: str, scope: NativeExportScope, *, lock: bool = True) -> None:
     """Check that the issuer can still read the concrete sources of the sealed job."""
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
