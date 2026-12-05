@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using MSP = Microsoft.Office.Interop.MSProject;
@@ -19,6 +20,26 @@ internal static class ProjectInputRoutes
 
     [STAThread]
     private static int Main(string[] args)
+    {
+        if (args.ElementAtOrDefault(0) != "U05")
+            return RunDriver(args);
+
+        // Bound the driver even if an unresponsive modal prevents the COM call from returning.
+        var exitCode = 1;
+        var sta = new Thread(() =>
+        {
+            try { exitCode = RunDriver(args); }
+            catch (Exception error) { Console.Error.WriteLine(error); }
+        }) { IsBackground = true };
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        if (sta.Join(TimeSpan.FromSeconds(60)))
+            return exitCode;
+        Console.Error.WriteLine("U05 timed out while driving the synthetic Project instance.");
+        return 7;
+    }
+
+    private static int RunDriver(string[] args)
     {
         if (args.Length == 4 && args[0] == "--prepare-leveling")
         {
@@ -67,7 +88,7 @@ internal static class ProjectInputRoutes
             attached = true;
             displayAlerts = app.DisplayAlerts;
             app.DisplayAlerts = false;
-            var (observations, rowPasteGuardPassed, baselineGuardPassed, documentScopePassed) =
+            var (observations, rowPasteGuardPassed, baselineGuardPassed, constraintGuardPassed, documentScopePassed) =
                 Run(caseId, app, plan, trace, forbidden, second, processId, compositionOperation);
             File.WriteAllText(Path.Combine(Path.GetDirectoryName(trace), "input-route.json"), Json.Serialize(new
             {
@@ -77,6 +98,7 @@ internal static class ProjectInputRoutes
                 AddInLoaded = true,
                 RowPasteGuardPassed = rowPasteGuardPassed,
                 BaselineGuardPassed = baselineGuardPassed,
+                ConstraintGuardPassed = constraintGuardPassed,
                 DocumentScopePassed = documentScopePassed,
                 Observations = observations,
             }));
@@ -84,6 +106,8 @@ internal static class ProjectInputRoutes
                 return 6;
             if (baselineGuardPassed == false)
                 return 4;
+            if (constraintGuardPassed == false)
+                return 8;
             return documentScopePassed == false ? 5 : 0;
         }
         finally
@@ -204,20 +228,23 @@ internal static class ProjectInputRoutes
             donor.OutlineLevel = retired.OutlineLevel;
     }
 
-    private static (List<object> Observations, bool? RowPasteGuardPassed, bool? BaselineGuardPassed, bool? DocumentScopePassed) Run(
+    private static (List<object> Observations, bool? RowPasteGuardPassed, bool? BaselineGuardPassed,
+        bool? ConstraintGuardPassed, bool? DocumentScopePassed) Run(
         string caseId, MSP.Application app, MSP.Project plan, string trace, string forbidden, string secondSource, int processId,
         string compositionOperation)
     {
         var observations = new List<object>();
         bool? rowPasteGuardPassed = null;
         bool? baselineGuardPassed = null;
+        bool? constraintGuardPassed = null;
         bool? documentScopePassed = null;
         var tasks = Tasks(plan);
         var leaf = tasks.First(task => !(bool)task.Summary && !(bool)task.Milestone && !(bool)task.Manual);
         string titleColumn = app.FieldConstantToFieldName(MSP.PjField.pjTaskName);
 
         bool Observe(string entryPoint, Func<object> state, Func<bool> attempt, string requiredCancellation = null,
-            MSP.Project activePlan = null, bool expectMutation = false)
+            MSP.Project activePlan = null, bool expectMutation = false,
+            Func<Dictionary<string, object>, bool> cancellationTarget = null)
         {
             if (!Ready(() => SamePath(app.ActiveProject?.FullName, (activePlan ?? plan).FullName)))
                 throw new InvalidOperationException("The test plan must remain the active document.");
@@ -246,7 +273,8 @@ internal static class ProjectInputRoutes
             if (expectMutation)
                 return before != after && !canceled && commandAccepted == true;
             return before == after && changeEvents.Any(entry => (bool)entry["CancelAfter"] && entry["CancelBefore"] is false &&
-                string.Equals((string)entry["Action"], requiredCancellation, StringComparison.Ordinal));
+                string.Equals((string)entry["Action"], requiredCancellation, StringComparison.Ordinal) &&
+                (cancellationTarget == null || cancellationTarget(entry)));
         }
 
         bool ObserveProjectRowPaste(MSP.Task retired)
@@ -415,6 +443,15 @@ internal static class ProjectInputRoutes
                 }.All(passed => passed);
                 break;
             case "U05":
+                if (!MatchesProcess(processId) || app.Projects.Count != 1)
+                    throw new InvalidOperationException("U05 requires the synthetic plan to be the only open document.");
+                var leafId = leaf.UniqueID;
+                SelectTaskRows(app, leaf.ID, new[] { leafId });
+                bool submittedConstraint = false;
+                constraintGuardPassed = Observe("Task Information advanced dialog", () => ConstraintGraph(plan),
+                    () => submittedConstraint = SubmitTaskInformation(app, processId), "Task.Change",
+                    cancellationTarget: entry => Equals(entry["Field"], (int)MSP.PjField.pjTaskConstraintType) &&
+                        Equals(entry["UniqueId"], leafId)) && submittedConstraint;
                 Observe("Task ConstraintType property", () => Constraint(leaf), () =>
                 {
                     leaf.ConstraintType = MSP.PjConstraint.pjMSO;
@@ -583,7 +620,96 @@ internal static class ProjectInputRoutes
             default:
                 throw new ArgumentOutOfRangeException(nameof(caseId));
         }
-        return (observations, rowPasteGuardPassed, baselineGuardPassed, documentScopePassed);
+        return (observations, rowPasteGuardPassed, baselineGuardPassed, constraintGuardPassed, documentScopePassed);
+    }
+
+    private static bool SubmitTaskInformation(MSP.Application app, int processId)
+    {
+        var input = new ProjectWindowInput(processId);
+        var existing = input.VisibleDialogs();
+        var edit = Task.Run(() => SelectMustStartOn(input, existing));
+        try { return app.InformationDialog(MSP.PjInformationTab.pjTaskAdvancedTab); }
+        finally { edit.GetAwaiter().GetResult(); }
+    }
+
+    private static void SelectMustStartOn(ProjectWindowInput input, List<IntPtr> existing)
+    {
+        const uint getText = 0x000D;
+        const uint close = 0x0010;
+        const uint command = 0x0111;
+        const uint click = 0x00F5;
+        const uint getSelection = 0x0147;
+        const uint setSelection = 0x014E;
+        const uint selectionChanged = 1u << 16;
+
+        IntPtr dialog = IntPtr.Zero;
+        IntPtr cancel = IntPtr.Zero;
+        ProjectWindowInput.WaitUntil(() =>
+        {
+            var opened = input.VisibleDialogs().Except(existing).ToArray();
+            if (opened.Length != 1)
+                return false;
+            dialog = opened[0];
+            return true;
+        }, "Project did not show one new dialog in the synthetic instance.", 5000);
+        try
+        {
+            var children = input.VisibleChildren(dialog);
+            const int captionCapacity = 128;
+            var buttons = children.Where(window => ProjectWindowInput.Class(window) == "Button").Select(window => new
+            {
+                Window = window,
+                Caption = input.ReadText(window, getText, captionCapacity, captionCapacity).Replace("&", "").Trim(),
+            }).ToArray();
+            cancel = buttons.SingleOrDefault(button => button.Caption == "Cancel" || button.Caption == "Отмена")?.Window ?? IntPtr.Zero;
+            var confirm = buttons.SingleOrDefault(button => button.Caption == "OK" || button.Caption == "ОК")?.Window ?? IntPtr.Zero;
+            if (confirm == IntPtr.Zero || cancel == IntPtr.Zero)
+                throw new InvalidOperationException("Project did not show the Task Information OK and Cancel buttons.");
+            var (combo, index) = FindConstraintChoice(input, children);
+            if (input.Send(combo, getSelection) == index || input.Send(combo, setSelection, index) != index)
+                throw new InvalidOperationException("Project did not change the Task Information selection to Must Start On.");
+
+            var controlId = (uint)(ProjectWindowInput.GetDlgCtrlID(combo) & 0xFFFF);
+            input.Post(ProjectWindowInput.GetParent(combo), command, controlId | selectionChanged, combo);
+            input.Post(confirm, click);
+            ProjectWindowInput.WaitUntil(() => !input.IsVisible(dialog), "Project did not close Task Information after OK.");
+        }
+        finally
+        {
+            if (input.IsVisible(dialog))
+            {
+                if (input.IsVisible(cancel))
+                    input.Post(cancel, click);
+                else
+                    input.Post(dialog, close);
+            }
+        }
+    }
+
+    private static (IntPtr Combo, uint Index) FindConstraintChoice(ProjectWindowInput input, List<IntPtr> children)
+    {
+        const uint getCount = 0x0146;
+        const uint getItem = 0x0148;
+        const uint getItemLength = 0x0149;
+        var choices = new List<(IntPtr, uint)>();
+        foreach (var combo in children.Where(window => ProjectWindowInput.Class(window) == "ComboBox"))
+        {
+            var count = input.Send(combo, getCount);
+            if (count > 18)
+                continue;
+            for (uint index = 0; index < count; index++)
+            {
+                var length = input.Send(combo, getItemLength, index);
+                if (length == 0 || length > 256)
+                    continue;
+                var label = input.ReadText(combo, getItem, index, (int)length + 1);
+                if (label == "Must Start On" || label == "Фиксированное начало")
+                    choices.Add((combo, index));
+            }
+        }
+        if (choices.Count != 1)
+            throw new InvalidOperationException("Project did not show one Must Start On option in the Advanced tab.");
+        return choices[0];
     }
 
     private static T Ready<T>(Func<T> action)
@@ -681,6 +807,28 @@ internal static class ProjectInputRoutes
     private static object Dates(MSP.Project plan) => Tasks(plan)
         .Select(task => new { task.UniqueID, task.Start, task.Finish, task.LevelingDelay }).ToArray();
     private static object Constraint(MSP.Task task) => new { task.ConstraintType, task.ConstraintDate };
+
+    private static object ConstraintGraph(MSP.Project plan)
+    {
+        var tasks = Tasks(plan);
+        return new
+        {
+            Outline = Outline(plan),
+            Tasks = tasks.Select(task => new
+            {
+                task.UniqueID, task.Name, task.Start, task.Finish, task.Duration, task.Manual,
+                task.ConstraintType, task.ConstraintDate, task.Deadline, task.LevelingDelay,
+            }).ToArray(),
+            Assignments = tasks.SelectMany(task => task.Assignments.Cast<MSP.Assignment>()).Where(assignment => assignment != null)
+                .Select(assignment => new
+                {
+                    assignment.UniqueID, TaskId = assignment.Task.UniqueID, assignment.ResourceUniqueID,
+                    assignment.Start, assignment.Finish, assignment.Work,
+                }).ToArray(),
+            Links = tasks.SelectMany(task => task.TaskDependencies.Cast<MSP.TaskDependency>())
+                .Select(link => new { FromId = link.From.UniqueID, ToId = link.To.UniqueID, link.Type, link.Lag }).ToArray(),
+        };
+    }
 
     private static string RoleLookupValue(MSP.Application app, int index)
     {

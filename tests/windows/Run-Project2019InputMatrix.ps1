@@ -35,6 +35,7 @@ $traceRunner = Join-Path $PSScriptRoot "Run-VstoTrace.ps1"
 $requiredGuards = @{
     U02 = "RowPasteGuardPassed"
     U04 = "BaselineGuardPassed"
+    U05 = "ConstraintGuardPassed"
     U11 = "DocumentScopePassed"
 }
 $blocked = $null
@@ -94,6 +95,7 @@ $results = foreach ($case in $Cases) {
         Invocations = $(if ($validReport) { @($report.Observations).Count } else { 0 })
         RowPasteGuardPassed = $(if ($validReport) { $report.RowPasteGuardPassed })
         BaselineGuardPassed = $(if ($validReport) { $report.BaselineGuardPassed })
+        ConstraintGuardPassed = $(if ($validReport) { $report.ConstraintGuardPassed })
         DocumentScopePassed = $(if ($validReport) { $report.DocumentScopePassed })
         Error = $errorMessage
     }

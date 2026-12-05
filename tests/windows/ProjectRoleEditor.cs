@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -22,23 +23,23 @@ internal sealed class ProjectRoleEditor
     private const uint TreeRelatedItem = 0x110A;
     private const uint TreeRoot = 0;
     private const uint TreeCaret = 9;
-    private const uint AbortIfHung = 2;
+    private readonly ProjectWindowInput input;
 
-    private readonly int processId;
-
-    public ProjectRoleEditor(int processId) => this.processId = processId;
+    public ProjectRoleEditor(int processId) => input = new ProjectWindowInput(processId);
 
     public bool Type(string text)
     {
         var (edit, _) = Open();
-        Send(edit, SelectText, data: new IntPtr(-1));
+        input.Send(edit, SelectText, data: new IntPtr(-1));
         foreach (var character in text)
-            Post(edit, Character, character, new IntPtr(1));
-        WaitUntil(() => EditorText(edit) == text, "Project did not receive the typed role.");
+            input.Post(edit, Character, character, new IntPtr(1));
+        const uint getText = 0x000D;
+        ProjectWindowInput.WaitUntil(() => input.ReadText(edit, getText, 160, 160) == text,
+            "Project did not receive the typed role.");
         Press(edit, Enter);
         Thread.Sleep(700);
-        var focus = Focus();
-        if (Class(focus) == Edit)
+        var focus = input.Focus();
+        if (ProjectWindowInput.Class(focus) == Edit)
             Press(focus, Escape);
         WaitForFocus(Grid);
         return true;
@@ -47,15 +48,15 @@ internal sealed class ProjectRoleEditor
     public bool ChooseFirst()
     {
         var (_, combo) = Open();
-        Send(combo, ShowDropdown, 1);
+        input.Send(combo, ShowDropdown, 1);
         var tree = WaitForFocus(Tree);
         try
         {
-            var first = Send(tree, TreeRelatedItem, TreeRoot);
-            if (Send(tree, TreeItemCount) != 2 || first == 0)
+            var first = input.Send(tree, TreeRelatedItem, TreeRoot);
+            if (input.Send(tree, TreeItemCount) != 2 || first == 0)
                 throw new InvalidOperationException("Project did not show the two synthetic role choices.");
             Press(tree, Home);
-            WaitUntil(() => Send(tree, TreeRelatedItem, TreeCaret) == first,
+            ProjectWindowInput.WaitUntil(() => input.Send(tree, TreeRelatedItem, TreeCaret) == first,
                 "Project did not select the first role on Home.");
             Press(tree, Enter);
             WaitForFocus(Grid);
@@ -63,7 +64,7 @@ internal sealed class ProjectRoleEditor
         }
         finally
         {
-            if (Focus() == tree)
+            if (input.Focus() == tree)
                 Press(tree, Escape);
         }
     }
@@ -72,8 +73,8 @@ internal sealed class ProjectRoleEditor
     {
         Press(WaitForFocus(Grid), F2);
         var edit = WaitForFocus(Edit);
-        var combo = GetParent(edit);
-        if (!Owns(combo) || Class(combo) != "ComboBox")
+        var combo = ProjectWindowInput.GetParent(edit);
+        if (!input.Owns(combo) || ProjectWindowInput.Class(combo) != "ComboBox")
             throw new InvalidOperationException("Project opened a cell editor without the native lookup.");
         return (edit, combo);
     }
@@ -81,11 +82,31 @@ internal sealed class ProjectRoleEditor
     private IntPtr WaitForFocus(string expected)
     {
         var focus = IntPtr.Zero;
-        WaitUntil(() => Class(focus = Focus()) == expected, $"Project did not focus {expected}.");
+        ProjectWindowInput.WaitUntil(() => ProjectWindowInput.Class(focus = input.Focus()) == expected,
+            $"Project did not focus {expected}.");
         return focus;
     }
 
-    private static void WaitUntil(Func<bool> condition, string error)
+    private void Press(IntPtr window, uint key)
+    {
+        var scanCode = (int)MapVirtualKey(key, 0);
+        var pressed = 1 | (scanCode << 16);
+        input.Post(window, KeyDown, key, new IntPtr(pressed));
+        input.Post(window, KeyUp, key, new IntPtr(pressed | unchecked((int)0xC0000000)));
+    }
+
+    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint key, uint type);
+}
+
+internal sealed class ProjectWindowInput
+{
+    private const uint AbortIfHung = 2;
+    private const uint OwnerWindow = 4;
+    private readonly int processId;
+
+    public ProjectWindowInput(int processId) => this.processId = processId;
+
+    public static void WaitUntil(Func<bool> condition, string error, int timeoutMs = 2500)
     {
         var timer = Stopwatch.StartNew();
         do
@@ -93,11 +114,11 @@ internal sealed class ProjectRoleEditor
             if (condition())
                 return;
             Thread.Sleep(40);
-        } while (timer.ElapsedMilliseconds < 2500);
+        } while (timer.ElapsedMilliseconds < timeoutMs);
         throw new InvalidOperationException(error);
     }
 
-    private IntPtr Focus()
+    public IntPtr Focus()
     {
         using var process = Process.GetProcessById(processId);
         var thread = GetWindowThreadProcessId(process.MainWindowHandle, out var owner);
@@ -106,39 +127,57 @@ internal sealed class ProjectRoleEditor
             ? info.Focus : IntPtr.Zero;
     }
 
-    private bool Owns(IntPtr window) => GetWindowThreadProcessId(window, out var owner) != 0 && owner == processId;
+    public bool Owns(IntPtr window) => GetWindowThreadProcessId(window, out var owner) != 0 && owner == processId;
 
-    private static string Class(IntPtr window)
+    public bool IsVisible(IntPtr window) => Owns(window) && IsWindowVisible(window);
+
+    public List<IntPtr> VisibleDialogs()
+    {
+        var dialogs = new List<IntPtr>();
+        EnumWindows((window, _) =>
+        {
+            if (IsVisible(window) && Owns(GetWindow(window, OwnerWindow)) &&
+                (Class(window) == "JWinproj-MLSDialog" || Class(window) == "#32770"))
+                dialogs.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return dialogs;
+    }
+
+    public List<IntPtr> VisibleChildren(IntPtr parent)
+    {
+        var children = new List<IntPtr>();
+        EnumChildWindows(parent, (window, _) =>
+        {
+            if (IsVisible(window))
+                children.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return children;
+    }
+
+    public static string Class(IntPtr window)
     {
         var name = new StringBuilder(100);
         GetClassName(window, name, name.Capacity);
         return name.ToString();
     }
 
-    private static string EditorText(IntPtr edit)
+    public string ReadText(IntPtr window, uint message, uint value, int capacity)
     {
-        var text = new StringBuilder(160);
-        const uint getText = 0x000D;
-        if (ReadText(edit, getText, new UIntPtr((uint)text.Capacity), text, AbortIfHung, 750, out _) == IntPtr.Zero)
-            throw new InvalidOperationException("Project did not return the synthetic editor's text.");
+        var text = new StringBuilder(capacity);
+        if (!Owns(window) || ReadWindowText(window, message, new UIntPtr(value), text, AbortIfHung, 750, out _) == IntPtr.Zero)
+            throw new InvalidOperationException("Project did not return the synthetic control's text.");
         return text.ToString();
     }
 
-    private void Press(IntPtr window, uint key)
-    {
-        var scanCode = (int)MapVirtualKey(key, 0);
-        var pressed = 1 | (scanCode << 16);
-        Post(window, KeyDown, key, new IntPtr(pressed));
-        Post(window, KeyUp, key, new IntPtr(pressed | unchecked((int)0xC0000000)));
-    }
-
-    private void Post(IntPtr window, uint message, uint value, IntPtr data)
+    public void Post(IntPtr window, uint message, uint value = 0, IntPtr data = default)
     {
         if (!Owns(window) || !PostMessage(window, message, new UIntPtr(value), data))
             throw new InvalidOperationException("The scoped input did not reach the synthetic Project window.");
     }
 
-    private ulong Send(IntPtr window, uint message, uint value = 0, IntPtr data = default)
+    public ulong Send(IntPtr window, uint message, uint value = 0, IntPtr data = default)
     {
         if (!Owns(window) || SendMessageTimeout(window, message, new UIntPtr(value), data,
             AbortIfHung, 750, out var result) == IntPtr.Zero)
@@ -155,14 +194,20 @@ internal sealed class ProjectRoleEditor
         public int Left, Top, Right, Bottom;
     }
 
-    [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
+    private delegate bool EnumWindowCallback(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll")] internal static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32.dll")] internal static extern int GetDlgCtrlID(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int owner);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
-    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint key, uint type);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessage(IntPtr window, uint message, UIntPtr value, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr window,
         uint message, UIntPtr value, IntPtr data, uint flags, uint timeout, out UIntPtr result);
-    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] private static extern IntPtr ReadText(IntPtr window,
-        uint message, UIntPtr capacity, StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] private static extern IntPtr ReadWindowText(IntPtr window,
+        uint message, UIntPtr value, StringBuilder text, uint flags, uint timeout, out UIntPtr result);
 }

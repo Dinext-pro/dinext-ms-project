@@ -87,9 +87,11 @@ $savedEnvironment = @{}
 foreach ($variable in $environmentNames) {
     $savedEnvironment[$variable] = [Environment]::GetEnvironmentVariable($variable, "Process")
 }
+$testRegistrationCreated = $false
+$manifestUri = ([Uri]::new($manifestPath)).AbsoluteUri + "|vstolocal"
 try {
-    New-Item -Path $registration -Force | Out-Null
-    $manifestUri = ([Uri]::new($manifestPath)).AbsoluteUri + "|vstolocal"
+    New-Item -Path $registration | Out-Null
+    $testRegistrationCreated = $true
     New-ItemProperty -Path $registration -Name Manifest -Value $manifestUri -PropertyType String | Out-Null
     New-ItemProperty -Path $registration -Name FriendlyName -Value "Dinext Project E0" -PropertyType String | Out-Null
     New-ItemProperty -Path $registration -Name Description -Value "Dinext synthetic trace" -PropertyType String | Out-Null
@@ -119,5 +121,10 @@ try {
     foreach ($variable in $environmentNames) {
         [Environment]::SetEnvironmentVariable($variable, $savedEnvironment[$variable], "Process")
     }
-    if (Test-Path -LiteralPath $registration) { Remove-Item -LiteralPath $registration }
+    if ($testRegistrationCreated -and (Test-Path -LiteralPath $registration)) {
+        $current = Get-ItemProperty -LiteralPath $registration
+        if (!$current.Manifest -or $current.Manifest -eq $manifestUri) {
+            Remove-Item -LiteralPath $registration
+        }
+    }
 }
