@@ -1,6 +1,7 @@
 """Use standard Project, Task and File records for the initial-import gate."""
 
 import base64
+import json
 import unittest
 from contextlib import ExitStack
 from functools import partial
@@ -94,11 +95,6 @@ class TestFrappeMppImport(FrappeTestCase):
             outdated = self.api.preview_import(**self.inputs)
         stale = {"preview_token": outdated["previewToken"], "request_id": str(uuid4()), **self.inputs}
         self.assertEqual(self.api.commit_import(**stale), {"code": "preview_changed"})
-        with patch.object(self.api, "_expected_task_dates", return_value=outdated_defaults):
-            self.assertEqual(self.api.commit_import(**stale), {"code": "native_task_changed"})
-        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
-        self.assertEqual(frappe.db.count("MS Project Initial Import", {"project": self.project.name}), 0)
-        self.assertEqual(frappe.db.count("File", {"attached_to_doctype": "Project", "attached_to_name": self.project.name}), 0)
 
         request = {"preview_token": checked["previewToken"], "request_id": str(uuid4()), **self.inputs}
         if any(default_dates.values()):
@@ -118,6 +114,17 @@ class TestFrappeMppImport(FrappeTestCase):
         request["request_id"] = str(uuid4())
         self.assertEqual(self.api.commit_import(**request)["code"], "project_already_imported")
 
+    def test_native_default_change_rolls_back_import(self):
+        outdated_defaults = {"start": "2000-01-01", "finish": "2000-01-02"}
+        with patch.object(self.api, "_expected_task_dates", return_value=outdated_defaults):
+            outdated = self.api.preview_import(**self.inputs)
+            request = {**self.inputs, "preview_token": outdated["previewToken"], "request_id": str(uuid4())}
+            self.assertEqual(self.api.commit_import(**request), {"code": "native_task_changed"})
+        scope = {"project": self.project.name}
+        self.assertEqual(frappe.db.count("Task", scope), 0)
+        self.assertEqual(frappe.db.count("MS Project Initial Import", scope), 0)
+        self.assertEqual(frappe.db.count("File", {"attached_to_doctype": "Project", "attached_to_name": self.project.name}), 0)
+
     def test_changed_profile_and_extraction_invalidate_the_same_preview(self):
         checked = self.api.preview_import(**self.inputs)
         self.assertTrue(checked.get("canCommit"), checked)
@@ -129,6 +136,187 @@ class TestFrappeMppImport(FrappeTestCase):
         self.publish()
         self.assertEqual(self.api.commit_import(**request)["code"], "preview_changed")
         self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+
+    def test_existing_project_replay_requires_current_scope_for_tasks_and_source(self):
+        uploaded = SOURCE + uuid4().bytes
+        plan = extraction()
+        plan["sourceSha256"] = sha256(uploaded).hexdigest()
+        inputs = {**self.inputs, "extraction": plan, "source_base64": base64.b64encode(uploaded).decode()}
+        checked = self.api.preview_import(**inputs)
+        self.assertTrue(checked.get("canCommit"), checked)
+        request = {**inputs, "preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        result = self.api.commit_import(**request)
+        self.assertEqual(result.get("status"), "draft", result)
+        self.assertEqual(self.api.commit_import(**request), result)
+        task = next(iter(result["taskIds"].values()))
+        source = result["sourceFileId"]
+
+        frappe.db.set_value("Task", task, "project", None)
+        with self.subTest("a task no longer belongs to the original Project"):
+            self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
+        frappe.db.set_value("Task", task, "project", self.project.name)
+
+        frappe.db.set_value("File", source, {"attached_to_doctype": "Task", "attached_to_name": task})
+        with self.subTest("the file remains readable but is attached to another record"):
+            self.assertTrue(frappe.get_doc("File", source).has_permission("read"))
+            self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
+        frappe.db.set_value("File", source, {"attached_to_doctype": "Project", "attached_to_name": self.project.name})
+
+        path = Path(frappe.get_doc("File", source).get_full_path())
+        self.assertEqual(path.read_bytes(), uploaded)
+        with self.subTest("the attachment no longer contains the original bytes"):
+            try:
+                path.write_bytes(uploaded + b"synthetic storage drift")
+                self.assertEqual(self.api.commit_import(**request), {"code": "forbidden"})
+            finally:
+                path.write_bytes(uploaded)
+
+        native_exists = frappe.db.exists
+
+        def before_commit_visibility(doctype, *args, **kwargs):
+            if doctype == self.api._IMPORT:
+                return None
+            return native_exists(doctype, *args, **kwargs)
+
+        with self.subTest("the transaction's visible snapshot predates the locking read"), patch.object(
+            frappe.db, "exists", before_commit_visibility,
+        ):
+            self.assertEqual(self.api.commit_import(**request), {"code": "import_busy"})
+        self.assertEqual(self.api.commit_import(**request), result)
+
+    def test_import_keeps_existing_attachment_with_an_equivalent_storage_name(self):
+        identifier = uuid4()
+        original = SOURCE + identifier.bytes
+        previous = frappe.get_doc({"doctype": "File", "file_name": f"mpp-{identifier.hex}_copy.mpp",
+                                   "content": original, "is_private": 1, "attached_to_doctype": "Project",
+                                   "attached_to_name": self.project.name}).insert()
+        previous_path = Path(previous.get_full_path())
+        self.assertEqual(previous_path.read_bytes(), original)
+        source = SOURCE + uuid4().bytes
+        plan = extraction()
+        plan["sourceSha256"] = sha256(source).hexdigest()
+        source_name = f"mpp-{identifier.hex}#copy.mpp"
+        inputs = {**self.inputs, "source_name": source_name, "extraction": plan,
+                  "source_base64": base64.b64encode(source).decode()}
+
+        preview = self.api.preview_import(**inputs)
+        self.assertTrue(preview["canCommit"], preview)
+        result = self.api.commit_import(**inputs, preview_token=preview["previewToken"], request_id=str(uuid4()))
+        self.assertEqual(result.get("status"), "draft", result)
+        stored = frappe.get_doc("File", result["sourceFileId"])
+        self.assertEqual(stored.get_content(), source)
+        self.assertEqual(previous_path.read_bytes(), original)
+        self.assertNotEqual(stored.file_url, previous.file_url)
+
+    def test_import_keeps_same_name_attachments_distinct_in_project(self):
+        identifier = uuid4()
+        source_name = f"mpp-{identifier.hex}.mpp"
+        original = SOURCE + identifier.bytes
+        previous = frappe.get_doc({"doctype": "File", "file_name": source_name, "content": original,
+                                   "is_private": 1, "attached_to_doctype": "Project",
+                                   "attached_to_name": self.project.name}).insert()
+        inputs = {**self.inputs, "source_name": source_name}
+        preview = self.api.preview_import(**inputs)
+        self.assertTrue(preview["canCommit"], preview)
+        result = self.api.commit_import(**inputs, preview_token=preview["previewToken"], request_id=str(uuid4()))
+        self.assertEqual(result.get("status"), "draft", result)
+        uploaded = frappe.get_doc("File", result["sourceFileId"])
+        self.assertNotEqual(uploaded.file_name, previous.file_name)
+        self.assertEqual(uploaded.get_content(), SOURCE)
+        self.assertEqual(Path(previous.get_full_path()).read_bytes(), original)
+        review = frappe.db.get_value(self.api._IMPORT, {"project": self.project.name}, "review_json")
+        self.assertEqual(json.loads(review)["sourceName"], source_name)
+
+    def test_native_file_size_limit_applies_to_preview_and_confirm(self):
+        source = SOURCE + bytes(1024 * 1024)
+        plan = extraction()
+        plan["sourceSha256"] = sha256(source).hexdigest()
+        inputs = {**self.inputs, "extraction": plan, "source_base64": base64.b64encode(source).decode()}
+        native_settings = frappe.get_system_settings
+        max_size_mib = 2
+
+        def file_size_setting(key):
+            return max_size_mib if key == "max_file_size" else native_settings(key)
+
+        with (patch.object(self.api, "get_max_file_size", return_value=2 * 1024 * 1024),
+              patch.object(frappe, "get_system_settings", side_effect=file_size_setting)):
+            preview = self.api.preview_import(**inputs)
+            self.assertTrue(preview["canCommit"], preview)
+            request = {**inputs, "preview_token": preview["previewToken"], "request_id": str(uuid4())}
+            max_size_mib = 1
+            self.assertEqual(self.api.preview_import(**inputs), {"code": "source_too_large"})
+            self.assertEqual(self.api.commit_import(**request), {"code": "source_too_large"})
+        self.assertFalse(frappe.db.exists("Task", {"project": self.project.name}))
+
+    def test_imported_source_is_removed_only_after_the_last_reference(self):
+        preview = self.api.preview_import(**self.inputs)
+        self.assertTrue(preview["canCommit"], preview)
+        result = self.api.commit_import(**self.inputs, preview_token=preview["previewToken"], request_id=str(uuid4()))
+        self.assertEqual(result.get("status"), "draft", result)
+        source = frappe.get_doc("File", result["sourceFileId"])
+        path = Path(source.get_full_path())
+        alias = source.create_attachment_copy("Task", result["taskIds"]["9"])
+        self.assertEqual(alias.file_url, source.file_url)
+
+        def run_source_cleanup(name):
+            queued = len(frappe.db.after_commit._functions)
+            frappe.delete_doc("File", name)
+            self.assertEqual(path.read_bytes(), SOURCE)
+            callbacks = [callback for callback in list(frappe.db.after_commit._functions)[queued:]
+                         if callback.__module__ == self.api.mpp_source.__name__]
+            self.assertEqual(len(callbacks), 1)
+            callbacks[0]()
+
+        run_source_cleanup(source.name)
+        self.assertEqual(path.read_bytes(), SOURCE)
+        run_source_cleanup(alias.name)
+        self.assertFalse(path.exists())
+
+    def test_file_alias_cannot_make_the_imported_source_public(self):
+        preview = self.api.preview_import(**self.inputs)
+        self.assertTrue(preview["canCommit"], preview)
+        result = self.api.commit_import(**self.inputs, preview_token=preview["previewToken"], request_id=str(uuid4()))
+        self.assertEqual(result.get("status"), "draft", result)
+        source = frappe.get_doc("File", result["sourceFileId"])
+        alias = source.create_attachment_copy("Task", result["taskIds"]["9"])
+        alias.is_private = 0
+        with self.assertRaises(frappe.PermissionError):
+            alias.save()
+        self.assertEqual(frappe.db.get_value("File", alias.name, "file_url"), source.file_url)
+        self.assertEqual(Path(source.get_full_path()).read_bytes(), SOURCE)
+
+    def test_import_rejects_a_source_file_that_does_not_match_the_uploaded_mpp(self):
+        from frappe.model.document import Document
+
+        identifier = uuid4()
+        source = SOURCE + identifier.bytes
+        plan = scheduled_plan()
+        plan["sourceSha256"] = sha256(source).hexdigest()
+        inputs = {**self.inputs, "source_name": f"mpp-source-check-{identifier.hex}.mpp", "extraction": plan,
+                  "source_base64": base64.b64encode(source).decode(), "schedule_projection": True}
+        checked = self.api.preview_import(**inputs)
+        self.assertTrue(checked["canCommit"], checked)
+        request = {**inputs, "preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        inserted_paths = []
+        insert = Document.insert
+
+        def alter_persisted_source(doc, *args, **kwargs):
+            inserted = insert(doc, *args, **kwargs)
+            if doc.doctype == "File" and doc.attached_to_name == self.project.name:
+                path = Path(doc.get_full_path())
+                self.assertEqual(path.read_bytes(), source)
+                inserted_paths.append(path)
+                path.write_bytes(source + b"synthetic storage fault")
+            return inserted
+
+        with patch.object(Document, "insert", alter_persisted_source):
+            rejected = self.api.commit_import(**request)
+        self.assertEqual(rejected, {"code": "source_attachment_failed"})
+        self.assertEqual(len(inserted_paths), 1)
+        self.assertFalse(inserted_paths[0].exists())
+        for doctype in ("Task", "MS Project Schedule Revision", "MS Project Initial Import"):
+            self.assertFalse(frappe.db.exists(doctype, {"project": self.project.name}), doctype)
+        self.assertFalse(frappe.db.exists("File", {"attached_to_doctype": "Project", "attached_to_name": self.project.name}))
 
     def test_rolls_back_native_tasks_source_and_revision_after_receipt_insert_fails(self):
         from frappe.model.document import Document
@@ -147,6 +335,9 @@ class TestFrappeMppImport(FrappeTestCase):
         saved_paths = []
         native_insert = Document.insert
 
+        def publish_rolled_back_attachment():
+            self.fail("the rolled back attachment reached the after-commit queue")
+
         def fail_after_receipt_insert(doc, *args, **kwargs):
             inserted = native_insert(doc, *args, **kwargs)
             if doc.doctype == "MS Project Initial Import" and doc.project == self.project.name:
@@ -157,6 +348,7 @@ class TestFrappeMppImport(FrappeTestCase):
                 path = Path(frappe.get_doc("File", name).get_full_path())
                 self.assertEqual(path.read_bytes(), source)
                 saved_paths.append(path)
+                frappe.db.after_commit.add(publish_rolled_back_attachment)
                 raise frappe.ValidationError("Synthetic failure after the import receipt was inserted")
             return inserted
 
@@ -164,18 +356,10 @@ class TestFrappeMppImport(FrappeTestCase):
             self.assertEqual(self.api.commit_import(**request), {"code": "native_import_validation_failed"})
         self.assertEqual(len(saved_paths), 1)
         self.assertFalse(saved_paths[0].exists())
+        self.assertNotIn(publish_rolled_back_attachment, frappe.db.after_commit._functions)
         for doctype in ("Task", "MS Project Schedule Revision", "MS Project Initial Import"):
             self.assertEqual(frappe.db.count(doctype, scope), 0, doctype)
         self.assertEqual(frappe.db.count("File", attachment_scope), 0)
-
-        result = self.api.commit_import(**request)
-        self.assertEqual(result.get("status"), "draft", result)
-        self.assertEqual(self.api.commit_import(**request), result)
-        self.assertEqual(frappe.db.count("Task", scope), 3)
-        self.assertEqual(frappe.db.count("MS Project Schedule Revision", scope), 1)
-        self.assertEqual(frappe.db.count("MS Project Initial Import", scope), 1)
-        self.assertEqual(frappe.db.count("File", attachment_scope), 1)
-        self.assertEqual(frappe.get_doc("File", result["sourceFileId"]).get_content(), source)
 
     def test_denies_guest_and_reports_nonempty_target_without_detail(self):
         import frappe.share

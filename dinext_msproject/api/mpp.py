@@ -3,14 +3,16 @@
 import hmac
 import json
 import re
+from hashlib import sha256
 
 import frappe
+from frappe.core.api.file import get_max_file_size as get_system_max_file_size
 from frappe.model import get_permitted_fields
 from frappe.model.workflow import get_workflow, get_workflow_name
 from frappe.utils import getdate
 from frappe.utils.file_manager import get_max_file_size
 
-from dinext_msproject import mpp_import, new_project_import, profile_service
+from dinext_msproject import mpp_import, mpp_source, new_project_import, profile_service
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.exchange import ExchangeError, _digest, _uuid
 from dinext_msproject.frappe_schedule import (
@@ -78,7 +80,7 @@ def _input(source_name: str, source_base64: str, extraction: dict, worker_bindin
     if type(accept_manual_summary_projection) is not bool or (accept_manual_summary_projection and not schedule_projection):
         raise ExchangeError("invalid_manual_summary_confirmation", 422)
     source = mpp_import.decode_source(source_base64, source_name, extraction.get("sourceSha256"),
-                                      max_bytes=get_max_file_size())
+                                      max_bytes=min(get_max_file_size(), get_system_max_file_size()))
     request = mpp_import.request_hash(extraction, source_name, profile_id, bindings, compatibility_confirmed,
                                       accept_default_dates=accept_default_dates, schedule_projection=schedule_projection,
                                       accept_additional_baseline_loss=accept_additional_baseline_loss,
@@ -231,18 +233,32 @@ def _insert_tasks(project_id: str, tasks: dict[int, dict], target_dates: dict) -
     return result
 
 
-def _attachment(project_id: str, source_name: str, source: bytes):
-    return frappe.get_doc({"doctype": "File", "file_name": source_name, "is_private": 1, "content": source,
-                           "attached_to_doctype": "Project", "attached_to_name": project_id})
+def _source_matches(source, project_id: str, digest: str) -> bool:
+    if (not source.is_private or source.attached_to_doctype != "Project" or source.attached_to_name != project_id
+            or not source.has_permission("read")):
+        return False
+    content = source.get_content()
+    return isinstance(content, bytes) and sha256(content).hexdigest() == digest
 
 
 def _write_import(project_id: str, request_id: str, fingerprint: str, report: dict, tasks: dict, target_dates: dict,
-                  attachment, extraction: dict, profile: dict, bindings: dict, schedule_projection: bool,
+                  source_name: str, source: bytes, extraction: dict, profile: dict, bindings: dict,
+                  schedule_projection: bool,
                   *, receipt_name: str | None = None) -> dict:
     task_ids = (insert_projected_tasks(project_id, tasks, report["nativeRelations"], target_dates["relation"])
                 if schedule_projection else _insert_tasks(project_id, tasks, target_dates))
+    attachment = mpp_source.stage(project_id, source_name, source)
+    staged_url = attachment.file_url
     attachment.insert()
-    if not attachment.is_private or attachment.attached_to_name != project_id:
+    try:
+        stored_source = frappe.get_doc("File", attachment.name)
+        source_matches = (stored_source.file_url == staged_url
+                          and _source_matches(stored_source, project_id, extraction["sourceSha256"]))
+    except (frappe.DoesNotExistError, frappe.PermissionError, frappe.ValidationError, OSError) as error:
+        frappe.clear_messages()
+        raise ExchangeError("source_attachment_failed", 422) from error
+    if not source_matches:
+        frappe.clear_messages()
         raise ExchangeError("source_attachment_failed", 422)
     result = {"status": "draft", "requestId": request_id, "projectId": project_id, "taskIds": task_ids,
               "sourceSha256": extraction["sourceSha256"], "sourceFileId": attachment.name, "profile": report["profile"]}
@@ -253,7 +269,8 @@ def _write_import(project_id: str, request_id: str, fingerprint: str, report: di
         result["projectionMode"] = "schedule_reference"
     receipt = frappe.get_doc({"doctype": _IMPORT, "project": project_id, "request_id": request_id,
                               "fingerprint": fingerprint, "response_json": json.dumps(result, ensure_ascii=False),
-                              "review_json": json.dumps({**report, "projectId": project_id}, ensure_ascii=False)})
+                              "review_json": json.dumps({**report, "projectId": project_id, "sourceName": source_name},
+                                                        ensure_ascii=False)})
     receipt.insert(ignore_permissions=True, set_name=receipt_name)
     if receipt.project != project_id or receipt.owner != frappe.session.user or receipt.name != (receipt_name or project_id):
         raise ExchangeError("import_receipt_mismatch", 409)
@@ -289,7 +306,7 @@ def _import_error(error) -> dict[str, str]:
     return _error(error)
 
 
-def _read_new_project_receipt(project_id: str, response_json: str) -> dict | None:
+def _read_import_receipt(project_id: str, response_json: str) -> dict | None:
     try:
         receipt = json.loads(response_json)
         task_ids = set(receipt["taskIds"].values())
@@ -305,10 +322,10 @@ def _read_new_project_receipt(project_id: str, response_json: str) -> dict | Non
             if task.project != project_id or not task.has_permission("read"):
                 return None
         source = frappe.get_doc("File", source_id, for_update=True)
-        if (source.attached_to_doctype != "Project" or source.attached_to_name != project_id
-                or not source.is_private or not source.has_permission("read")):
+        if not _source_matches(source, project_id, receipt["sourceSha256"]):
             return None
-    except (AttributeError, KeyError, TypeError, ValueError, ExchangeError, frappe.DoesNotExistError, frappe.PermissionError):
+    except (AttributeError, KeyError, TypeError, ValueError, ExchangeError, OSError,
+            frappe.DoesNotExistError, frappe.PermissionError, frappe.ValidationError):
         return None
     return receipt
 
@@ -319,9 +336,7 @@ def commit_import(project_id: str, source_name: str, source_base64: str, extract
                   compatibility_confirmed: bool = False, accept_default_dates: bool = False,
                   schedule_projection: bool = False, accept_additional_baseline_loss: bool = False,
                   accept_manual_summary_projection: bool = False):
-    savepoint = "dinext_msproject_initial_import"
-    frappe.db.savepoint(savepoint)
-    attachment = None
+    writing = False
     try:
         _authorize(project_id)
         source, bindings, request = _input(source_name, source_base64, extraction, worker_bindings, profile_id,
@@ -332,14 +347,20 @@ def commit_import(project_id: str, source_name: str, source_base64: str, extract
         fingerprint = _digest([request, preview_token])
         project = _authorize(project_id, lock=True)
         existing = frappe.db.get_value(_IMPORT, {"project": project.name},
-                                       ["owner", "request_id", "fingerprint", "response_json"],
+                                       ["name", "owner", "request_id", "fingerprint", "response_json"],
                                        as_dict=True, for_update=True)
         if existing:
             if existing.owner != frappe.session.user or existing.request_id != request_id:
                 raise ExchangeError("project_already_imported", 409)
             if existing.fingerprint != fingerprint:
                 raise ExchangeError("request_id_reused", 409)
-            return json.loads(existing.response_json)
+            if not frappe.db.exists(_IMPORT, existing.name):
+                raise ExchangeError("import_busy", 409)
+            receipt = _read_import_receipt(project.name, existing.response_json)
+            if receipt is None:
+                frappe.clear_messages()
+                raise ExchangeError("forbidden", 403)
+            return receipt
         profile = profile_service.resolve(project.name, "initial-import", profile_id, lock=True)
         target_dates = _target_dates(project.name, schedule_projection)
         if not hmac.compare_digest(_token(project, request, profile, target_dates), preview_token):
@@ -350,16 +371,17 @@ def commit_import(project_id: str, source_name: str, source_base64: str, extract
                                 accept_manual_summary_projection)
         if not report["canCommit"]:
             raise ExchangeError(target_issue or "mpp_import_blocked", 409 if target_issue else 422)
-        attachment = _attachment(project.name, source_name, source)
-        return _write_import(project.name, request_id, fingerprint, report, tasks, target_dates, attachment,
-                             extraction, profile, bindings, schedule_projection)
+        with new_project_import.suppress_mail():
+            writing = True
+            return _write_import(project.name, request_id, fingerprint, report, tasks, target_dates, source_name,
+                                 source, extraction, profile, bindings, schedule_projection)
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
         frappe.db.rollback()
         return _error(ExchangeError("import_busy", 409))
-    except (ExchangeError, frappe.PermissionError, frappe.ValidationError) as error:
-        frappe.db.rollback(save_point=savepoint)
-        if attachment is not None:
-            attachment.on_rollback()
+    except (ExchangeError, frappe.PermissionError, frappe.ValidationError, frappe.DuplicateEntryError) as error:
+        if writing:
+            # A savepoint does not clear the attachment and Task callbacks.
+            frappe.db.rollback()
         return _import_error(error)
 
 
@@ -439,7 +461,7 @@ def commit_new_project_import(project_intent: dict, source_name: str, source_bas
             _authorize(existing.project, lock=True)
             if existing.fingerprint != fingerprint:
                 raise ExchangeError("request_id_reused", 409)
-            receipt = _read_new_project_receipt(existing.project, existing.response_json)
+            receipt = _read_import_receipt(existing.project, existing.response_json)
             if receipt is None:
                 frappe.clear_messages()
                 raise ExchangeError("forbidden", 403)
@@ -466,7 +488,7 @@ def commit_new_project_import(project_intent: dict, source_name: str, source_bas
             if actual != context or _target_dates(project.name, schedule_projection) != target_dates:
                 raise ExchangeError("native_project_changed", 422)
             return _write_import(project.name, request_id, fingerprint, report, tasks, target_dates,
-                                 _attachment(project.name, source_name, source), extraction, profile, bindings,
+                                 source_name, source, extraction, profile, bindings,
                                  schedule_projection, receipt_name=receipt_name)
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
         frappe.db.rollback()

@@ -9,6 +9,14 @@ required_apps = ["erpnext"]
 
 doctype_js = {"Project": ["public/js/project_mpp_import.js", "public/js/project_mpp_export.js"]}
 
+doc_events = {
+    "File": {
+        "before_validate": "dinext_msproject.mpp_source.keep_source_private",
+        "validate": "dinext_msproject.mpp_source.validate_source_alias",
+        "after_delete": "dinext_msproject.mpp_source.discard_unlinked_source",
+    },
+}
+
 fixtures = [{"dt": "Role", "filters": [["name", "in", [
     "MS Project Contractor Exporter", "MS Project Profile Editor", "MS Project Profile Publisher",
 ]]]}]
