@@ -79,6 +79,8 @@ public sealed class ScopedTaskDeletionTests : IDisposable
         Begin(journal);
         Assert.Equal("task_deletion_pending", Assert.Throws<JournalException>(() => Journal.Recover(original)).Code);
         Assert.Equal("task_deletion_pending", Assert.Throws<JournalException>(() =>
+            Journal.BeginTaskCreation(Guid.NewGuid(), Guid.NewGuid(), "New leaf", original, OriginalSha)).Code);
+        Assert.Equal("task_deletion_pending", Assert.Throws<JournalException>(() =>
             Journal.Prepare(Guid.NewGuid(), Rename(), original.Fingerprint, "rename", Now)).Code);
         var other = new ScopedJournal(Database, new PlanScope("localhost", "other@example.test", "P1", Scope.PlanId));
         Assert.Null(other.ReadPendingTaskDeletion());

@@ -26,6 +26,7 @@ namespace Dinext.Project.AddIn
         public string UserId { get; set; }
         public Guid PlanId { get; set; }
         public Dictionary<int, string> TaskIds { get; set; }
+        public Dictionary<int, string> CreatedTaskGenerations { get; set; }
         public string Token { get; set; }
         public string CalendarFingerprint { get; set; }
         public Dictionary<int, string> ProtectedTaskText { get; set; }
@@ -166,6 +167,9 @@ namespace Dinext.Project.AddIn
         public bool HasConnection => File.Exists(ConnectionPath);
 
         internal string TaskDeletionCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".mpp";
+
+        internal string TaskCreationCandidatePath(Guid batchId, bool mapped = false) =>
+            stem + "." + batchId.ToString("N") + (mapped ? ".mapped.mpp" : ".new.mpp");
 
         public ProjectJournalConnection Load()
         {

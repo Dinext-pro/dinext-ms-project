@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 from uuid import uuid4
 
 import frappe
+from frappe.model.document import Document
 
 from dinext_msproject import exchange, profile_service, rules
 from dinext_msproject.api.v1 import _error
@@ -75,7 +77,7 @@ def plan_snapshot(
         store = _bound_store(project_id, plan_id)
         project = store.read_project(project_id)
         profile = profile_service.resolve(project.name, "managed-plan", profile_id)
-        snapshot = exchange.snapshot(store, project.name)
+        snapshot = exchange.snapshot(store, project.name, include_creation=True)
         now = datetime.now(timezone.utc)
         ttl = frappe.conf.get("dinext_msproject_snapshot_ttl_seconds", _DEFAULT_SNAPSHOT_TTL)
         if type(ttl) is not int or ttl <= 0:
@@ -231,11 +233,8 @@ def _type_mapping(profile: profile_service.EffectiveProfileResponse) -> tuple[st
 def _validate_changes(
     profile: profile_service.EffectiveProfileResponse, pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]],
 ) -> None:
-    if any("title" in changes for _, changes in pending) and not any(
-        item["source"]["field"] == "subject" and item["direction"] in ("import", "both")
-        for item in profile["profile"]["mappings"]
-    ):
-        raise exchange.ExchangeError("title_not_managed", 403)
+    if any("title" in changes for _, changes in pending):
+        _validate_title_policy(profile)
     type_updates = [(task, changes["typeId"]) for task, changes in pending if "typeId" in changes]
     if type_updates:
         mapping = _type_mapping(profile)
@@ -249,9 +248,27 @@ def _validate_changes(
                 raise exchange.ExchangeError("unknown_catalog_value", 422)
 
 
+def _validate_title_policy(profile: profile_service.EffectiveProfileResponse) -> None:
+    if not any(
+        item["source"]["field"] == "subject" and item["direction"] in ("import", "both")
+        for item in profile["profile"]["mappings"]
+    ):
+        raise exchange.ExchangeError("title_not_managed", 403)
+
+
 def _validate_task_rules(
     store: FrappeExchangeStore, profile: profile_service.EffectiveProfileResponse,
     pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]],
+) -> None:
+    fields = {"title": "subject", "typeId": "type"}
+    _validate_document_rules(profile, (
+        (store.editable_document(task), {fields[key]: value for key, value in changes.items()})
+        for task, changes in pending
+    ))
+
+
+def _validate_document_rules(
+    profile: profile_service.EffectiveProfileResponse, documents: Iterable[tuple[Document, dict[str, object]]],
 ) -> None:
     definition = profile["profile"]
     active_rules = definition.get("rules", [])
@@ -261,13 +278,7 @@ def _validate_task_rules(
     inputs.update(rule["parameters"]["field"] for rule in active_rules if rule["operator"] == "requiredWhen")
     mappings = [item for item in definition["mappings"] if item["key"] in inputs]
     readable = task_fields()
-    for task, changes in pending:
-        document = store.editable_document(task)
-        proposed = {}
-        if "title" in changes:
-            proposed["subject"] = changes["title"]
-        if "typeId" in changes:
-            proposed["type"] = changes["typeId"]
+    for document, proposed in documents:
         values = {}
         for item in mappings:
             field = item["source"]["field"]

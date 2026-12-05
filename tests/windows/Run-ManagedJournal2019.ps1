@@ -23,7 +23,9 @@ param(
     [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
     [string] $OwnedSchedule,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
-    [string] $TaskDeletion
+    [string] $TaskDeletion,
+    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
+    [string] $TaskCreation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -80,6 +82,9 @@ if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAd
     throw 'OwnedSchedule requires a separate working journal fixture.'
 }
 if ($TaskDeletion -and !$OwnedSchedule) { throw 'TaskDeletion requires the synthetic F02 MPP as OwnedSchedule.' }
+if ($TaskCreation -and (!$OwnedSchedule -or $TaskDeletion)) {
+    throw 'TaskCreation requires its own synthetic F02 MPP as OwnedSchedule.'
+}
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -132,6 +137,7 @@ if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe cre
 
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
 $deletionSource = Join-Path $PSScriptRoot 'ManagedJournalTaskDeletionSmoke.cs'
+$creationSource = Join-Path $PSScriptRoot 'ManagedJournalTaskCreationSmoke.cs'
 $baselineSearchArguments = @()
 if ($BaselineRibbon) {
     $wpf = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'WPF'
@@ -140,7 +146,7 @@ if ($BaselineRibbon) {
         ForEach-Object { "/reference:$(Join-Path $wpf $_)" }
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -219,6 +225,20 @@ function Invoke-ExternalFileProbe([string] $change) {
     if ((Invoke-NativeProbe "working-external-$change" $draft) -ne 0) {
         throw "The journal admitted an external $change edit."
     }
+}
+function Set-U12ConcurrentTitle {
+    $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+    $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'3')
+    $change = @{
+        Uri = "http://127.0.0.1:8000/api/resource/Task/$taskId"
+        Method = 'Put'
+        Headers = @{ Authorization = $token }
+        ContentType = 'application/json'
+        Body = '{"subject":"Concurrent U12 server edit"}'
+        TimeoutSec = 15
+    }
+    $changed = Invoke-RestMethod @change
+    if ($changed.data.subject -ne 'Concurrent U12 server edit') { throw 'The server edit was not saved.' }
 }
 try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
@@ -333,23 +353,17 @@ try {
     } elseif ($TaskDeletion) {
         $managedExit = Invoke-NativeProbe "working-deletion-start-$TaskDeletion" $draft
         if ($managedExit -ne 0) { throw 'The task deletion phase failed.' }
-        if ($TaskDeletion -eq 'ServerRejected') {
-            $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
-            $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'3')
-            $change = @{
-                Uri = "http://127.0.0.1:8000/api/resource/Task/$taskId"
-                Method = 'Put'
-                Headers = @{ Authorization = $token }
-                ContentType = 'application/json'
-                Body = '{"subject":"Concurrent U12 server edit"}'
-                TimeoutSec = 15
-            }
-            $changed = Invoke-RestMethod @change
-            if ($changed.data.subject -ne 'Concurrent U12 server edit') { throw 'The server edit was not saved.' }
-        }
+        if ($TaskDeletion -eq 'ServerRejected') { Set-U12ConcurrentTitle }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $managedExit = Invoke-NativeProbe "working-deletion-resume-$TaskDeletion" $draft
         if ($managedExit -ne 0) { throw 'Task deletion failed after restarting Project.' }
+    } elseif ($TaskCreation) {
+        $managedExit = Invoke-NativeProbe "working-creation-start-$TaskCreation" $draft
+        if ($managedExit -ne 0) { throw 'The task creation phase failed.' }
+        if ($TaskCreation -eq 'ServerRejected') { Set-U12ConcurrentTitle }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $managedExit = Invoke-NativeProbe "working-creation-resume-$TaskCreation" $draft
+        if ($managedExit -ne 0) { throw 'Task creation failed after restarting Project.' }
     } elseif ($OwnedSchedule) {
         $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }
@@ -403,6 +417,7 @@ try {
         TaskTypeEdit = $TaskTypeEdit
         OwnedSchedule = [bool]$OwnedSchedule
         TaskDeletion = $TaskDeletion
+        TaskCreation = $TaskCreation
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

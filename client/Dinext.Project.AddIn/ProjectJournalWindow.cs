@@ -241,12 +241,18 @@ namespace Dinext.Project.AddIn
                 JournalException journal when journal.Code == "title_redo_unavailable" => "В журнале нет отменённой правки для повтора.",
                 JournalException journal when journal.Code == "task_deletion_edits_pending" =>
                     "Завершите обмен сохранёнными правками перед удалением задачи.",
+                JournalException journal when journal.Code == "task_creation_edits_pending" =>
+                    "Завершите обмен сохранёнными правками перед созданием задачи.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
                 MppTaskTypeCatalogChangedException _ => "Сопоставление типа задачи или код справочника изменились. Требуется сверка привязки MPP.",
                 ExchangeException exchange when exchange.Code == "task_deletion_disabled" =>
                     "Опубликованный профиль Dinext запрещает удаление задач.",
+                ExchangeException exchange when exchange.Code == "task_creation_disabled" =>
+                    "Опубликованный профиль Dinext запрещает создание задач.",
+                ExchangeException exchange when exchange.Code == "task_creation_forbidden" =>
+                    "Для создания задачи нужны права в Dinext.",
                 ExchangeException exchange when exchange.Code == "task_deletion_protected" || exchange.Code == "task_not_deletable" =>
                     "Dinext защищает эту задачу от удаления. Проверьте права, состояние задачи и связанные записи.",
                 ExchangeException exchange when exchange.Code == "plan_identity_mismatch" =>

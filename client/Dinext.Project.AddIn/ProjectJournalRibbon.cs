@@ -50,6 +50,7 @@ namespace Dinext.Project.AddIn
                   <group id=""dinextJournalGroup"" label=""Обмен с Dinext"">
                     <button id=""dinextLink"" label=""Привязать MPP"" onAction=""LinkPlan""/>
                     <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
+                    <button id=""dinextCreateTask"" label=""Создать задачу"" onAction=""CreateTask""/>
                     <button id=""dinextDeleteTask"" label=""Удалить выбранную задачу"" onAction=""DeleteSelectedTask""/>
                   </group>
                   <group id=""dinextViews"" label=""Представления"">
@@ -184,6 +185,15 @@ namespace Dinext.Project.AddIn
             var host = GetHost(files);
             using var window = new ProjectJournalWindow(host);
             window.ShowDialog();
+        });
+
+        public void CreateTask(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var host = GetHost(files);
+            using var form = new ProjectJournalTaskCreationWindow();
+            if (form.ShowDialog() == DialogResult.OK && host.CreateTask(form.TaskTitle) != null)
+                Application.StatusBar = "Задача создана в рабочем MPP и Dinext.";
         });
 
         public void DeleteSelectedTask(Office.IRibbonControl control) => Run(() =>

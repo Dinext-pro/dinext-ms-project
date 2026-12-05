@@ -26,6 +26,8 @@ public sealed class ProfileDefinition
     public IReadOnlyList<ProfileRule> Rules { get; set; } = Array.Empty<ProfileRule>();
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool AllowTaskDeletion { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AllowTaskCreation { get; set; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

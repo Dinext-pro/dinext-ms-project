@@ -23,7 +23,7 @@ public sealed class ManagedTaskDeletionOutbox
     {
         var pending = _journal.ReadPendingTaskDeletion() ?? throw new JournalException("task_deletion_missing");
         var projectId = _journal.Scope.ProjectId;
-        var planId = _journal.TaskDeletionPlanId;
+        var planId = _journal.ManagedPlanId;
         if (pending.Receipt is { } recorded)
         {
             var command = ExchangeClient.ReadDeletionCommand(projectId, planId, pending.BatchId, pending.RequestJson);

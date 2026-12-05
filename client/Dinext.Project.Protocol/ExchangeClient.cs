@@ -84,6 +84,7 @@ public sealed partial class ExchangeClient
         CheckProfile(result.EffectiveProfile, projectId, "managed-plan", profileId);
         var visible = new HashSet<string>(result.Snapshot.Tasks.Select(task => task.TaskId), StringComparer.Ordinal);
         if (!ProfileDigest.IsMatch(result.EffectiveProfile.RulesVersion ?? "") ||
+            result.Snapshot.Tasks.Any(task => task.Creation is not null && !CatalogSnapshot.ValidValue(task.Creation)) ||
             result.EditableTaskIds.Any(taskId => !visible.Contains(taskId)) ||
             result.EditableTaskIds.Distinct(StringComparer.Ordinal).Count() != result.EditableTaskIds.Count ||
             (result.TaskTypes is { } taskTypes && !ValidTaskTypes(taskTypes, result, visible)))
@@ -149,7 +150,7 @@ public sealed partial class ExchangeClient
             throw new ExchangeException(409, "profile_schema_unsupported");
         if (result.TemplateVersion != 1 || result.Profile.Template.Version != result.TemplateVersion)
             throw new ExchangeException(409, "profile_template_unsupported");
-        if ((result.Profile.AllowTaskDeletion && purpose != "managed-plan") ||
+        if (((result.Profile.AllowTaskDeletion || result.Profile.AllowTaskCreation) && purpose != "managed-plan") ||
             result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
             result.Profile.Mappings.Any(mapping => !ValidMapping(mapping, purpose)) ||
             result.Profile.Mappings.Select(mapping => mapping.Key).Distinct(StringComparer.Ordinal).Count() !=

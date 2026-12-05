@@ -13,10 +13,11 @@ describe('MS Project profiles in Desk', () => {
     method, url, body, failOnStatusCode: false, headers: {'X-Frappe-CSRF-Token': win.frappe.csrf_token},
   }));
 
-  function publish(deletionPolicy) {
+  function publish(deletionPolicy, creationPolicy) {
     cy.contains('button', 'Preview draft').click();
     dialog().find('[data-profile-issues] li').should('not.exist');
     if (deletionPolicy) dialog().find('[data-profile-deletion]').should('contain.text', deletionPolicy);
+    if (creationPolicy) dialog().find('[data-profile-creation]').should('contain.text', creationPolicy);
     cy.intercept('POST', '**/dinext_msproject.api.profiles.publish').as('publish');
     dialog().contains('button', 'Publish').click();
     cy.wait('@publish').its('response.statusCode').should('eq', 200);
@@ -86,7 +87,7 @@ describe('MS Project profiles in Desk', () => {
     cy.get('[data-active-version]').should('contain.text', 'Active version 1');
   });
 
-  it('shows the managed deletion policy before publishing and revoking it', () => {
+  it('shows the managed creation and deletion policies before publishing and revoking them', () => {
     const id = `${Cypress.env('deletionPolicyPrefix') || 'deletion-policy-'}${Date.now()}`;
     login('admin');
     cy.intercept('GET', '**/dinext_msproject.api.profiles.catalog*').as('deletionPolicyCatalog');
@@ -96,21 +97,33 @@ describe('MS Project profiles in Desk', () => {
     field('profile_id').type(id);
     field('profile_label').type('Managed deletion acceptance');
     field('allow_task_deletion').should('not.be.checked').check();
+    field('allow_task_creation').should('not.be.checked').check();
+    dialog().contains('button', 'Add Row').click();
+    column('key').click();
+    field('key').type('task.title');
+    column('source').click();
+    dialog().find('select[data-fieldname="source"]:visible').select('subject');
+    column('target').click();
+    dialog().find('select[data-fieldname="target"]:visible').select('pjTaskText8');
     cy.intercept('POST', '**/dinext_msproject.api.profiles.save_draft').as('saveDeletionPolicy');
     dialog().contains('button', 'Save draft').click();
     cy.wait('@saveDeletionPolicy').its('response.body.message.profileId').should('eq', id);
     profile().should('have.value', id);
-    publish('Deletion blocked → Deletion allowed');
+    publish('Deletion blocked → Deletion allowed', 'Creation blocked → Creation allowed');
     cy.request({url: api + 'resolve', qs: {project_id: project, purpose: 'managed-plan', profile_id: id}})
-      .its('body.message.profile.allowTaskDeletion').should('eq', true);
+      .its('body.message.profile').should('include', {allowTaskDeletion: true, allowTaskCreation: true});
 
     cy.contains('button', 'Edit draft').click();
     field('allow_task_deletion').should('be.checked').uncheck();
+    field('allow_task_creation').should('be.checked').uncheck();
     dialog().contains('button', 'Save draft').click();
     cy.wait('@saveDeletionPolicy').its('response.body.message.profileId').should('eq', id);
-    publish('Deletion allowed → Deletion blocked');
+    publish('Deletion allowed → Deletion blocked', 'Creation allowed → Creation blocked');
     cy.request({url: api + 'resolve', qs: {project_id: project, purpose: 'managed-plan', profile_id: id}})
-      .its('body.message.profile').should('not.have.property', 'allowTaskDeletion');
+      .its('body.message.profile').should(data => {
+        expect(data).to.not.have.property('allowTaskDeletion');
+        expect(data).to.not.have.property('allowTaskCreation');
+      });
   });
 
   it('binds a site catalog and edits a rule before publishing', () => {

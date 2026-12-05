@@ -94,7 +94,7 @@ public sealed partial class ExchangeClient
     {
         CheckManagedReceipt(receipt, command.Intent.BatchId, frozenCommand);
         if (receipt.Applied != 1 || !ProfileDigest.IsMatch(receipt.Revision) || receipt.Revision == command.Intent.BaseRevision ||
-            receipt.Deletion is not { } deleted || deleted.Creation != command.Creation ||
+            receipt.CreatedTask is not null || receipt.Deletion is not { } deleted || deleted.Creation != command.Creation ||
             deleted.TaskId != command.Intent.TaskId || deleted.PreviousVersion != command.Intent.ExpectedVersion)
         {
             throw new ExchangeException(409, "deletion_receipt_mismatch");

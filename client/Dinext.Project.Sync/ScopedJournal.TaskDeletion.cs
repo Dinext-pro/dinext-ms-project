@@ -56,15 +56,10 @@ public sealed partial class ScopedJournal
         if (taskUid <= 0)
             throw new ArgumentOutOfRangeException(nameof(taskUid));
         RequireSha256(originalSha256);
-        var command = ExchangeClient.ReadDeletionCommand(Scope.ProjectId, TaskDeletionPlanId, batchId, requestJson);
+        var command = ExchangeClient.ReadDeletionCommand(Scope.ProjectId, ManagedPlanId, batchId, requestJson);
         Write((connection, transaction) =>
         {
-            EnsureSavedDocument(connection, transaction, original);
-            if (ReadBatch(connection, transaction, null) is not null ||
-                ReadEdits(connection, transaction).Any(edit => edit.State is EditState.Saved or EditState.Queued))
-            {
-                throw new JournalException("task_deletion_edits_pending");
-            }
+            RequireSavedStructureSource(connection, transaction, original, "task_deletion_edits_pending");
             if (ReadTaskDeletion(connection, transaction, batchId) is not null)
                 throw new JournalException("batch_key_conflict");
             return Execute(connection, transaction, """
@@ -114,7 +109,7 @@ public sealed partial class ScopedJournal
     public void RecordTaskDeletionReceipt(Guid batchId, BatchReceipt receipt) => Write((connection, transaction) =>
     {
         var pending = RequireTaskDeletion(connection, transaction, batchId);
-        var command = ExchangeClient.ReadDeletionCommand(Scope.ProjectId, TaskDeletionPlanId, batchId, pending.RequestJson);
+        var command = ExchangeClient.ReadDeletionCommand(Scope.ProjectId, ManagedPlanId, batchId, pending.RequestJson);
         ExchangeClient.ConfirmDeletionReceipt(receipt, command, pending.RequestJson);
         if (pending.Receipt is { } previous && Pack(previous) == Pack(receipt))
             return true;
@@ -136,7 +131,15 @@ public sealed partial class ScopedJournal
             throw new JournalException("checkpoint_mismatch");
         if (pending.State == TaskDeletionState.Completed)
             return true;
-        if (!ReadPlan(connection, transaction).Checkpoint.Matches(pending.OriginalCheckpoint))
+        CommitStructuralCheckpoint(connection, transaction, pending.OriginalCheckpoint, observed);
+        SetTaskDeletionState(connection, transaction, batchId, TaskDeletionState.Completed);
+        return true;
+    });
+
+    private void CommitStructuralCheckpoint(SqliteConnection connection, SqliteTransaction transaction,
+        PlanCheckpoint original, PlanCheckpoint observed)
+    {
+        if (!ReadPlan(connection, transaction).Checkpoint.Matches(original))
             throw new JournalException("checkpoint_mismatch");
 
         var authority = ReadSnapshotAuthority(connection, transaction);
@@ -146,9 +149,7 @@ public sealed partial class ScopedJournal
             UPDATE edits SET state = $retired WHERE scope = $scope AND state = $undone;
             UPDATE plans SET checkpoint = $checkpoint WHERE scope = $scope
             """, ("$undone", EditState.Undone), ("$retired", EditState.Retired), ("$checkpoint", Pack(observed)));
-        SetTaskDeletionState(connection, transaction, batchId, TaskDeletionState.Completed);
-        return true;
-    });
+    }
 
     public void DiscardTaskDeletion(Guid batchId) => DiscardTaskDeletion(batchId, serverRejected: false);
 
@@ -166,7 +167,7 @@ public sealed partial class ScopedJournal
         return true;
     });
 
-    internal Guid TaskDeletionPlanId => Guid.Parse(Scope.PlanId);
+    internal Guid ManagedPlanId => Guid.Parse(Scope.PlanId);
 
     private static void RequireSha256(string value)
     {
@@ -174,10 +175,21 @@ public sealed partial class ScopedJournal
             throw new ArgumentException("A SHA-256 file digest is required.", nameof(value));
     }
 
-    private void EnsureNoPendingTaskDeletion(SqliteConnection connection, SqliteTransaction transaction)
+    private void RequireSavedStructureSource(SqliteConnection connection, SqliteTransaction transaction,
+        PlanCheckpoint original, string pendingEditsCode)
+    {
+        EnsureSavedDocument(connection, transaction, original);
+        if (ReadBatch(connection, transaction, null) is not null ||
+            ReadEdits(connection, transaction).Any(edit => edit.State is EditState.Saved or EditState.Queued))
+            throw new JournalException(pendingEditsCode);
+    }
+
+    private void EnsureNoPendingStructure(SqliteConnection connection, SqliteTransaction transaction)
     {
         if (ReadTaskDeletion(connection, transaction, null) is not null)
             throw new JournalException("task_deletion_pending");
+        if (ReadTaskCreation(connection, transaction, null) is not null)
+            throw new JournalException("task_creation_pending");
     }
 
     private TaskDeletionEntry RequireTaskDeletion(SqliteConnection connection, SqliteTransaction transaction, Guid batchId) =>

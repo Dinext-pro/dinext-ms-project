@@ -129,6 +129,21 @@ namespace Dinext.Project.AddIn
 
         public void SimulateInterruptedSave() => RequireHost().SaveWithInterruption();
 
+        public string CreateTask(string title, string interruptAfter)
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to test task creation.");
+            var receipt = RequireHost().CreateTask(title, state =>
+            {
+                if (state == interruptAfter)
+                    throw new IOException("Simulated interruption after task creation stage " + state);
+            }, ConfirmSyntheticSource);
+            return receipt == null ? "" : new JavaScriptSerializer().Serialize(new
+            {
+                BatchId = receipt.BatchId, receipt.CreatedTask.TaskId, receipt.CreatedTask.TaskUid, receipt.CreatedTask.Creation,
+            });
+        }
+
         public string DeleteSelectedTask(bool confirm, string interruptAfter)
         {
             if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))

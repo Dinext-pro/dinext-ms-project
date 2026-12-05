@@ -55,7 +55,7 @@ class FrappeExchangeStore:
             rows = frappe.get_list(
                 "Task",
                 filters=filters,
-                fields=["name", "subject", "modified"],
+                fields=["name", "subject", "modified", "creation"],
                 order_by="name asc",
                 page_length=_TASK_LIMIT + 1,
             )
@@ -64,7 +64,13 @@ class FrappeExchangeStore:
             raise ExchangeError("task_title_not_readable", 403) from error
         if len(rows) > _TASK_LIMIT:
             raise ExchangeError("project_too_large", 422)
-        return [TaskRecord(row.name, row.subject, str(row.modified)) for row in rows]
+        return [
+            TaskRecord(
+                row.name, row.subject, str(row.modified),
+                creation=str(row.creation) if row.creation is not None else None,
+            )
+            for row in rows
+        ]
 
     def visible_task_types(self, project_id: str, task_ids: Collection[str]) -> dict[str, str | None]:
         if not task_ids or "type" not in get_permitted_fields("Task", permission_type="read"):

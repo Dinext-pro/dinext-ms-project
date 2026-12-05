@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable, Collection
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol, TypedDict, TypeGuard
+from typing import NotRequired, Protocol, TypedDict, TypeGuard
 from uuid import UUID
 
 SCHEMA_VERSION = 1
@@ -26,12 +26,14 @@ class TaskRecord:
     title: str
     version: str
     type_id: str | None = None
+    creation: str | None = None
 
 
 class TaskValue(TypedDict):
     taskId: str
     title: str
     version: str
+    creation: NotRequired[str]
 
 
 class Snapshot(TypedDict):
@@ -47,9 +49,18 @@ class DeletedTask(TypedDict):
     previousVersion: str
 
 
+class CreatedTask(TypedDict):
+    taskId: str
+    creation: str
+    version: str
+    clientTaskId: str
+    taskUid: int
+
+
 class _ReceiptProof(TypedDict, total=False):
     requestSha256: str
     deletion: DeletedTask
+    createdTask: CreatedTask
 
 
 class Receipt(_ReceiptProof):
@@ -158,13 +169,15 @@ def _batch(payload: dict, *, allow_task_type: bool) -> Batch:
     return Batch(_uuid(payload["batchId"]), _identifier(payload["baseRevision"], "invalid_revision"), operations)
 
 
-def snapshot(store: ExchangeStore, project_id: str) -> Snapshot:
+def snapshot(store: ExchangeStore, project_id: str, *, include_creation: bool = False) -> Snapshot:
     store.authorize_project(project_id)
     revision = store.revision(project_id)
-    tasks: list[TaskValue] = [
-        {"taskId": task.task_id, "title": task.title, "version": task.version}
-        for task in sorted(store.visible_tasks(project_id), key=lambda task: task.task_id)
-    ]
+    tasks: list[TaskValue] = []
+    for task in sorted(store.visible_tasks(project_id), key=lambda task: task.task_id):
+        value: TaskValue = {"taskId": task.task_id, "title": task.title, "version": task.version}
+        if include_creation and task.creation is not None:
+            value["creation"] = task.creation
+        tasks.append(value)
     if store.revision(project_id) != revision:
         raise ExchangeError("stale_snapshot", 409)
     return {

@@ -161,11 +161,16 @@ def _open_intent(project_id: str, intent: dict) -> FrappeExchangeStore:
 
 
 def _deletion_policy(project_id: str, intent: dict, *, lock: bool) -> profile_service.EffectiveProfileResponse:
+    profile = _structural_policy(project_id, intent, lock=lock)
+    if profile["profile"].get("allowTaskDeletion") is not True:
+        raise exchange.ExchangeError("task_deletion_disabled", 403)
+    return profile
+
+
+def _structural_policy(project_id: str, intent: dict, *, lock: bool) -> profile_service.EffectiveProfileResponse:
     profile = profile_service.resolve(project_id, "managed-plan", intent["profileId"], lock=lock)
     if any(profile[field] != intent[field] for field in ("profileId", "profileVersion", "profileHash")):
         raise exchange.ExchangeError("policy_changed", 409)
-    if profile["profile"].get("allowTaskDeletion") is not True:
-        raise exchange.ExchangeError("task_deletion_disabled", 403)
     return profile
 
 
@@ -258,12 +263,18 @@ def _protected(task: Document, *, lock: bool) -> bool:
 
 def _sign(project_id: str, intent: dict, deletion: exchange.DeletedTask,
           profile: profile_service.EffectiveProfileResponse, valid_until: int) -> str:
+    return _sign_structure("delete", project_id, intent, deletion, profile, valid_until)
+
+
+def _sign_structure(action: str, project_id: str, intent: dict, details: object,
+                    profile: profile_service.EffectiveProfileResponse, valid_until: int) -> str:
     secret = frappe.conf.get("encryption_key")
     if not isinstance(secret, str) or not secret:
-        raise exchange.ExchangeError("deletion_signing_unavailable", 409)
+        code = "deletion_signing_unavailable" if action == "delete" else "creation_signing_unavailable"
+        raise exchange.ExchangeError(code, 409)
     versions = {alias: catalog["version"] for alias, catalog in profile["catalogs"].items()}
     proof = exchange._digest([
-        "managed-delete-v1", frappe.local.site, frappe.session.user, project_id, intent, deletion,
+        f"managed-{action}-v1", frappe.local.site, frappe.session.user, project_id, intent, details,
         profile["templateVersion"], profile["rulesVersion"], versions, valid_until,
     ])
     return hmac.digest(secret.encode("utf-8"), bytes.fromhex(proof), "sha256").hex()

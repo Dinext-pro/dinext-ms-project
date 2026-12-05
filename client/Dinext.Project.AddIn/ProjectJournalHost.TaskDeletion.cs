@@ -12,12 +12,10 @@ namespace Dinext.Project.AddIn
 {
     internal sealed partial class ProjectJournalHost
     {
-        private bool processingTaskDeletion;
-
         internal BatchReceipt DeleteSelectedTask(Func<string, bool> confirm, Action<string> afterStage = null,
             Func<bool> confirmDirtySource = null)
         {
-            if (files == null || processingTaskDeletion)
+            if (files == null || processingStructureChange)
                 throw new InvalidOperationException("Удаление доступно в рабочем журнале Dinext.");
             if (session == null || Offline)
                 Open(offline: false, confirmDirtySource: confirmDirtySource);
@@ -27,7 +25,7 @@ namespace Dinext.Project.AddIn
             var uid = target.UniqueID;
             var taskId = connection.TaskIds[uid];
             var checkpoint = session.Checkpoint;
-            document.VerifyDeletionSource(checkpoint);
+            document.VerifyStructuralSource(checkpoint);
             var snapshot = GetAuthorizedSnapshot();
             VerifyTitles(original, snapshot.Snapshot);
             var batchId = Guid.NewGuid();
@@ -39,10 +37,10 @@ namespace Dinext.Project.AddIn
             if (!string.Equals(FileSha256(planPath), openFileSha, StringComparison.Ordinal) ||
                 document.SelectedTaskForDeletion().UniqueID != uid)
                 throw new InvalidDataException("Выбранная задача или файл MPP изменились во время подтверждения.");
-            document.VerifyDeletionSource(checkpoint);
+            document.VerifyStructuralSource(checkpoint);
             var originalDigest = MppCheckpointStorage.ReadOpenContentDigest(planPath);
 
-            processingTaskDeletion = true;
+            processingStructureChange = true;
             try
             {
                 CloseLinkedPlan();
@@ -70,7 +68,7 @@ namespace Dinext.Project.AddIn
             finally
             {
                 try { ReopenLinkedPlan(); }
-                finally { processingTaskDeletion = false; }
+                finally { processingStructureChange = false; }
             }
         }
 
@@ -80,7 +78,7 @@ namespace Dinext.Project.AddIn
             if (pending == null)
                 return;
 
-            processingTaskDeletion = true;
+            processingStructureChange = true;
             DisableEditing();
             try
             {
@@ -98,7 +96,7 @@ namespace Dinext.Project.AddIn
             }
             finally
             {
-                processingTaskDeletion = false;
+                processingStructureChange = false;
             }
         }
 
@@ -134,7 +132,7 @@ namespace Dinext.Project.AddIn
             var binding = RemainingTaskBinding(pending);
             if (originalHash != pending.CandidateSha256)
             {
-                ReplaceWithConfirmedCandidate(pending, path);
+                ReplaceWithConfirmedCandidate(pending.BatchId, path, pending.OriginalSha256, pending.CandidateSha256, "delete");
                 afterStage?.Invoke("FileReplaced");
             }
             var backup = PlanReplacementPath(pending.BatchId, ".bak");
@@ -143,9 +141,10 @@ namespace Dinext.Project.AddIn
             if (MppCheckpointStorage.ReadContentDigest(planPath) != pending.CandidateSha256)
                 throw new InvalidDataException("Установленная редакция MPP изменилась. Резервная копия сохранена.");
             OpenPlan(planPath);
-            using var verified = OpenDeletionDocument(planPath, binding, calendar: null);
+            using var verified = OpenStructuralDocument(planPath, binding, calendar: null);
             verified.VerifySavedCheckpoint(pending.CandidateCheckpoint);
             connection.TaskIds = binding.TaskIds;
+            connection.CreatedTaskGenerations = WithoutTask(connection.CreatedTaskGenerations, pending.TaskUid);
             connection.ProtectedTaskText = binding.ProtectedText;
             connection.TypedProtectedTaskText = binding.TypedText;
             connection.TaskTypes = binding.Types;
@@ -160,14 +159,7 @@ namespace Dinext.Project.AddIn
         private PlanCheckpoint CreateDeletionCandidate(TaskDeletionEntry pending, string path)
         {
             var binding = RemainingTaskBinding(pending);
-            using (var input = OpenPlanFile(planPath))
-            using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                input.CopyTo(output);
-                output.Flush(flushToDisk: true);
-            }
-            if (MppCheckpointStorage.ReadContentDigest(path) != pending.OriginalSha256)
-                throw new InvalidDataException("Рабочий MPP изменился при создании копии.");
+            CopyStructuralSource(planPath, path, pending.OriginalSha256);
 
             var deleting = false;
             ManagedMppDocument saving = null;
@@ -186,11 +178,11 @@ namespace Dinext.Project.AddIn
                 string expectedFingerprint;
                 string projectedCalendar;
                 string projectedMetadata;
-                using (var before = OpenDeletionDocument(path, CurrentTaskBinding(), connection.CalendarFingerprint))
+                using (var before = OpenStructuralDocument(path, CurrentTaskBinding(), connection.CalendarFingerprint))
                 {
                     before.VerifySavedCheckpoint(pending.OriginalCheckpoint);
                     projectedCalendar = MppCalendarFingerprint.Capture(application.ActiveProject, pending.TaskUid);
-                    projectedMetadata = ManagedMppDocument.CaptureDeletionMetadata(application.ActiveProject, pending.TaskUid);
+                    projectedMetadata = ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject, pending.TaskUid);
                     expectedFingerprint = before.FingerprintAfterDeletion(binding.TaskIds, binding.Types, pending.TaskUid);
                     before.DeleteNativeTask(pending.TaskUid, () => deleting = true);
                     if (deleting)
@@ -198,10 +190,10 @@ namespace Dinext.Project.AddIn
                 }
 
                 PlanCheckpoint checkpoint;
-                using (var after = OpenDeletionDocument(path, binding, projectedCalendar))
+                using (var after = OpenStructuralDocument(path, binding, projectedCalendar))
                 {
                     if (after.FingerprintAfterDeletion(binding.TaskIds, binding.Types) != expectedFingerprint ||
-                        ManagedMppDocument.CaptureDeletionMetadata(application.ActiveProject) != projectedMetadata)
+                        ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject) != projectedMetadata)
                         throw new InvalidDataException("При удалении Project изменил данные оставшихся задач.");
                     saving = after;
                     checkpoint = after.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), after.Capture().Fingerprint));
@@ -209,9 +201,9 @@ namespace Dinext.Project.AddIn
                 }
                 CloseActivePlan(path);
                 OpenPlan(path);
-                using var reopened = OpenDeletionDocument(path, binding, projectedCalendar);
+                using var reopened = OpenStructuralDocument(path, binding, projectedCalendar);
                 reopened.VerifySavedCheckpoint(checkpoint);
-                if (ManagedMppDocument.CaptureDeletionMetadata(application.ActiveProject) != projectedMetadata)
+                if (ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject) != projectedMetadata)
                     throw new InvalidDataException("Project изменил свойства MPP при сохранении копии.");
                 return checkpoint;
             }
@@ -224,17 +216,18 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        private void ReplaceWithConfirmedCandidate(TaskDeletionEntry pending, string path)
+        private void ReplaceWithConfirmedCandidate(Guid batchId, string path, string originalDigest, string candidateDigest,
+            string operation)
         {
-            var stage = PlanReplacementPath(pending.BatchId, ".tmp");
-            var backup = PlanReplacementPath(pending.BatchId, ".bak");
+            var stage = PlanReplacementPath(batchId, ".tmp", operation);
+            var backup = PlanReplacementPath(batchId, ".bak", operation);
             try
             {
                 var candidateBytes = FileSha256(path);
                 File.Copy(path, stage, overwrite: true);
-                if (FileSha256(stage) != candidateBytes || MppCheckpointStorage.ReadContentDigest(stage) != pending.CandidateSha256)
+                if (FileSha256(stage) != candidateBytes || MppCheckpointStorage.ReadContentDigest(stage) != candidateDigest)
                     throw new InvalidDataException("Копия MPP изменилась при подготовке к замене.");
-                if (MppCheckpointStorage.ReadContentDigest(planPath) != pending.OriginalSha256 || File.Exists(backup))
+                if (MppCheckpointStorage.ReadContentDigest(planPath) != originalDigest || File.Exists(backup))
                     throw new InvalidDataException("Рабочий MPP изменился перед заменой.");
                 var originalBytes = FileSha256(planPath);
                 File.Replace(stage, planPath, backup);
@@ -249,12 +242,12 @@ namespace Dinext.Project.AddIn
             var candidate = pending.CandidateCheckpoint;
             var installed = pending.Receipt != null && ManagedMppDocument.HasCheckpointId(planPath, candidate);
             var binding = installed ? RemainingTaskBinding(pending) : CurrentTaskBinding();
-            using var opened = OpenDeletionDocument(planPath, binding, installed ? null : connection.CalendarFingerprint);
+            using var opened = OpenStructuralDocument(planPath, binding, installed ? null : connection.CalendarFingerprint);
             var expected = installed ? candidate : pending.OriginalCheckpoint;
-            opened.VerifyDeletionSource(expected);
+            opened.VerifyStructuralSource(expected);
             if (!ConfirmSourceClose(confirmDirtySource))
                 throw new OperationCanceledException("Рабочий MPP оставлен открытым. Удаление можно продолжить после проверки изменений.");
-            opened.VerifyDeletionSource(expected);
+            opened.VerifyStructuralSource(expected);
             CloseLinkedPlan();
         }
 
@@ -299,10 +292,10 @@ namespace Dinext.Project.AddIn
         private static bool HasPath(MSP.Project project, string path) =>
             string.Equals(project?.FullName, path, StringComparison.OrdinalIgnoreCase);
 
-        private string PlanReplacementPath(Guid batchId, string extension) =>
-            Path.Combine(Path.GetDirectoryName(planPath), ".dinext-delete-" + batchId.ToString("N") + extension);
+        private string PlanReplacementPath(Guid batchId, string extension, string operation = "delete") =>
+            Path.Combine(Path.GetDirectoryName(planPath), ".dinext-" + operation + "-" + batchId.ToString("N") + extension);
 
-        private ManagedMppDocument OpenDeletionDocument(string path,
+        private ManagedMppDocument OpenStructuralDocument(string path,
             (Dictionary<int, string> TaskIds, Dictionary<int, string> ProtectedText, Dictionary<int, string> TypedText,
                 ManagedMppTaskTypes Types) binding, string calendar) =>
             new ManagedMppDocument(application, path, connection.Scope(), binding.TaskIds, calendar, binding.ProtectedText,
@@ -335,6 +328,18 @@ namespace Dinext.Project.AddIn
         private static FileStream OpenPlanFile(string path) =>
             new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
+        private static void CopyStructuralSource(string source, string destination, string digest)
+        {
+            using (var input = OpenPlanFile(source))
+            using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                input.CopyTo(output);
+                output.Flush(flushToDisk: true);
+            }
+            if (MppCheckpointStorage.ReadContentDigest(destination) != digest)
+                throw new InvalidDataException("Рабочий MPP изменился при создании копии.");
+        }
+
         private static string FileSha256(string path)
         {
             using var input = OpenPlanFile(path);
@@ -347,7 +352,7 @@ namespace Dinext.Project.AddIn
             try { File.Delete(path); }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
             {
-                System.Diagnostics.Trace.TraceWarning("Could not remove a Dinext task deletion file: {0}", error.Message);
+                System.Diagnostics.Trace.TraceWarning("Could not remove a Dinext task journal file: {0}", error.Message);
             }
         }
     }

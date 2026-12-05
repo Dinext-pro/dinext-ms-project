@@ -18,6 +18,8 @@ public sealed class TaskValue
     public string TaskId { get; set; } = "";
     public string Title { get; set; } = null!;
     public string Version { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Creation { get; set; }
 }
 
 public sealed class RenameTask
@@ -59,6 +61,8 @@ public sealed class BatchReceipt
     public string? RequestSha256 { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DeletedTask? Deletion { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CreatedTask? CreatedTask { get; set; }
 }
 
 public sealed class DeletedTask
@@ -66,4 +70,13 @@ public sealed class DeletedTask
     public string TaskId { get; set; } = "";
     public string PreviousVersion { get; set; } = "";
     public string Creation { get; set; } = "";
+}
+
+public sealed class CreatedTask
+{
+    public string TaskId { get; set; } = "";
+    public string Version { get; set; } = "";
+    public string Creation { get; set; } = "";
+    public Guid ClientTaskId { get; set; }
+    public int TaskUid { get; set; }
 }

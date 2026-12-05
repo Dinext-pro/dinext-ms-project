@@ -82,13 +82,16 @@ class TestManagedPlan(FrappeTestCase):
             **binding, "siteId": frappe.local.site, "userId": frappe.session.user,
         })
 
-    def publish_title_profile(self, profile_id=None, revision=None, only_title=None, *, allow_deletion=None):
+    def publish_title_profile(self, profile_id=None, revision=None, only_title=None, *, allow_deletion=None,
+                              allow_creation=None):
         from dinext_msproject.api import profiles
 
         profile_id = profile_id or uuid4().hex
         profile = draft(mapping("task.title", "subject"))
         if allow_deletion is not None:
             profile["allowTaskDeletion"] = allow_deletion
+        if allow_creation is not None:
+            profile["allowTaskCreation"] = allow_creation
         if only_title is not None:
             profile["rules"] = [{
                 "id": "title-option", "field": "task.title", "operator": "oneOf", "version": 1,
@@ -122,12 +125,16 @@ class TestManagedPlan(FrappeTestCase):
         import frappe.share
 
         from dinext_msproject.api.managed import bind, plan_snapshot
+        from dinext_msproject.api.v1 import snapshot
 
         editable_task = frappe.get_doc({
             "doctype": "Task", "project": self.project.name, "subject": "Editable",
         }).insert()
         read_only_task = frappe.get_doc({
             "doctype": "Task", "project": self.project.name, "subject": "Read only",
+        }).insert()
+        frappe.get_doc({
+            "doctype": "Task", "project": self.project.name, "subject": "Unshared",
         }).insert()
         plan_id = bind(self.project.name)["planId"]
         profile_id, _ = self.publish_title_profile()
@@ -154,10 +161,14 @@ class TestManagedPlan(FrappeTestCase):
             result = plan_snapshot(self.project.name, plan_id, profile_id)
             self.assertTrue(result["canWriteProject"])
             self.assertEqual(
-                {task["taskId"] for task in result["snapshot"]["tasks"]},
-                {editable_task.name, read_only_task.name},
+                {task["taskId"]: task.get("creation") for task in result["snapshot"]["tasks"]},
+                {editable_task.name: str(editable_task.creation), read_only_task.name: str(read_only_task.creation)},
             )
             self.assertEqual(result["editableTaskIds"], [editable_task.name])
+            self.assertEqual(snapshot(self.project.name)["tasks"], [
+                {"taskId": task.name, "title": task.subject, "version": str(task.modified)}
+                for task in sorted((editable_task, read_only_task), key=lambda task: task.name)
+            ])
         finally:
             frappe.set_user("Administrator")
 
@@ -326,6 +337,138 @@ class TestManagedPlan(FrappeTestCase):
             self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
                              {"code": "preview_expired"})
         self.assertTrue(frappe.db.exists("Task", task.name))
+
+    def start_creation(self, *, allow_creation=True, only_title=None):
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        plan_id = bind(self.project.name)["planId"]
+        profile_id, _ = self.publish_title_profile(only_title=only_title, allow_creation=allow_creation)
+        snapshot = plan_snapshot(self.project.name, plan_id, profile_id)
+        profile = snapshot["effectiveProfile"]
+        return {
+            "batchId": str(uuid4()), "planId": plan_id, "profileId": profile_id,
+            "siteId": snapshot["siteId"], "userId": snapshot["userId"],
+            "profileVersion": profile["profileVersion"], "profileHash": profile["profileHash"],
+            "baseRevision": snapshot["snapshot"]["revision"], "clientTaskId": str(uuid4()),
+            "taskUid": 17, "title": "New managed leaf",
+        }
+
+    def test_task_creation_preview_and_exact_replay_keep_the_generated_identity(self):
+        from dinext_msproject.api import managed_creation
+        from dinext_msproject.api.managed import plan_snapshot, receipt
+
+        intent = self.start_creation()
+        project_id = self.project.name
+        grant = managed_creation.preview_task_creation(project_id, intent)
+        self.assertIn("previewToken", grant, grant)
+        self.assertEqual(frappe.db.count("Task", {"project": project_id}), 0)
+        command = {"intent": intent, "validUntil": grant["validUntil"], "previewToken": grant["previewToken"]}
+        frozen = json.dumps(command, indent=1)
+        confirmed = managed_creation.apply_task_creation(project_id, frozen)
+        self.assertIn("createdTask", confirmed, confirmed)
+        self.assertEqual((confirmed["batchId"], confirmed["applied"]), (intent["batchId"], 1))
+        self.assertEqual(confirmed["requestSha256"], hashlib.sha256(frozen.encode("utf-8")).hexdigest())
+        created = confirmed["createdTask"]
+        task = frappe.get_doc("Task", created["taskId"])
+        self.assertEqual(task.subject, intent["title"])
+        self.assertEqual(task.project, project_id)
+        self.assertFalse(task.parent_task)
+        self.assertEqual(created, {
+            "taskId": task.name, "creation": str(task.creation), "version": str(task.modified),
+            "clientTaskId": intent["clientTaskId"], "taskUid": intent["taskUid"],
+        })
+        latest = plan_snapshot(project_id, intent["planId"], intent["profileId"])
+        self.assertEqual(latest["snapshot"]["tasks"], [{
+            "taskId": created["taskId"], "title": intent["title"], "version": created["version"],
+            "creation": created["creation"],
+        }])
+        self.assertEqual(managed_creation.apply_task_creation(project_id, json.dumps(command)),
+                         {"code": "batch_id_reused"})
+        repeated_intent = {**intent, "batchId": str(uuid4()), "baseRevision": confirmed["revision"]}
+        repeat_grant = managed_creation.preview_task_creation(project_id, repeated_intent)
+        repeated_command = {"intent": repeated_intent, **repeat_grant}
+        self.assertEqual(managed_creation.apply_task_creation(project_id, json.dumps(repeated_command)),
+                         {"code": "operation_already_applied"})
+        self.assertEqual(frappe.db.count("Task", {"project": project_id}), 1)
+
+        task.subject = "Renamed managed leaf"
+        task.save()
+        self.assertNotEqual(str(task.modified), created["version"])
+        latest = plan_snapshot(project_id, intent["planId"], intent["profileId"])
+        self.assertEqual(latest["snapshot"]["tasks"], [{
+            "taskId": task.name, "title": task.subject, "version": str(task.modified), "creation": created["creation"],
+        }])
+
+        task.delete()
+        replacement = frappe.get_doc({
+            "doctype": "Task", "project": project_id, "subject": intent["title"],
+        }).insert(set_name=task.name)
+        latest = plan_snapshot(project_id, intent["planId"], intent["profileId"])
+        self.assertEqual(latest["snapshot"]["tasks"], [{
+            "taskId": task.name, "title": intent["title"], "version": str(replacement.modified),
+            "creation": str(replacement.creation),
+        }])
+        self.assertNotEqual(str(replacement.creation), created["creation"])
+        with patch.object(managed_creation, "time", return_value=grant["validUntil"] + 1):
+            self.assertEqual(managed_creation.apply_task_creation(project_id, frozen), confirmed)
+        self.assertEqual(receipt(project_id, intent["planId"], intent["batchId"]), confirmed)
+        self.assertEqual(frappe.db.get_value("Task", task.name, "creation"), replacement.creation)
+
+    def test_task_creation_prioritizes_actor_scope_over_expiry(self):
+        from dinext_msproject.api import managed_creation
+
+        intent = self.start_creation()
+        project_id = self.project.name
+        grant = managed_creation.preview_task_creation(project_id, intent)
+        self.assertIn("previewToken", grant, grant)
+        other_actor = {**intent, "userId": "other-actor@example.invalid"}
+        self.assertEqual(managed_creation.preview_task_creation(project_id, other_actor), {"code": "forbidden"})
+        command = {"intent": other_actor, **grant}
+        with patch.object(managed_creation, "time", return_value=grant["validUntil"] + 1):
+            self.assertEqual(managed_creation.apply_task_creation(project_id, json.dumps(command)),
+                             {"code": "forbidden"})
+        self.assertEqual(frappe.db.count("Task", {"project": project_id}), 0)
+
+    def test_task_creation_checks_opt_in_before_issuing_a_preview(self):
+        from dinext_msproject.api import managed_creation
+
+        intent = self.start_creation(allow_creation=None)
+        self.assertEqual(managed_creation.preview_task_creation(self.project.name, intent),
+                         {"code": "task_creation_disabled"})
+        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+
+    def test_task_creation_checks_the_title_rule_against_the_native_draft(self):
+        from dinext_msproject.api import managed_creation
+
+        intent = self.start_creation(only_title="Approved title")
+        self.assertEqual(managed_creation.preview_task_creation(self.project.name, intent),
+                         {"code": "profile_rule_blocked"})
+        self.assertEqual(frappe.db.count("Task", {"project": self.project.name}), 0)
+
+    def test_task_creation_rolls_back_a_title_changed_by_a_native_insert_hook(self):
+        from frappe.model.base_document import get_controller
+
+        from dinext_msproject.api import managed_creation
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        intent = self.start_creation()
+        project_id = self.project.name
+        grant = managed_creation.preview_task_creation(project_id, intent)
+        self.assertIn("previewToken", grant, grant)
+        controller = get_controller("Task")
+        run_method = controller.run_method
+
+        def rewrite_subject(task, method, *args, **kwargs):
+            result = run_method(task, method, *args, **kwargs)
+            if method == "after_insert" and task.project == project_id:
+                frappe.db.set_value("Task", task.name, "subject", "Title changed by hook")
+            return result
+
+        with patch.object(controller, "run_method", rewrite_subject):
+            result = managed_creation.apply_task_creation(project_id, json.dumps({"intent": intent, **grant}))
+        self.assertEqual(result, {"code": "native_write_rejected"})
+        self.assertEqual(frappe.db.count("Task", {"project": project_id}), 0)
+        self.assertIsNone(FrappeExchangeStore(plan_id=intent["planId"]).find_receipt(project_id, intent["batchId"]))
 
     def start_type_exchange(self, *, restrict_types=False):
         from dinext_msproject.api import profiles

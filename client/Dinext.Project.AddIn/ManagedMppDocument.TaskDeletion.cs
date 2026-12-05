@@ -25,14 +25,14 @@ namespace Dinext.Project.AddIn
             return mapped;
         }
 
-        internal void VerifyDeletionSource(PlanCheckpoint expected)
+        internal void VerifyStructuralSource(PlanCheckpoint expected)
         {
             VerifySavedCheckpoint(expected);
-            if (!project.Saved && CaptureDeletionMetadata(project) != ReadSavedPlan(saved => CaptureDeletionMetadata(saved)))
-                throw new InvalidOperationException("Сохраните или откройте заново рабочий MPP перед удалением задачи.");
+            if (!project.Saved && CaptureStructuralMetadata(project) != ReadSavedPlan(saved => CaptureStructuralMetadata(saved)))
+                throw new InvalidOperationException("Сохраните или откройте заново рабочий MPP перед изменением состава задач.");
         }
 
-        internal static string CaptureDeletionMetadata(MSP.Project plan, int? removedUid = null)
+        internal static string CaptureStructuralMetadata(MSP.Project plan, int? excludedUid = null)
         {
             using var buffer = new MemoryStream();
             using var writer = new BinaryWriter(buffer);
@@ -55,7 +55,7 @@ namespace Dinext.Project.AddIn
                 WriteValue(writer, Get(property, "Value"));
             }
 
-            foreach (var task in plan.Tasks.Cast<MSP.Task>().Where(item => item != null && item.UniqueID != removedUid))
+            foreach (var task in plan.Tasks.Cast<MSP.Task>().Where(item => item != null && item.UniqueID != excludedUid))
             {
                 writer.Write(task.UniqueID);
                 WriteValue(writer, task.Notes);

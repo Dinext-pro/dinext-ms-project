@@ -123,7 +123,7 @@ def _mapping_error(
 
 def draft_issues(profile: object) -> list[ProfileIssue]:
     required = {"schemaVersion", "template", "mappings"}
-    optional = {"rules", "allowTaskDeletion"}
+    optional = {"rules", "allowTaskDeletion", "allowTaskCreation"}
     if not isinstance(profile, dict) or not required <= profile.keys() or profile.keys() - (required | optional):
         return [{"key": "", "code": "invalid_profile"}]
     if type(profile["schemaVersion"]) is not int or profile["schemaVersion"] != 1:
@@ -141,6 +141,10 @@ def draft_issues(profile: object) -> list[ProfileIssue]:
         template["id"] != "managed-plan" or type(profile["allowTaskDeletion"]) is not bool
     ):
         return [{"key": "", "code": "invalid_task_deletion_policy"}]
+    if "allowTaskCreation" in profile and (
+        template["id"] != "managed-plan" or type(profile["allowTaskCreation"]) is not bool
+    ):
+        return [{"key": "", "code": "invalid_task_creation_policy"}]
     mappings = profile["mappings"]
     if not isinstance(mappings, list) or len(mappings) > 256:
         return [{"key": "", "code": "invalid_mappings"}]
@@ -150,6 +154,10 @@ def draft_issues(profile: object) -> list[ProfileIssue]:
         error = _mapping_syntax_error(item, template["id"])
         if error:
             issues.append({"key": key if _matches(_KEY, key) else "", "code": error})
+    if not issues and profile.get("allowTaskCreation") is True and not any(
+        item["source"]["field"] == "subject" and item["direction"] in ("import", "both") for item in mappings
+    ):
+        issues.append({"key": "task.title", "code": "task_creation_requires_title"})
     rules = profile.get("rules", [])
     if not isinstance(rules, list) or len(rules) > 256:
         return [*issues, {"key": "", "code": "invalid_rules"}]

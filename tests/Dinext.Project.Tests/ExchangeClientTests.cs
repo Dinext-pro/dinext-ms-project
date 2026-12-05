@@ -201,6 +201,56 @@ public sealed class ExchangeClientTests
             ?.RequestSha256);
     }
 
+    [Theory]
+    [InlineData(17, true)]
+    [InlineData(18, false)]
+    public async Task ManagedCreationReceiptConfirmsTheNewTaskAndNativeUid(int receiptUid, bool accepted)
+    {
+        const string projectId = "P / 001";
+        var batchId = Guid.NewGuid();
+        var clientTaskId = Guid.NewGuid();
+        var revision = new string('b', 64);
+        var profile = PublishedProfile.Replace("\"mappings\":[", "\"allowTaskCreation\":true,\"mappings\":[")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        var payload = ManagedSnapshotResponse(profile).Replace("\"r17\"", $"\"{revision}\"");
+        var transport = new Transport(_ => Reply(HttpStatusCode.OK, payload));
+        using var http = new HttpClient(transport);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        var plan = await client.GetManagedSnapshotAsync(projectId, ManagedPlanId);
+        var token = new string('c', 64);
+        payload = $$"""{"message":{"validUntil":1796289000,"previewToken":"{{token}}" } }""";
+
+        var frozen = await client.PrepareManagedTaskCreationAsync(plan, 17, clientTaskId, "New managed leaf", batchId);
+        using var request = JsonDocument.Parse(transport.Body!);
+        var intent = request.RootElement.GetProperty("intent");
+        Assert.Equal("/api/method/dinext_msproject.api.managed_creation.preview_task_creation", transport.Uri!.AbsolutePath);
+        Assert.Equal(17, intent.GetProperty("taskUid").GetInt32());
+        Assert.Equal(clientTaskId, intent.GetProperty("clientTaskId").GetGuid());
+        Assert.Equal("New managed leaf", intent.GetProperty("title").GetString());
+        Assert.Equal(plan.SiteId, intent.GetProperty("siteId").GetString());
+        Assert.Equal(plan.UserId, intent.GetProperty("userId").GetString());
+
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(frozen))).ToLowerInvariant();
+        payload = $$"""
+            {"message":{"batchId":"{{batchId}}","revision":"{{new string('d', 64)}}","applied":1,
+              "requestSha256":"{{digest}}","createdTask":{"taskId":"T-3","version":"v1",
+              "clientTaskId":"{{clientTaskId}}","taskUid":{{receiptUid}},"creation":"2026-12-05 08:00:00.123456"} } }
+            """;
+        if (!accepted)
+        {
+            var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.GetManagedTaskCreationReceiptAsync(projectId, ManagedPlanId, batchId, frozen));
+            Assert.Equal("creation_receipt_mismatch", error.Code);
+            return;
+        }
+        var confirmed = await client.ApplyManagedTaskCreationAsync(projectId, ManagedPlanId, batchId, frozen);
+        Assert.Equal("/api/method/dinext_msproject.api.managed_creation.apply_task_creation", transport.Uri!.AbsolutePath);
+        using var confirmation = JsonDocument.Parse(transport.Body!);
+        Assert.Equal(frozen, confirmation.RootElement.GetProperty("command").GetString());
+        Assert.Equal("T-3", confirmed.CreatedTask!.TaskId);
+        Assert.Equal("2026-12-05 08:00:00.123456", confirmed.CreatedTask.Creation);
+    }
+
     [Fact]
     public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
     {

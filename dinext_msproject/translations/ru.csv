@@ -73,6 +73,11 @@ Allow deletion of unstarted standalone tasks,Разрешить удалять �
 The managed plan template requires a true or false deletion setting.,Для управляемого плана задайте логическое значение разрешения на удаление.
 Deletion allowed,Удаление разрешено
 Deletion blocked,Удаление запрещено
+Allow creation of standalone tasks,Разрешить создание отдельных задач
+The managed plan template requires a true or false creation setting.,Для управляемого плана задайте логическое значение разрешения на создание.
+Task creation requires an editable task name mapping.,Для создания задач настройте редактируемое сопоставление названия.
+Creation allowed,Создание разрешено
+Creation blocked,Создание запрещено
 Logical key,Логический ключ
 Dinext field,Поле Dinext
 Project column,Колонка Project

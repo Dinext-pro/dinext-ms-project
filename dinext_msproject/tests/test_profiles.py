@@ -88,6 +88,21 @@ class ProfileTests(unittest.TestCase):
         ):
             self.assertEqual(self.preview(profile)["issues"], [{"key": "", "code": "invalid_task_deletion_policy"}])
 
+    def test_task_creation_requires_a_managed_profile_and_editable_name(self):
+        managed = draft(mapping(field="subject"))
+        allowed = self.preview({**managed, "allowTaskCreation": True})
+        self.assertEqual(allowed["issues"], [])
+        self.assertNotEqual(allowed["profileHash"], self.preview(managed)["profileHash"])
+        for profile in (
+            {**managed, "allowTaskCreation": "true"},
+            {**draft(mapping(field="subject", direction="export"), template="contractor-export"),
+             "allowTaskCreation": True},
+        ):
+            self.assertEqual(self.preview(profile)["issues"], [{"key": "", "code": "invalid_task_creation_policy"}])
+        export = {**draft(mapping(field="subject", direction="export")), "allowTaskCreation": True}
+        self.assertEqual(self.preview(export)["issues"],
+                         [{"key": "task.title", "code": "task_creation_requires_title"}])
+
     def test_contractors_cannot_receive_an_unclassified_catalog_result(self):
         item = mapping(field="subject", direction="export")
         item["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.internalContacts"}

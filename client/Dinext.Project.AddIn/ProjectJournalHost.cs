@@ -26,6 +26,7 @@ namespace Dinext.Project.AddIn
         private ScopedJournal journal;
         private ManagedTitleWorkflow workflow;
         private ManagedTitleDocumentSession session;
+        private bool processingStructureChange;
 
         public bool CanEdit => session != null;
         public bool CanEditTaskTypes => CanEdit && document.TaskTypes != null &&
@@ -38,7 +39,7 @@ namespace Dinext.Project.AddIn
         public SavedTitleHistoryAction SavedHistory =>
             session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
         public bool Contains(MSP.Project project) => document?.Contains(project) == true;
-        public bool OwnsOpenProject => processingTaskDeletion || application.Projects.Cast<MSP.Project>().Any(Contains);
+        public bool OwnsOpenProject => processingStructureChange || application.Projects.Cast<MSP.Project>().Any(Contains);
 
         public ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection, ProjectJournalFiles files)
             : this(application, connection, files.PlanPath, files.DatabasePath, files.LockPath,
@@ -68,13 +69,16 @@ namespace Dinext.Project.AddIn
 
         public bool Open(bool offline, Func<bool> confirmDirtySource = null)
         {
-            if (processingTaskDeletion)
-                throw new InvalidOperationException("В журнале уже выполняется удаление задачи.");
+            if (processingStructureChange)
+                throw new InvalidOperationException("В журнале уже меняется состав задач.");
             try
             {
                 OpenLocal();
                 if (files != null)
+                {
                     RecoverTaskDeletion(offline, confirmDirtySource);
+                    RecoverTaskCreation(offline, confirmDirtySource);
+                }
                 AttachDocument();
                 if (session != null)
                     VerifySavedDocument();
@@ -326,6 +330,7 @@ namespace Dinext.Project.AddIn
             OfflineFailure = reason;
             if (!available)
                 return false;
+            VerifyCreatedTaskGenerations(snapshot.Snapshot);
             document.VerifyTaskTypeContext(snapshot);
             var persisted = document.ReadCheckpoint();
             if (persisted == null)
@@ -434,12 +439,30 @@ namespace Dinext.Project.AddIn
 
         private ManagedPlanSnapshot GetAuthorizedSnapshot()
         {
-            try { return server.GetSnapshot(connection); }
+            try
+            {
+                var snapshot = server.GetSnapshot(connection);
+                VerifyCreatedTaskGenerations(snapshot.Snapshot);
+                return snapshot;
+            }
             catch (ExchangeException error) when (error.StatusCode == 401 || error.StatusCode == 403 || error.StatusCode == 404)
             {
                 InvalidateAuthority();
                 throw;
             }
+        }
+
+        private void VerifyCreatedTaskGenerations(ProjectSnapshot snapshot)
+        {
+            var generations = connection.CreatedTaskGenerations;
+            if (generations == null || generations.Count == 0)
+                return;
+            var observed = snapshot.Tasks.ToDictionary(task => task.TaskId, task => task.Creation, StringComparer.Ordinal);
+            if (generations.All(pair => connection.TaskIds.TryGetValue(pair.Key, out var id) &&
+                observed.TryGetValue(id, out var creation) && creation == pair.Value))
+                return;
+            InvalidateAuthority();
+            throw new InvalidDataException("Созданная через журнал задача исчезла или была заменена в Dinext. Нужна сверка привязки MPP.");
         }
 
         private void DisableEditing()

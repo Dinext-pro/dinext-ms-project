@@ -60,7 +60,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, TaskDeletionMigration);
             storedVersion = 6;
         }
-        if (storedVersion != 6)
+        if (storedVersion == 6)
+        {
+            Execute(connection, transaction, TaskCreationMigration);
+            storedVersion = 7;
+        }
+        if (storedVersion != 7)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -208,7 +213,7 @@ public sealed partial class ScopedJournal
         {
             var plan = ReadPlan(connection, transaction);
             EnsureNoPendingSave(plan);
-            EnsureNoPendingTaskDeletion(connection, transaction);
+            EnsureNoPendingStructure(connection, transaction);
             var policy = validateAuthority(connection, transaction);
             var last = LastDraft(connection, transaction);
             if (last is { } draft)
@@ -271,7 +276,7 @@ public sealed partial class ScopedJournal
 
     public PlanCheckpoint BeginSave(Guid sessionId, string observedFingerprint) => Write((connection, transaction) =>
     {
-        EnsureNoPendingTaskDeletion(connection, transaction);
+        EnsureNoPendingStructure(connection, transaction);
         var plan = ReadPlan(connection, transaction);
         if (plan.Pending is { } pending)
         {
@@ -360,7 +365,7 @@ public sealed partial class ScopedJournal
     private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing, bool promoteActivationAuthority = true) =>
         Write((connection, transaction) =>
     {
-        EnsureNoPendingTaskDeletion(connection, transaction);
+        EnsureNoPendingStructure(connection, transaction);
         if (initializeIfMissing && InsertPlanIfMissing(connection, transaction, persistedCheckpoint))
             return RecoveryResult.Unchanged;
 
@@ -430,7 +435,7 @@ public sealed partial class ScopedJournal
 
     private void EnsureSavedDocument(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint)
     {
-        EnsureNoPendingTaskDeletion(connection, transaction);
+        EnsureNoPendingStructure(connection, transaction);
         var plan = ReadPlan(connection, transaction);
         EnsureNoPendingSave(plan);
         if (!plan.Checkpoint.Matches(checkpoint))

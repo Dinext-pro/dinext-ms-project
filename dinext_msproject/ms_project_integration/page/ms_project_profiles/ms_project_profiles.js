@@ -24,6 +24,8 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
     invalid_source: __('Select a Dinext field.'),
     invalid_target: __('Select a Project column.'),
     invalid_task_deletion_policy: __('The managed plan template requires a true or false deletion setting.'),
+    invalid_task_creation_policy: __('The managed plan template requires a true or false creation setting.'),
+    task_creation_requires_title: __('Task creation requires an editable task name mapping.'),
     preview_changed: __('The draft or sample changed. Preview again.'),
     private_source: __('This field cannot be included in a contractor profile.'),
     outside_range: __('Value is outside the configured range.'),
@@ -175,6 +177,8 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
         {fieldname: 'is_default', fieldtype: 'Check', label: __('Default for this scope'), default: state?.isDefault ? 1 : 0},
         {fieldname: 'allow_task_deletion', fieldtype: 'Check', label: __('Allow deletion of unstarted standalone tasks'),
           default: config?.allowTaskDeletion ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
+        {fieldname: 'allow_task_creation', fieldtype: 'Check', label: __('Allow creation of standalone tasks'),
+          default: config?.allowTaskCreation ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'mappings', fieldtype: 'Table', label: __('Task field mappings'), in_place_edit: true,
           data, fields: [
             {fieldname: 'key', fieldtype: 'Data', label: __('Logical key'), in_list_view: 1, columns: 2},
@@ -235,6 +239,7 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
         const profile = {schemaVersion: 1, template, mappings};
         if (rules.length) profile.rules = rules;
         if (template.id === 'managed-plan' && values.allow_task_deletion) profile.allowTaskDeletion = true;
+        if (template.id === 'managed-plan' && values.allow_task_creation) profile.allowTaskCreation = true;
         const payload = {
           label: values.profile_label, projectType: values.project_type || null, isDefault: Boolean(values.is_default), profile,
         };
@@ -295,6 +300,11 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
       const describeDeletion = allowed => allowed ? __('Deletion allowed') : __('Deletion blocked');
       const {before, after} = report.taskDeletionChange;
       $('<p data-profile-deletion>').text(`${describeDeletion(before)} → ${describeDeletion(after)}`).appendTo(body);
+    }
+    if (report.taskCreationChange) {
+      const describeCreation = allowed => allowed ? __('Creation allowed') : __('Creation blocked');
+      const {before, after} = report.taskCreationChange;
+      $('<p data-profile-creation>').text(`${describeCreation(before)} → ${describeCreation(after)}`).appendTo(body);
     }
     for (const [label, items, describe] of [
       [__('Catalog bindings'), report.catalogChanges, binding => binding ? `${__(binding.doctype)} · ${binding.codeField}` : '—'],

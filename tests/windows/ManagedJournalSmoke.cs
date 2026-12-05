@@ -261,6 +261,11 @@ internal static partial class ManagedJournalSmoke
             RunTaskDeletion(app, path, service, mode, proof);
             return;
         }
+        if (mode.StartsWith("working-creation-", StringComparison.Ordinal))
+        {
+            RunTaskCreation(app, path, service, mode, proof);
+            return;
+        }
         if (mode == "working-legacy-text")
         {
             CheckLegacyText(app, path, service, proof);
@@ -1334,7 +1339,7 @@ internal static partial class ManagedJournalSmoke
     private static void TryNative(Action action)
     {
         try { action(); }
-        catch (COMException error) when (error.HResult == unchecked((int)0x800A03EC) ||
+        catch (COMException error) when (error.HResult == 1004 || error.HResult == unchecked((int)0x800A03EC) ||
             error.HResult == unchecked((int)0x800A044D)) { }
     }
 
