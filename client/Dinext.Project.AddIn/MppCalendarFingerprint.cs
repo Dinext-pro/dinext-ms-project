@@ -23,45 +23,7 @@ namespace Dinext.Project.AddIn
                 .OrderBy(calendar => calendar.Name, StringComparer.Ordinal).ToArray();
             writer.Write(calendars.Length);
             foreach (var calendar in calendars)
-            {
-                writer.Write(calendar.Name);
-                WriteWeek(writer, calendar.WeekDays);
-                var workWeeks = calendar.WorkWeeks;
-                writer.Write(workWeeks.Count);
-                for (var index = 1; index <= workWeeks.Count; index++)
-                {
-                    var week = workWeeks[index];
-                    writer.Write(week.Name ?? string.Empty);
-                    WriteValue(writer, week.Start);
-                    WriteValue(writer, week.Finish);
-                    var weekdays = week.WeekDays;
-                    for (var day = 1; day <= 7; day++)
-                    {
-                        var weekday = weekdays[day];
-                        WriteValue(writer, weekday.get_Working());
-                        WriteShifts(writer, weekday.Shift1, weekday.Shift2, weekday.Shift3, weekday.Shift4, weekday.Shift5);
-                    }
-                }
-
-                var exceptions = calendar.Exceptions;
-                writer.Write(exceptions.Count);
-                for (var index = 1; index <= exceptions.Count; index++)
-                {
-                    var exception = exceptions[index];
-                    writer.Write(exception.Name ?? string.Empty);
-                    writer.Write((int)exception.Type);
-                    WriteValue(writer, exception.Start);
-                    WriteValue(writer, exception.Finish);
-                    writer.Write(exception.Occurrences);
-                    writer.Write(exception.Period);
-                    writer.Write((int)exception.DaysOfWeek);
-                    writer.Write((int)exception.Month);
-                    writer.Write(exception.MonthDay);
-                    writer.Write((int)exception.MonthItem);
-                    writer.Write((int)exception.MonthPosition);
-                    WriteShifts(writer, exception.Shift1, exception.Shift2, exception.Shift3, exception.Shift4, exception.Shift5);
-                }
-            }
+                WriteCalendar(writer, calendar);
 
             var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
             writer.Write(tasks.Length);
@@ -75,6 +37,47 @@ namespace Dinext.Project.AddIn
             writer.Flush();
             using var digest = SHA256.Create();
             return BitConverter.ToString(digest.ComputeHash(stream.ToArray())).Replace("-", "").ToLowerInvariant();
+        }
+
+        internal static void WriteCalendar(BinaryWriter writer, MSP.Calendar calendar)
+        {
+            writer.Write(calendar.Name);
+            WriteWeek(writer, calendar.WeekDays);
+            var workWeeks = calendar.WorkWeeks;
+            writer.Write(workWeeks.Count);
+            for (var index = 1; index <= workWeeks.Count; index++)
+            {
+                var week = workWeeks[index];
+                writer.Write(week.Name ?? string.Empty);
+                WriteValue(writer, week.Start);
+                WriteValue(writer, week.Finish);
+                var weekdays = week.WeekDays;
+                for (var day = 1; day <= 7; day++)
+                {
+                    var weekday = weekdays[day];
+                    WriteValue(writer, weekday.get_Working());
+                    WriteShifts(writer, weekday.Shift1, weekday.Shift2, weekday.Shift3, weekday.Shift4, weekday.Shift5);
+                }
+            }
+
+            var exceptions = calendar.Exceptions;
+            writer.Write(exceptions.Count);
+            for (var index = 1; index <= exceptions.Count; index++)
+            {
+                var exception = exceptions[index];
+                writer.Write(exception.Name ?? string.Empty);
+                writer.Write((int)exception.Type);
+                WriteValue(writer, exception.Start);
+                WriteValue(writer, exception.Finish);
+                writer.Write(exception.Occurrences);
+                writer.Write(exception.Period);
+                writer.Write((int)exception.DaysOfWeek);
+                writer.Write((int)exception.Month);
+                writer.Write(exception.MonthDay);
+                writer.Write((int)exception.MonthItem);
+                writer.Write((int)exception.MonthPosition);
+                WriteShifts(writer, exception.Shift1, exception.Shift2, exception.Shift3, exception.Shift4, exception.Shift5);
+            }
         }
 
         private static void WriteWeek(BinaryWriter writer, MSP.WeekDays weekdays)

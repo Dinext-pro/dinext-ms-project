@@ -85,6 +85,8 @@ namespace Dinext.Project.AddIn
                         throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
                     var initial = document.Capture();
                     VerifyTitles(initial, snapshot.Snapshot);
+                    if (connection.InitialScheduleFingerprint != null && initial.Fingerprint != connection.InitialScheduleFingerprint)
+                        throw new InvalidDataException("Расписание MPP изменилось после привязки. Откройте сохранённый файл.");
                     persisted = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), initial.Fingerprint));
                 }
                 else if (!journal.IsInitialized)
@@ -132,7 +134,7 @@ namespace Dinext.Project.AddIn
                 return null;
 
             var protectedText = ManagedMppDocument.CaptureTaskText(project, binding);
-            var typed = ManagedMppDocument.CaptureDraft(project, connection.TaskIds, binding);
+            var typed = document.CaptureWithTaskTypes(binding);
             var activation = Guid.NewGuid();
             var pending = active.BeginTaskTypeActivation(activation, current, typed.Fingerprint);
             if (pending == null)
@@ -157,12 +159,7 @@ namespace Dinext.Project.AddIn
             return observed;
         }
 
-        public IReadOnlyList<KeyValuePair<int, string>> Tasks()
-        {
-            var state = document.Capture();
-            return connection.TaskIds.OrderBy(pair => pair.Key)
-                .Select(pair => new KeyValuePair<int, string>(pair.Key, state.Titles[pair.Value])).ToArray();
-        }
+        public IReadOnlyList<KeyValuePair<int, string>> Tasks() => document.ReadTaskTitles();
 
         public void Rename(int uid, string title)
         {
@@ -179,12 +176,7 @@ namespace Dinext.Project.AddIn
             return workflow.TaskTypeOptions;
         }
 
-        public string CurrentTaskType(int uid)
-        {
-            var current = document.Capture();
-            return current.TaskTypes != null && current.TaskTypes.TryGetValue(connection.TaskIds[uid], out var typeId)
-                ? typeId : null;
-        }
+        public string CurrentTaskType(int uid) => document.ReadTaskType(uid);
 
         public void SetTaskType(int uid, string typeId, string title)
         {
@@ -380,7 +372,7 @@ namespace Dinext.Project.AddIn
                 attached = trace == null
                     ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
                         connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint,
-                        connection.TaskTypes, connection.TypedProtectedTaskText)
+                        connection.TaskTypes, connection.TypedProtectedTaskText, connection.InitialScheduleFingerprint != null)
                     : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
                 if (files != null && attached.TaskLookupFingerprint == null)
                     attached.TaskLookupFingerprint = attached.CaptureSavedTaskLookup();

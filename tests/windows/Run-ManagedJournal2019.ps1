@@ -20,7 +20,8 @@ param(
     [switch] $BaselineRibbon,
     [switch] $LookupBoundary,
     [switch] $TaskTypeContext,
-    [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit
+    [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
+    [string] $OwnedSchedule
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,6 +72,11 @@ $resumeTitleRange = $TitleRange -eq 'Resume'
 $resumeTitleHistory = $TitleRange -eq 'RevokedRedo'
 $resumeTypeActivation = $TaskTypeEdit -eq 'Activate'
 $resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation
+if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAdmission -or $ExternalFileDrift -or
+        $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or
+        $TaskTypeContext -or $TaskTypeEdit)) {
+    throw 'OwnedSchedule requires a separate working journal fixture.'
+}
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -137,7 +143,9 @@ if ($ViewAdmission) {
     & $Compiler /nologo /langversion:7.3 /target:exe "/out:$viewDriver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll $viewSource
     if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
 }
-if (!$resume) {
+if ($OwnedSchedule) {
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $OwnedSchedule).Path -Destination $draft
+} elseif (!$resume) {
     $prepareArguments = if ($TaskTypeContext -or $TaskTypeEdit) {
         $typeFixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
         if (!$typeFixture.Working -or [string]::IsNullOrWhiteSpace($typeFixture.TaskTypeCode)) {
@@ -212,7 +220,7 @@ try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-    if (!$resume -and !$ViewAdmission) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
+    if (!$resume -and !$ViewAdmission -and !$OwnedSchedule) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
 
     Register-TestAddIn
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $configurationPath
@@ -318,6 +326,12 @@ try {
             Invoke-ExternalFileProbe $change
             Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
         }
+    } elseif ($OwnedSchedule) {
+        $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
+        if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-owned-schedule-offline' $draft
+        if ($offlineExit -ne 0) { throw 'The protected F14 schedule probe failed.' }
     } elseif ($Working) {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
         if ($managedExit -ne 0) { throw 'Working journal could not initialize a snapshot.' }
@@ -363,6 +377,7 @@ try {
         LookupBoundary = [bool]$LookupBoundary
         TaskTypeContext = [bool]$TaskTypeContext
         TaskTypeEdit = $TaskTypeEdit
+        OwnedSchedule = [bool]$OwnedSchedule
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange
@@ -376,4 +391,4 @@ try {
     } | ConvertTo-Json | Set-Content -LiteralPath $runResult -Encoding ASCII
 }
 if (!$resume -and $managedExit -ne 0) { throw 'The native VSTO journal probe failed.' }
-if (!$resume -and !$ViewAdmission -and $standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }
+if (!$resume -and !$ViewAdmission -and !$OwnedSchedule -and $standaloneExit -ne 0) { throw 'The standalone U10 probe failed.' }

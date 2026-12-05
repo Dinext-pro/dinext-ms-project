@@ -32,6 +32,7 @@ namespace Dinext.Project.AddIn
         public string TaskLookupFingerprint { get; set; }
         public ManagedMppTaskTypes TaskTypes { get; set; }
         public Dictionary<int, string> TypedProtectedTaskText { get; set; }
+        public string InitialScheduleFingerprint { get; set; }
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
@@ -40,7 +41,7 @@ namespace Dinext.Project.AddIn
         {
             RequireNewBinding(project, path);
             var taskIds = ParseMapping(mapping);
-            var local = ManagedMppDocument.CaptureDraft(project, taskIds);
+            var local = ManagedMppDocument.CaptureDraft(project, taskIds, protectSchedule: true);
             using var server = new ProjectJournalServer(site, token);
             var current = server.Run(() => server.Client.GetSnapshotAsync(projectId));
             ProjectJournalHost.VerifyTitles(local, current);
@@ -59,13 +60,15 @@ namespace Dinext.Project.AddIn
 
         internal void PinNewDocument(MSP.Project project, ManagedPlanSnapshot snapshot)
         {
-            ProjectJournalHost.VerifyTitles(ManagedMppDocument.CaptureDraft(project, TaskIds), snapshot.Snapshot);
             ManagedMppDocument.VerifyTaskTypeContext(project, TaskIds, snapshot);
             TaskTypes = ManagedMppTaskTypes.Bind(project, TaskIds, snapshot);
+            var initial = ManagedMppDocument.CaptureDraft(project, TaskIds, TaskTypes, protectSchedule: true);
+            ProjectJournalHost.VerifyTitles(initial, snapshot.Snapshot);
             CalendarFingerprint = MppCalendarFingerprint.Capture(project);
             ProtectedTaskText = ManagedMppDocument.CaptureTaskText(project);
             TypedProtectedTaskText = TaskTypes == null ? null : ManagedMppDocument.CaptureTaskText(project, TaskTypes);
             TaskLookupFingerprint = ManagedMppDocument.CaptureTaskLookup(project);
+            InitialScheduleFingerprint = initial.Fingerprint;
         }
 
         internal static void RequireNewBinding(MSP.Project project, string path)

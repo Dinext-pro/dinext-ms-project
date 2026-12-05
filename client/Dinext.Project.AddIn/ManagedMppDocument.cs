@@ -26,6 +26,8 @@ namespace Dinext.Project.AddIn
                 "pjCustomTaskText" + slot.ToString(CultureInfo.InvariantCulture))).ToArray();
         private const string CalendarCheckpointVersion = "v2";
         private const string TaskTypeCheckpointVersion = "v3";
+        private const string ScheduleCheckpointVersion = "v4";
+        private const string TypedScheduleCheckpointVersion = "v5";
 
         private readonly MSP.Application application;
         private readonly MSP.Project project;
@@ -36,6 +38,7 @@ namespace Dinext.Project.AddIn
         internal IReadOnlyDictionary<int, string> ProtectedTaskText { private get; set; }
         internal string TaskLookupFingerprint { get; set; }
         private readonly IReadOnlyDictionary<int, string> taskIds;
+        private readonly bool protectSchedule;
         internal ManagedMppTaskTypes TaskTypes { get; private set; }
         private readonly ProjectEventTrace events;
         private bool calendarVerified;
@@ -55,7 +58,8 @@ namespace Dinext.Project.AddIn
         public ManagedMppDocument(MSP.Application application, string path, PlanScope scope,
             IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null,
             IReadOnlyDictionary<int, string> expectedTaskText = null, string expectedTaskLookup = null,
-            ManagedMppTaskTypes taskTypes = null, IReadOnlyDictionary<int, string> expectedTypedTaskText = null)
+            ManagedMppTaskTypes taskTypes = null, IReadOnlyDictionary<int, string> expectedTypedTaskText = null,
+            bool protectNewSchedule = false)
         {
             this.application = application;
             planPath = Path.GetFullPath(path);
@@ -74,8 +78,12 @@ namespace Dinext.Project.AddIn
             project = application.ActiveProject;
             RequireActive();
             var properties = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
-            var usesTypes = properties[3]?.StartsWith(TaskTypeCheckpointVersion + ":", StringComparison.Ordinal) == true
-                || properties.All(value => value == null) && taskTypes != null;
+            var unsealed = properties.All(value => value == null);
+            var version = properties[3]?.Split(':')[0];
+            protectSchedule = version == ScheduleCheckpointVersion || version == TypedScheduleCheckpointVersion
+                || unsealed && protectNewSchedule;
+            var usesTypes = version == TaskTypeCheckpointVersion || version == TypedScheduleCheckpointVersion
+                || unsealed && taskTypes != null;
             if (usesTypes && (taskTypes == null || expectedTypedTaskText == null))
                 throw new InvalidDataException("Отсутствует привязка справочника типа задачи для этого MPP.");
             TaskTypes = usesTypes ? taskTypes : null;
@@ -96,31 +104,51 @@ namespace Dinext.Project.AddIn
 
         public void Dispose() => events?.Dispose();
 
-        public ManagedTitleDocumentState Capture()
+        public ManagedTitleDocumentState Capture() => CaptureWithTaskTypes(TaskTypes);
+
+        internal IReadOnlyList<KeyValuePair<int, string>> ReadTaskTitles()
+        {
+            RequireActive();
+            return taskIds.Keys.OrderBy(uid => uid)
+                .Select(uid => new KeyValuePair<int, string>(uid, ReadMappedTask(uid).Name)).ToArray();
+        }
+
+        internal string ReadTaskType(int uid)
+        {
+            RequireActive();
+            return TaskTypes?.Contains(uid) == true ? TaskTypes.GetTypeId(ReadMappedTask(uid)) : null;
+        }
+
+        private MSP.Task ReadMappedTask(int uid) => project.Tasks.get_UniqueID(uid) ??
+            throw new InvalidDataException($"В связанном MPP отсутствует задача с UID {uid}.");
+
+        internal ManagedTitleDocumentState CaptureWithTaskTypes(ManagedMppTaskTypes taskTypes)
         {
             RequireActive();
             VerifyCalendar();
-            return CaptureDraft(project, taskIds, TaskTypes);
+            return CaptureDraft(project, taskIds, taskTypes, protectSchedule);
         }
 
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
-            ManagedMppTaskTypes taskTypes = null)
+            ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false)
         {
             RequireOwnResourcePool(project);
-            if (project.Resources.Count != 0)
+            if (!protectSchedule && project.Resources.Count != 0)
                 throw new InvalidOperationException("The title journal requires a plan with no resources.");
 
             var titles = new Dictionary<string, string>(StringComparer.Ordinal);
             var typeIds = taskTypes == null ? null : new Dictionary<string, string>(StringComparer.Ordinal);
-            using var buffer = new MemoryStream();
-            using var writer = new BinaryWriter(buffer, new UTF8Encoding(false, true));
-            foreach (MSP.Task task in project.Tasks)
+            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+            using var digest = SHA256.Create();
+            using var stream = new CryptoStream(Stream.Null, digest, CryptoStreamMode.Write);
+            using var writer = new BinaryWriter(stream, new UTF8Encoding(false, true), leaveOpen: true);
+            foreach (var task in tasks)
             {
-                if (task == null)
-                    continue;
                 var uid = task.UniqueID;
-                if (!taskIds.TryGetValue(uid, out var id) || !(task.Manual is bool manual && manual) || task.OutlineLevel != 1 ||
-                    task.Assignments.Count != 0 || !string.IsNullOrEmpty(task.Predecessors))
+                if (!taskIds.TryGetValue(uid, out var id))
+                    throw new InvalidOperationException("The native tasks differ from the configured mapping.");
+                if (!protectSchedule && (!(task.Manual is bool manual && manual) || task.OutlineLevel != 1 ||
+                    task.Assignments.Count != 0 || !string.IsNullOrEmpty(task.Predecessors)))
                     throw new InvalidOperationException("The title journal requires mapped manual leaf tasks without links.");
 
                 titles.Add(id, task.Name);
@@ -143,8 +171,11 @@ namespace Dinext.Project.AddIn
             }
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
+            if (protectSchedule)
+                MppScheduleFingerprint.Write(writer, project, tasks);
             writer.Flush();
-            return new ManagedTitleDocumentState(Hash(buffer.ToArray()), titles, typeIds);
+            stream.FlushFinalBlock();
+            return new ManagedTitleDocumentState(BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant(), titles, typeIds);
         }
 
         internal Dictionary<int, string> CaptureSavedTaskText()
@@ -168,7 +199,7 @@ namespace Dinext.Project.AddIn
             return ReadSavedPlan(saved =>
             {
                 VerifyTaskText(ProtectedTaskText, CaptureTaskText(saved));
-                return CaptureDraft(saved, taskIds).Fingerprint == checkpoint.Fingerprint &&
+                return CaptureDraft(saved, taskIds, TaskTypes, protectSchedule).Fingerprint == checkpoint.Fingerprint &&
                     MppCalendarFingerprint.Capture(saved) == CalendarFingerprint &&
                     string.Equals(CaptureTaskLookup(saved), TaskLookupFingerprint, StringComparison.Ordinal);
             });
@@ -304,7 +335,7 @@ namespace Dinext.Project.AddIn
         {
             RequireActive();
             var uid = taskIds.Single(entry => entry.Value == taskId).Key;
-            var task = project.Tasks.get_UniqueID(uid);
+            var task = ReadMappedTask(uid);
             MutateTask(uid, "Task.Name", title, () => task.Name = title);
         }
 
@@ -314,7 +345,7 @@ namespace Dinext.Project.AddIn
             var uid = taskIds.Single(entry => entry.Value == taskId).Key;
             if (TaskTypes?.Contains(uid) != true)
                 throw new MppTaskTypeMismatchException(uid);
-            var task = project.Tasks.get_UniqueID(uid);
+            var task = ReadMappedTask(uid);
             var code = TaskTypes.GetCode(typeId);
             var field = TaskTypes.FieldId;
             MutateTask(uid, TaskFieldAction(field), code, () => task.SetField(field, code));
@@ -380,7 +411,9 @@ namespace Dinext.Project.AddIn
         public static bool HasManagedProperties(string path) =>
             MppCheckpointStorage.ReadProperties(path, PropertyNames).Any(value => value != null);
 
-        private string CheckpointVersion => TaskTypes == null ? CalendarCheckpointVersion : TaskTypeCheckpointVersion;
+        private string CheckpointVersion => protectSchedule
+            ? TaskTypes == null ? ScheduleCheckpointVersion : TypedScheduleCheckpointVersion
+            : TaskTypes == null ? CalendarCheckpointVersion : TaskTypeCheckpointVersion;
 
         public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
         {
@@ -388,6 +421,8 @@ namespace Dinext.Project.AddIn
             RequireOwnResourcePool(project);
             VerifyCalendar();
             VerifyProtectedFields();
+            if (protectSchedule && Capture().Fingerprint != expected.Fingerprint)
+                throw new InvalidDataException("Расписание в MPP изменилось перед сохранением контрольной точки.");
             if ((bool)Get(project, "RemoveFileProperties"))
                 throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
 

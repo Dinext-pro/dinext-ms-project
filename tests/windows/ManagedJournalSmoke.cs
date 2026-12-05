@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -309,6 +310,11 @@ internal static partial class ManagedJournalSmoke
         }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode == "working-owned-schedule-online" || mode == "working-owned-schedule-offline")
+        {
+            CheckOwnedSchedule(app, path, service, config, proof, offline: mode == "working-owned-schedule-offline");
+            return;
+        }
         if (mode == "working-type-context" || mode == "working-type-context-offline")
         {
             CheckTaskTypeContext(app, path, service, (string)config["TaskTypeCode"], proof,
@@ -695,6 +701,118 @@ internal static partial class ManagedJournalSmoke
             if (IsActive(app, standalone))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckOwnedSchedule(MSP.Application app, string path, object service, Dictionary<string, object> config,
+        List<string> proof, bool offline)
+    {
+        MSP.Task[] Tasks() => app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+        MSP.Task UpdatedTask() => app.ActiveProject.Tasks.get_UniqueID((int)config["FixtureTaskUid"]);
+        MSP.Assignment Assignment() => Tasks().SelectMany(task => task.Assignments.Cast<MSP.Assignment>()).Single();
+        MSP.TimeScaleValue WorkDay(MSP.Assignment item, MSP.PjAssignmentTimescaledData field)
+        {
+            var day = Convert.ToDateTime(item.Start, CultureInfo.InvariantCulture).Date;
+            return item.TimeScaleData(day, day.AddDays(1), field, MSP.PjTimescaleUnit.pjTimescaleDays)[1];
+        }
+        int SplitTask()
+        {
+            var task = UpdatedTask();
+            var originalCount = task.SplitParts.Count;
+            var splitStart = Convert.ToDateTime(task.Start, CultureInfo.InvariantCulture);
+            task.Split(splitStart.AddHours(1), splitStart.AddHours(2));
+            Check(task.SplitParts.Count != originalCount, "the direct split changed the open native task", proof);
+            return originalCount;
+        }
+        string Schedule() => new JavaScriptSerializer().Serialize(new
+        {
+            Tasks = Tasks().Select(task => new { task.UniqueID, task.OutlineLevel, task.Manual, task.Start, task.Finish }).ToArray(),
+            Dependencies = Tasks().SelectMany(task => task.TaskDependencies.Cast<MSP.TaskDependency>()
+                .Where(link => link.From.UniqueID == task.UniqueID)).Select(link =>
+                new { From = link.From.UniqueID, To = link.To.UniqueID, link.Lag, link.LagType, link.Type }).ToArray(),
+            Resource = app.ActiveProject.Resources[1].UniqueID,
+            Assignment = new { Assignment().Start, Assignment().Finish, Assignment().Work, Assignment().ActualWork },
+        });
+        void Reopen()
+        {
+            Check(app.FileCloseEx(Save: Discard), "closed F14 without saving the unrelated mutation", proof);
+            Call(service, "DetachClosedDocument");
+            Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+                (string)Call(service, "OpenOffline") == "Unchanged", "reopened F14 from its saved checkpoint", proof);
+        }
+        void RejectUntracked(byte[] before, string operation)
+        {
+            Reject("checkpoint_mismatch", () => Call(service, "Save"));
+            Reject("Reopen or save the journaled edit", () => Call(service, "Freeze"));
+            Check(ReadSavedBytes(path).SequenceEqual(before), $"{operation} left the saved MPP bytes unchanged", proof);
+            Check((string)Call(service, "States") == "Saved", $"{operation} did not enter the queue", proof);
+        }
+
+        Check(Tasks().Length == 11 && Tasks().Any(task => task.OutlineLevel == 3) &&
+            Tasks().Any(task => (bool)task.Manual) && !(bool)UpdatedTask().Manual &&
+            UpdatedTask().TaskDependencies.Count > 0 && app.ActiveProject.Resources.Count == 1 &&
+            Convert.ToInt32(Assignment().ActualWork, CultureInfo.InvariantCulture) == 120,
+            "the native F14 contained its hierarchy, links, resource, assignment and actual work", proof);
+        if (!offline)
+        {
+            Call(service, "ShowGantt");
+            if (!app.ActiveProject.Saved)
+                Check(app.FileSave(), "saved the synthetic working copy before binding", proof);
+            var boundBytes = ReadSavedBytes(path);
+            Call(service, "PinBeforeCheckpoint");
+            var originalParts = SplitTask();
+            Reject("Расписание MPP изменилось после привязки", () => Call(service, "Open"));
+            Check(File.Exists(JournalConnectionPath(path)) && ReadSavedBytes(path).SequenceEqual(boundBytes),
+                "a split between binding and the first checkpoint was rejected", proof);
+            Check(app.FileCloseEx(Save: Discard), "discarded the change before the first checkpoint", proof);
+            Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true), "reopened the original F14 copy", proof);
+            Call(service, "ShowGantt");
+            Check((string)Call(service, "Open") == "Unchanged" && UpdatedTask().SplitParts.Count == originalParts,
+                "the authorized F14 schedule was sealed from the saved copy", proof);
+            return;
+        }
+
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+            (string)Call(service, "OpenOffline") == "Unchanged", "the cold Project process opened F14 offline", proof);
+        var original = Schedule();
+        const string title = "F14 from Project";
+        Call(service, "SetTaskType", UpdatedTask().UniqueID, (string)config["TaskTypeId"], title);
+        Call(service, "Save");
+        Check(UpdatedTask().Name == title && UpdatedTask().Text12 == (string)config["TaskTypeCode"] &&
+            Schedule() == original && (string)Call(service, "States") == "Saved",
+            "saved the validated title and type while preserving schedule values", proof);
+
+        var saved = ReadSavedBytes(path);
+        var assignment = Assignment();
+        WorkDay(assignment, MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledActualWork).Value = 90;
+        Check(Schedule() != original, "the direct timescaled edit changed the open native schedule", proof);
+        RejectUntracked(saved, "the direct timescaled edit");
+        Reopen();
+        Check(Schedule() == original && UpdatedTask().Name == title, "reopening restored the protected schedule", proof);
+
+        saved = ReadSavedBytes(path);
+        var count = SplitTask();
+        RejectUntracked(saved, "the direct split");
+        Reopen();
+        Check(Schedule() == original && UpdatedTask().SplitParts.Count == count,
+            "the direct split was kept out of the saved MPP and the queue", proof);
+
+        saved = ReadSavedBytes(path);
+        assignment = Assignment();
+        const MSP.PjAssignmentTimescaledData baselineWork = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledBaselineWork;
+        var baselineTotal = assignment.BaselineWork;
+        var baselineDay = WorkDay(assignment, baselineWork).Value;
+        WorkDay(assignment, baselineWork).Value = Equals(baselineDay, "90") ? 60 : 90;
+        Check(!Equals(WorkDay(assignment, baselineWork).Value, baselineDay) && Equals(assignment.BaselineWork, baselineTotal) &&
+            Schedule() == original, "the native baseline cell changed independently of the assignment total", proof);
+        RejectUntracked(saved, "the independent baseline edit");
+        Reopen();
+        Check(Equals(WorkDay(Assignment(), baselineWork).Value, baselineDay), "reopening restored the baseline cell", proof);
+
+        Call(service, "Freeze");
+        Check(DeliverWithRetry(service) == "ReceiptStored", "localhost accepted the saved edit of the F14 task", proof);
+        Call(service, "Confirm");
+        Check((string)Call(service, "States") == "Acknowledged" && Schedule() == original,
+            "the F14 receipt confirmed only the authorized task changes", proof);
     }
 
     private static void CheckTaskTypeContext(MSP.Application app, string path, object service, string code,

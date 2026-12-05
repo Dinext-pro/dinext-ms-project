@@ -58,6 +58,13 @@ namespace Dinext.Project.AddIn
 
         public void ShowTaskSheet() => ShowPrimaryView(MSP.PjViewScreen.pjTaskSheet);
 
+        public void PinBeforeCheckpoint()
+        {
+            if (!configuration.Working || host != null || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic MPP before testing its initial checkpoint.");
+            PinWorkingDocument(new ProjectJournalFiles(trace.PlanPath));
+        }
+
         private void ShowPrimaryView(MSP.PjViewScreen screen)
         {
             if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
@@ -73,14 +80,7 @@ namespace Dinext.Project.AddIn
             {
                 var files = new ProjectJournalFiles(trace.PlanPath);
                 if (!files.HasConnection && !offline)
-                {
-                    ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
-                    ProjectJournalConnection.RequireNewBinding(application.ActiveProject, files.PlanPath);
-                    using var server = new ProjectJournalServer(connection.Site, connection.Token);
-                    var authorized = server.GetSnapshot(connection);
-                    connection.PinNewDocument(application.ActiveProject, authorized);
-                    files.Save(connection, replace: false);
-                }
+                    PinWorkingDocument(files);
                 host = ribbon.GetHost(files);
             }
             else
@@ -98,6 +98,17 @@ namespace Dinext.Project.AddIn
                 Detach();
                 throw;
             }
+        }
+
+        private void PinWorkingDocument(ProjectJournalFiles files)
+        {
+            var project = application.ActiveProject;
+            ProjectJournalView.RequireSupportedLayout(project);
+            ProjectJournalConnection.RequireNewBinding(project, files.PlanPath);
+            using var server = new ProjectJournalServer(connection.Site, connection.Token);
+            var authorized = server.GetSnapshot(connection);
+            connection.PinNewDocument(project, authorized);
+            files.Save(connection, replace: false);
         }
 
         public void Rename(int uniqueId, string title) => RequireHost().Rename(uniqueId, title);
