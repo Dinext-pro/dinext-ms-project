@@ -463,6 +463,14 @@ class TestFrappeDraftExport(FrappeTestCase):
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
 class TestFrappeContractorScheduleExport(FrappeTestCase):
+    def export_context(self, project_id):
+        from dinext_msproject.api.mpp_export import project_schedule_exports
+
+        response = project_schedule_exports(project_id)
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+        self.assertEqual(response.status_code, 200)
+        return response.json["message"]
+
     def verifier(self, purpose="contractor"):
         user = frappe.get_doc({"doctype": "User", "email": f"msp-verifier-{uuid4().hex}@example.invalid",
                                "first_name": "Synthetic MPP verifier", "send_welcome_email": 0}).insert().name
@@ -658,11 +666,17 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         start = mpp_export.start_internal_schedule_export
 
         with patch.dict(frappe.conf, {**config, **external_config}):
+            context = self.export_context(project.name)
+            self.assertEqual(context["purposes"], ["internal-export"])
+            self.assertEqual(context["revision"]["id"], request["schedule_revision_id"])
+            self.assertEqual(context["revision"]["sourceRevision"], request["source_revision"])
+            self.assertEqual(context["recentJobs"], [])
             started = start(**request)
             self.assertIn("exportId", started, started)
             self.assertNotIn("manifest", started)
             self.assertEqual(started, start(**request))
             job = started["exportId"]
+            self.assertEqual(self.export_context(project.name)["recentJobs"][0]["state"], "pending")
             self.assertEqual(mpp_export.download_internal_export(job), {"code": "export_not_ready"})
             self.assertEqual(mpp_export.load_internal_export_manifest(job), {"code": "forbidden"})
             task = frappe.get_doc("Task", revision["taskIds"]["10"])
@@ -695,6 +709,10 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             self.assertEqual(download.data, SOURCE)
             self.assertEqual(download.headers["Cache-Control"], "private, no-store")
             receipt = mpp_export.download_internal_export(job, part="report").json
+            context = self.export_context(project.name)
+            self.assertIsNone(context["revision"])
+            self.assertEqual(context["recentJobs"][0]["exportId"], job)
+            self.assertEqual(context["recentJobs"][0]["state"], "ready")
             self.assertEqual(receipt["artifactSha256"], completed["artifactSha256"])
             self.assertEqual(receipt["scheduleRevisionId"], revision["scheduleRevisionId"])
             self.assertEqual(receipt["profile"]["profileId"], profile)
@@ -705,6 +723,8 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             self.assertNotIn(receipt["artifactSha256"], row.receipt_ciphertext)
             frappe.db.set_value("File", revision["sourceFileId"], "is_private", 0)
             self.assertEqual(mpp_export.download_internal_export(job), {"code": "schedule_source_forbidden"})
+            unavailable, = self.export_context(project.name)["recentJobs"]
+            self.assertEqual((unavailable["state"], unavailable["code"]), ("unavailable", "schedule_source_forbidden"))
 
     def test_current_role_and_published_profile_guard_frozen_retry(self):
         from dinext_msproject.api.mpp_export import start_contractor_schedule_export, start_schedule_export
@@ -903,18 +923,32 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             frappe.set_user(actors[0])
             self.assertEqual({row.task_id for row in FrappeExchangeStore().visible_tasks(project.name)}, set(revision["taskIds"].values()))
             self.assertEqual(mpp_export.start_schedule_export(**request, profile_id=internal), {"code": "forbidden"})
+            with patch.dict(frappe.conf, {"ms_project_contractor_verifier_user": None,
+                                         "ms_project_contractor_verifier_public_key": None}):
+                result = mpp_export.start_contractor_schedule_export(**request, profile_id=external,
+                                                                    confirmed_draft=True, require_verified=True)
+                self.assertEqual(result, {"code": "export_verifier_unconfigured"})
             frappe.set_user("Administrator")
             verifier, key, config = self.verifier()
             with patch.dict(frappe.conf, config):
                 frappe.set_user(actors[0])
-                frozen = mpp_export.start_contractor_schedule_export(**request, profile_id=external, confirmed_draft=True)
+                self.assertEqual(self.export_context(project.name)["purposes"], ["contractor-export"])
+                frozen = mpp_export.start_contractor_schedule_export(**request, profile_id=external, confirmed_draft=True,
+                                                                    require_verified=True)
                 self.assertIn("exportId", frozen, frozen)
+                self.assertNotIn("manifest", frozen)
+                frappe.set_user("Administrator")
+                frappe.db.set_value("Task", predecessor, "subject", "Changed after the protected export request")
+                frappe.set_user(actors[0])
+                self.assertEqual(mpp_export.start_contractor_schedule_export(**request, profile_id=external,
+                                                                             confirmed_draft=True, require_verified=True), frozen)
                 frappe.set_user(verifier)
                 manifest = mpp_export.load_contractor_export_manifest(frozen["exportId"])
                 self.assertIn("manifest", manifest, manifest)
                 completed = mpp_export.finish_contractor_export(frozen["exportId"], **signed_output(manifest["manifest"], key))
                 self.assertIn("artifactSha256", completed, completed)
                 frappe.set_user(actors[1])
+                self.assertEqual(self.export_context(project.name)["recentJobs"], [])
                 self.assertEqual(mpp_export.download_contractor_export(frozen["exportId"]), {"code": "export_not_found"})
         finally:
             frappe.set_user("Administrator")

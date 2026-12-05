@@ -7,7 +7,7 @@ from frappe.utils import getdate
 
 from dinext_msproject.exchange import ExchangeError, _digest
 from dinext_msproject.frappe_schedule import _check_scope
-from dinext_msproject.frappe_store import FrappeExchangeStore, _TASK_LIMIT
+from dinext_msproject.frappe_store import _TASK_LIMIT, FrappeExchangeStore
 from dinext_msproject.mpp_native_export import native_schedule
 
 
@@ -44,18 +44,19 @@ def capture_native_schedule(
     return snapshot, scope, revision
 
 
-def check_native_export_scope(project_id: str, scope: NativeExportScope) -> None:
+def check_native_export_scope(project_id: str, scope: NativeExportScope, *, lock: bool) -> None:
     """Check that the issuer can still read the concrete sources of the sealed job."""
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
-    _check_scope(store, project, scope["taskIds"], lock=True, frozen_export=True)
-    project = store.read_project(project_id, for_update=True)
-    calendar, company = _read_calendar(project)
+    _check_scope(store, project, scope["taskIds"], lock=lock, frozen_export=True)
+    if lock:
+        project = store.read_project(project_id, for_update=True)
+    calendar, company = _read_calendar(project, lock=lock)
     if calendar.name != scope["holidayList"] or company != scope["calendarCompany"]:
         raise ExchangeError("export_source_changed", 409)
 
 
-def _read_calendar(project):
+def _read_calendar(project, *, lock: bool = True):
     fields = ["company", "holiday_list", "expected_start_date", "expected_end_date"]
     if project.meta.has_field("custom_working_hours_on_date"):
         fields.append("custom_working_hours_on_date")
@@ -63,21 +64,21 @@ def _read_calendar(project):
     calendar_id = project.holiday_list
     company_id = None
     if not calendar_id and project.company:
-        company = _read_calendar_document("Company", project.company)
+        company = _read_calendar_document("Company", project.company, lock=lock)
         _require_fields(company, [(company.meta, "default_holiday_list")])
         company_id, calendar_id = company.name, company.default_holiday_list
     if not calendar_id:
         raise ExchangeError("native_schedule_calendar_required", 422)
-    calendar = _read_calendar_document("Holiday List", calendar_id)
+    calendar = _read_calendar_document("Holiday List", calendar_id, lock=lock)
     meta = frappe.get_meta("Holiday")
     _require_fields(calendar, [(calendar.meta, "from_date"), (calendar.meta, "to_date"),
                                (calendar.meta, "holidays"), (meta, "holiday_date")])
     return calendar, company_id
 
 
-def _read_calendar_document(doctype: str, name: str):
+def _read_calendar_document(doctype: str, name: str, *, lock: bool):
     try:
-        doc = frappe.get_doc(doctype, name, for_update=True)
+        doc = frappe.get_doc(doctype, name, for_update=lock)
         if doc.has_permission("read"):
             return doc
     except (frappe.DoesNotExistError, frappe.PermissionError):

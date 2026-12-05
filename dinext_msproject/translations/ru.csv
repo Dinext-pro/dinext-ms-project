@@ -40,6 +40,30 @@ Rollback,Откат
 Publication,Публикация
 Preview version {0},Проверить версию {0}
 Profile ID,Идентификатор профиля
+Export MPP,Выдать MPP
+Internal MPP,Внутренний MPP
+Contractor draft MPP,Черновик MPP для подрядчика
+You do not have permission to export this schedule.,У вас нет права выдать этот график.
+The project changed. Refresh the available revision.,Проект изменился. Обновите доступную редакцию.
+Select a published export profile for this project.,Укажите опубликованный профиль выдачи для проекта.
+The export profile changed. Request a new MPP.,Профиль выдачи изменился. Запросите новый MPP.
+You do not have access to the source schedule.,У вас нет доступа к исходному графику.
+Project verification is unavailable for this export.,Проверка в Project недоступна для этой выдачи.
+The export is still being prepared. Try again.,Выдача ещё обрабатывается. Повторите запрос.
+MPP export failed ({0}).,Не удалось выдать MPP ({0}).
+Recent MPP requests,Последние запросы на выдачу MPP
+Awaiting Project verification,Ожидает проверки в Project
+Ready,Готово
+Unavailable,Недоступно
+Loading…,Загрузка…
+Download MPP,Скачать MPP
+Download verification report,Скачать протокол проверки
+Copy export request ID,Скопировать идентификатор запроса
+Leave blank to use the default export profile.,Пустое поле использует профиль выдачи по умолчанию.
+Saved schedule from {0},График сохранён {0}
+Request a draft MPP for the contractor?,Запросить черновик MPP для подрядчика?
+There is no saved schedule available for export with your permissions.,С вашими правами нет сохранённого графика для выдачи.
+MPP request sent for Project verification.,Запрос на MPP передан на проверку в Project.
 Profile name,Название профиля
 Template,Шаблон
 Project type,Тип проекта
