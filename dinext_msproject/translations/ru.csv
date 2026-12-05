@@ -1,0 +1,249 @@
+MS Project Profiles,Профили MS Project
+The active profile changed. Preview again.,Активная версия изменилась. Проверьте профиль заново.
+This scope already has a default profile.,Для этой области уже выбран профиль по умолчанию.
+The draft changed. Reopen it to see the current values.,Черновик изменился. Откройте его снова.
+The Dinext field and Project column have different types.,Типы поля Dinext и колонки Project различаются.
+This direction is unavailable for the selected template.,Выбранный шаблон не поддерживает это направление.
+Enter a logical key in the form task.fieldName and select the mapping direction.,Введите ключ вида task.fieldName и выберите направление обмена.
+"Use up to 64 lowercase letters, digits, hyphens, or underscores for the profile ID.","Идентификатор профиля должен содержать до 64 строчных латинских букв, цифр, дефисов или знаков подчёркивания."
+Select a Dinext field.,Выберите поле Dinext.
+Select a Project column.,Выберите колонку Project.
+The draft or sample changed. Preview again.,Черновик или образец изменился. Проверьте профиль заново.
+This field cannot be included in a contractor profile.,Это поле недоступно для выгрузки подрядчику.
+Another request is updating profiles. Retry this action.,Профили обновляются другим запросом. Повторите действие.
+This Dinext field is read only.,Это поле Dinext доступно только для чтения.
+A logical key or mapping destination occurs more than once.,Ключ или получатель сопоставления указан несколько раз.
+The catalog alias has no available binding.,Для этого ключа справочника нет доступного сопоставления.
+Select a readable field on this site.,Выберите доступное для чтения поле этого сайта.
+The selected transform is unsupported.,Преобразование не поддерживается.
+This lookup is unavailable for contractor profiles.,Подстановка из справочника недоступна для профилей подрядчика.
+Managed plan,Управляемый план
+Initial import,Первичный импорт
+Internal export,Внутренняя выгрузка
+Contractor export,Выгрузка подрядчику
+Both directions,В обе стороны
+To Dinext,В Dinext
+To Project,В Project
+The profile operation could not be completed.,Не удалось выполнить действие с профилем.
+Profile,Профиль
+Sample project,Проект для проверки
+New profile,Создать профиль
+Import draft JSON,Загрузить черновик из JSON
+Select an MS Project profile.,Выберите профиль MS Project.
+Active version {0},Активная версия {0}
+Unpublished draft,Неопубликованный черновик
+Edit draft,Редактировать черновик
+Preview draft,Проверить черновик
+Download draft JSON,Скачать черновик в JSON
+Publication history,История публикаций
+Rollback,Откат
+Publication,Публикация
+Preview version {0},Проверить версию {0}
+Profile ID,Идентификатор профиля
+Export MPP,Выдать MPP
+Internal MPP,Внутренний MPP
+Contractor draft MPP,Черновик MPP для подрядчика
+You do not have permission to export this schedule.,У вас нет права выдать этот график.
+The project changed. Refresh the available revision.,Проект изменился. Обновите доступную редакцию.
+Select a published export profile for this project.,Укажите опубликованный профиль выдачи для проекта.
+The export profile changed. Request a new MPP.,Профиль выдачи изменился. Запросите новый MPP.
+You do not have access to the source schedule.,У вас нет доступа к исходному графику.
+Project verification is unavailable for this export.,Проверка в Project недоступна для этой выдачи.
+The export is still being prepared. Try again.,Выдача ещё обрабатывается. Повторите запрос.
+MPP export failed ({0}).,Не удалось выдать MPP ({0}).
+Recent MPP requests,Последние запросы на выдачу MPP
+Awaiting Project verification,Ожидает проверки в Project
+Ready,Готово
+Unavailable,Недоступно
+Loading…,Загрузка…
+Download MPP,Скачать MPP
+Download verification report,Скачать протокол проверки
+Copy export request ID,Скопировать идентификатор запроса
+Leave blank to use the default export profile.,Пустое поле использует профиль выдачи по умолчанию.
+Saved schedule from {0},График сохранён {0}
+Request a draft MPP for the contractor?,Запросить черновик MPP для подрядчика?
+There is no saved schedule available for export with your permissions.,С вашими правами нет сохранённого графика для выдачи.
+MPP request sent for Project verification.,Запрос на MPP передан на проверку в Project.
+Profile name,Название профиля
+Template,Шаблон
+Project type,Тип проекта
+Default for this scope,По умолчанию для этой области
+Task field mappings,Сопоставления полей задач
+Allow deletion of unstarted standalone tasks,Разрешить удалять отдельные задачи до начала работ
+The managed plan template requires a true or false deletion setting.,Для управляемого плана задайте логическое значение разрешения на удаление.
+Deletion allowed,Удаление разрешено
+Deletion blocked,Удаление запрещено
+Logical key,Логический ключ
+Dinext field,Поле Dinext
+Project column,Колонка Project
+Direction,Направление
+Catalog alias,Ключ справочника
+Save draft,Сохранить черновик
+Profile preview,Проверка профиля
+Entire site,Весь сайт
+Default profile for {0},Профиль по умолчанию · {0}
+Visible tasks in sample {0},Доступных задач в образце · {0}
+Field mappings are unchanged.,Сопоставления полей совпадают.
+Restore version {0},Восстановить версию {0}
+Publish,Опубликовать
+Profile JSON,JSON профиля
+Enter valid profile JSON.,Введите корректный JSON профиля.
+Use the MS Project Profiles page to change profiles.,Изменяйте профили на странице «Профили MS Project».
+MS Project profiles and their history are retained.,Профили MS Project и их история сохраняются.
+Allowed values,Допустимые значения
+Block,Блокировать
+Catalog bindings,Привязки справочников
+Catalog bindings and rules,Справочники и правила
+Catalog codes must identify a single record.,Каждый код справочника должен определять одну запись.
+DocType and code field,DocType и поле кода
+Each rule ID must be unique.,У каждого правила должен быть свой идентификатор.
+"Enter a rule ID, logical field, operator, and severity.","Укажите идентификатор правила, логическое поле, оператор и режим."
+Enter the supported parameters for this rule.,"Укажите параметры, предусмотренные для этого правила."
+Enter unique catalog aliases in the form catalog.name.,Укажите уникальные ключи справочников в формате catalog.name.
+Numeric range,Числовой диапазон
+Numeric step,Числовой шаг
+Operator,Оператор
+Parameters JSON,Параметры JSON
+Profile rules,Правила профиля
+Required when,Обязательно при условии
+Requires an online check,Требуется проверка на сервере
+Rule ID,Идентификатор правила
+Select a logical key from the field mappings.,Выберите логический ключ из сопоставлений.
+Select a readable catalog and a unique code field.,Выберите доступный справочник и уникальное поле кода.
+Select the DocType linked by the Dinext field.,"Выберите DocType, указанный в поле Dinext."
+Severity,Режим проверки
+The catalog exceeds the supported snapshot size.,Справочник превышает допустимый размер снимка.
+The catalog has an invalid identifier or code.,В справочнике есть недопустимый идентификатор или код.
+The profile has too many rules.,Профиль содержит слишком много правил.
+The rule operator or version is unsupported.,Оператор или версия правила недоступны.
+The rule parameter and its mapped field must have matching types.,Тип параметра правила должен совпадать с типом поля.
+Warning,Предупреждать
+The catalog has no matching code.,Справочник не содержит соответствующий код.
+The rule requires a value.,Для этого правила требуется значение.
+The sample project fields are unavailable.,Поля проекта-образца недоступны.
+Value does not match the configured step.,Значение не соответствует заданному шагу.
+Value is outside the allowed list.,Значение отсутствует в списке допустимых.
+Value is outside the configured range.,Значение выходит за пределы заданного диапазона.
+Values needed to evaluate the rule are unavailable.,Данные для проверки правила недоступны.
+Tasks {0},Задач · {0}
+A project with that name already exists.,Проект с таким названием уже существует.
+An import is still in progress. Try the confirmation again.,Импорт ещё выполняется. Повторите подтверждение.
+Assignment,Назначение
+Assignments,Назначения
+Blocked,Импорт заблокирован
+Calendar,Календарь
+Calendars,Календари
+Checking the import…,Проверяем данные импорта…
+Choose the MPP and its JSON report from the Windows diagnostic tool.,Выберите MPP и его отчёт JSON из диагностического инструмента Windows.
+Confirm that the additional baseline will stay in the source MPP.,Подтвердите хранение дополнительного базового плана в исходном MPP.
+Confirm the compatibility check in Microsoft Project.,Подтвердите проверку совместимости в Microsoft Project.
+Create draft from MPP,Создать черновик из MPP
+Creating the draft…,Создаём черновик…
+Dependencies,Связи
+Dependency,Связь
+Difference in minutes,Разница в минутах
+Enter the project name and company on the Project form first.,Сначала укажите название и компанию в карточке проекта.
+Expected value,Ожидаемое значение
+External resource,Внешний ресурс
+Field,Поле
+Finish,Окончание
+I checked compatibility in Microsoft Project,Я проверил совместимость в Microsoft Project
+Import failed ({0}).,Импорт завершился ошибкой ({0}).
+Import from MPP,Импорт из MPP
+Import preview,Предпросмотр импорта
+Import profile ID,ID профиля импорта
+"Import profile {0}, version {1}","Профиль импорта {0}, версия {1}"
+Keep additional baselines only in the source MPP,Оставить дополнительные базовые планы только в исходном MPP
+Leave blank to use the default import profile.,"Оставьте поле пустым, чтобы применить профиль импорта по умолчанию."
+MPP draft created.,Черновик из MPP создан.
+Microsoft Project could not read the damaged MPP.,Microsoft Project не прочитал повреждённый MPP.
+Milestones,Вехи
+Minute dependencies are stored in the imported revision.,Связи с минутной точностью сохранены в редакции графика.
+Object,Объект
+Preview import,Предпросмотр импорта
+Project,Проект
+Project recalculation changed the saved value.,При пересчёте в Project сохранённое значение изменилось.
+Reason,Причина
+Recalculated in Project,После пересчёта в Project
+Resolve the blocking issues before creating a draft.,Устраните причины блокировки перед созданием черновика.
+Resource,Ресурс
+Resource assignments are stored in the imported revision.,Назначения ресурсов сохранены в редакции графика.
+Resource mapping,Сопоставление ресурсов
+Resources,Ресурсы
+Result,Результат
+Review the result and confirm to create the draft.,Проверьте результат и подтвердите создание черновика.
+Save the Project form before importing its schedule.,Сохраните карточку проекта перед импортом графика.
+Saved in MPP,Сохранено в MPP
+Schedule,График
+Select a published import profile for this project.,Укажите опубликованный профиль импорта для этого проекта.
+Select a valid Windows diagnostic report for the MPP.,Выберите корректный отчёт диагностики MPP в Windows.
+"Select a worker or external resource for each named MPP resource, then preview again.",Сопоставьте каждый именованный ресурс с работником или отметьте его как внешний. Затем повторите предпросмотр.
+Select both the MPP file and its diagnostic report.,Выберите MPP и его диагностический отчёт.
+Source MPP file,Исходный файл MPP
+Source file,Исходный файл
+Source value,Исходное значение
+Start,Начало
+Summary tasks,Сводные задачи
+Task,Задача
+Tasks,Задачи
+The additional baseline will stay in the source MPP.,Дополнительный базовый план будет доступен в исходном MPP.
+The diagnostic report belongs to a different MPP file.,Диагностический отчёт относится к другому файлу MPP.
+"The draft uses the name, company, type and payment scheme from this Project form.","Для черновика используются название, компания, тип и схема оплаты из карточки проекта."
+The minute schedule is stored in the revision. Dinext recalculation is unverified.,График с точностью до минут сохранится в редакции. Пересчёт в Dinext ещё требует проверки.
+The project already has an initial MPP import.,Первичный импорт MPP в этот проект уже выполнен.
+The project or import profile changed. Preview the import again.,Проект или профиль импорта изменился. Повторите предпросмотр.
+The selected worker is unavailable.,Выбранный работник недоступен.
+The server response was lost. Try again.,Ответ сервера не получен. Повторите действие.
+The source MPP is password protected.,Исходный MPP защищён паролем.
+The source file is outside the supported MPP format.,Формат исходного файла MPP не поддерживается.
+The target project already has tasks.,В выбранном проекте уже есть задачи.
+The target project is outside its initial draft state.,Выбранный проект уже вышел из состояния черновика.
+The task falls outside the summary dates allowed by Dinext.,Даты задачи выходят за допустимые в Dinext границы сводной работы.
+The Dinext summary ends on the latest child finish date. The minute revision keeps the original finish.,В Dinext сводная заканчивается в день финиша последней дочерней работы. В минутной редакции исходный финиш сохраняется.
+Use the latest child finish for the Dinext summary date,Использовать финиш последней дочерней работы как дату сводной в Dinext
+Windows diagnostic report,Отчёт диагностики Windows
+Worker,Работник
+You do not have permission to import this schedule.,У вас нет права на импорт этого графика.
+{0} · UID {1},{0} · UID {1}
+Target project,Целевой проект
+Target project {0},Целевой проект {0}
+Company,Компания
+Payment scheme,Схема оплаты
+Tasks in the MPP,Задачи в исходном MPP
+Summary task,Сводная задача
+Milestone,Веха
+UID,UID
+WBS,ИСР
+Name,Название
+Kind,Вид
+Saved start,Исходное начало
+Saved finish,Исходное окончание
+Recalculated start,Пересчитанное начало
+Recalculated finish,Пересчитанное окончание
+Profile fields,Поля профиля
+The MPP and its report exceed the site's upload limit.,Размер MPP и отчёта превышает ограничение загрузки на сайте.
+Could not read the selected MPP file.,Не удалось прочитать выбранный файл MPP.
+Choose a file with the .mpp extension.,Выберите файл с расширением .mpp.
+Task relations are unavailable in the target project.,В целевом проекте недоступны связи задач.
+This MPP format is unsupported.,Этот формат MPP не поддерживается.
+Microsoft Project could not open the MPP.,Microsoft Project не открыл файл MPP.
+Microsoft Project did not produce a complete diagnostic report.,Microsoft Project не сформировал полный диагностический отчёт.
+"Summary task {0}, saved finish {1}","Сводная задача {0}, исходное окончание {1}"
+Diagnostic {0},Код проверки {0}
+Close,Закрыть
+Baseline and actual progress,Базовый план и фактический ход
+Baseline start,Базовое начало
+Baseline finish,Базовое окончание
+Baseline work (minutes),Базовые трудозатраты в минутах
+Actual start,Фактическое начало
+Actual finish,Фактическое окончание
+Work (minutes),Трудозатраты в минутах
+Actual work (minutes),Фактические трудозатраты в минутах
+Duration complete (%),"Готовность по длительности, %"
+Work complete (%),"Готовность по трудозатратам, %"
+Not captured,Нет в отчёте
+Project recalculation changed the saved actual dates.,При пересчёте в Project сохранённые фактические даты изменились.
+Project recalculation changed the saved progress.,При пересчёте в Project сохранённый ход работ изменился.
+Microsoft Project could not validate the text in this manually scheduled field.,Microsoft Project не смог проверить текст в этом поле задачи с ручным планированием.
+Duration (minutes),Длительность (минуты)
+Actual dates,Фактические даты

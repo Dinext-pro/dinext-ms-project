@@ -1,0 +1,320 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Net.Http;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Dinext.Project.Protocol;
+using Dinext.Project.Sync;
+
+namespace Dinext.Project.AddIn
+{
+    internal sealed class ProjectJournalWindow : Form
+    {
+        private readonly ProjectJournalHost host;
+        private readonly ComboBox tasks = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        private readonly TextBox title = new TextBox { Dock = DockStyle.Fill, MaxLength = 280 };
+        private readonly Label taskTypeLabel = new Label { Text = "Тип задачи", AutoSize = true, Visible = false };
+        private readonly ComboBox taskType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Visible = false };
+        private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(600, 0) };
+        private readonly Label queue = new Label { AutoSize = true };
+        private readonly Button rename;
+        private readonly Button renameRange;
+        private readonly Button save;
+        private readonly Button publish;
+        private readonly Button resolve;
+        private readonly Button undo;
+        private readonly Button redo;
+
+        public ProjectJournalWindow(ProjectJournalHost host)
+        {
+            this.host = host;
+            Text = "Журнал правок Dinext";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(640, 433);
+            MinimumSize = new Size(600, 405);
+            ShowInTaskbar = false;
+
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16) };
+            Controls.Add(layout);
+            var access = Buttons();
+            var online = Button("Получить снимок", () => Open(offline: false));
+            var offline = Button("Открыть без сети", () => Open(offline: true));
+            access.Controls.AddRange(new Control[] { online, offline });
+            layout.Controls.Add(access);
+            layout.Controls.Add(status);
+            layout.Controls.Add(queue);
+            layout.Controls.Add(new Label { Text = "Задача Project", AutoSize = true });
+            layout.Controls.Add(tasks);
+            layout.Controls.Add(new Label { Text = "Название", AutoSize = true });
+            layout.Controls.Add(title);
+            layout.Controls.Add(taskTypeLabel);
+            layout.Controls.Add(taskType);
+            tasks.SelectedIndexChanged += (sender, args) => Run(() =>
+            {
+                taskType.Items.Clear();
+                taskType.Visible = taskTypeLabel.Visible = false;
+                if (tasks.SelectedItem is KeyValuePair<int, string> chosen)
+                {
+                    title.Text = chosen.Value;
+                    var options = host.EditableTaskTypes(chosen.Key);
+                    if (options.Count == 0)
+                        return;
+                    var selected = host.CurrentTaskType(chosen.Key);
+                    taskType.DisplayMember = nameof(CatalogEntry.Code);
+                    taskType.Items.Add(new CatalogEntry { Id = "", Code = "Без типа" });
+                    taskType.Items.AddRange(options.Cast<object>().ToArray());
+                    taskType.SelectedIndex = selected == null ? 0 : Array.FindIndex(options.ToArray(), entry => entry.Id == selected) + 1;
+                    taskType.Visible = taskTypeLabel.Visible = true;
+                }
+            });
+
+            var commands = Buttons();
+            rename = Button("Применить правки", () =>
+            {
+                if (!(tasks.SelectedItem is KeyValuePair<int, string> chosen))
+                    throw new InvalidOperationException("Выберите задачу.");
+                var proposedType = taskType.SelectedItem is CatalogEntry entry && entry.Id.Length > 0 ? entry.Id : null;
+                if (taskType.Items.Count != 0 && proposedType != host.CurrentTaskType(chosen.Key))
+                    host.SetTaskType(chosen.Key, proposedType, title.Text);
+                else
+                    host.Rename(chosen.Key, title.Text);
+                status.Text = "Правка применена. Сохраните MPP через журнал.";
+                LoadTasks(chosen.Key);
+            });
+            renameRange = Button("Вставить правки", RenameRange);
+            save = Button("Сохранить MPP", () =>
+            {
+                host.Save();
+                status.Text = "MPP сохранён. Правки готовы к отправке.";
+            });
+            publish = Button("Отправить в Dinext", Publish);
+            resolve = Button("Разрешить конфликт", Resolve);
+            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve });
+            layout.Controls.Add(commands);
+
+            var history = Buttons();
+            undo = Button("Отменить сохранённую правку", () => ApplyHistory(redo: false));
+            redo = Button("Повторить отменённую правку", () => ApplyHistory(redo: true));
+            history.Controls.AddRange(new Control[] { undo, redo });
+            layout.Controls.Add(history);
+            Shown += (sender, args) => Run(() =>
+            {
+                if (!host.CanEdit)
+                    Open(offline: true);
+                else
+                {
+                    status.Text = host.Offline ? "Работа без сети." : "Журнал открыт.";
+                    LoadTasks();
+                }
+            });
+        }
+
+        private void Open(bool offline)
+        {
+            var ready = host.Open(offline);
+            status.Text = ready
+                ? (offline ? "Работа без сети по сохранённому снимку." : "Снимок Dinext получен.")
+                : host.OfflineFailure switch
+                {
+                    "snapshot_expired" => "Срок действия сохранённого снимка истёк. Получите снимок Dinext для правок.",
+                    "offline_boot_unverified" => "После перезапуска Windows время снимка требует сверки с Dinext.",
+                    "snapshot_invalidated" => "Снимок отозван. Получите снимок Dinext для правок.",
+                    _ => "Нет действующего сохранённого снимка. Получите снимок Dinext для правок.",
+                };
+            if (ready)
+                LoadTasks();
+        }
+
+        private void LoadTasks(int? selected = null)
+        {
+            var values = host.Tasks();
+            tasks.Items.Clear();
+            tasks.DisplayMember = "Value";
+            tasks.Items.AddRange(values.Cast<object>().ToArray());
+            var index = selected.HasValue ? values.ToList().FindIndex(pair => pair.Key == selected.Value) : 0;
+            if (values.Count != 0)
+                tasks.SelectedIndex = index < 0 ? 0 : index;
+        }
+
+        private void RenameRange()
+        {
+            using var dialog = new ProjectJournalTitleRangeWindow(host);
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+            LoadTasks();
+            status.Text = dialog.ChangedTasks == 0
+                ? "В MPP уже указаны эти значения."
+                : $"Изменено задач — {dialog.ChangedTasks}. Сохраните MPP через журнал.";
+        }
+
+        private void Publish()
+        {
+            var batch = host.Batch ?? host.Freeze();
+            var outcome = batch.State == BatchState.Pending ? host.Deliver().Status : (ManagedTitleDeliveryStatus?)null;
+            batch = host.Batch;
+            if (batch?.State == BatchState.ReceiptStored)
+            {
+                host.Confirm();
+                status.Text = "Dinext подтвердил пакет. Правки сверены с MPP.";
+            }
+            else if (batch?.State == BatchState.Conflict)
+                status.Text = $"Dinext отклонил пакет. Причина — {batch.ConflictCode}.";
+            else
+            {
+                status.Text = outcome switch
+                {
+                    ManagedTitleDeliveryStatus.AuthenticationRequired => "Обновите ключ в окне «Привязать MPP».",
+                    ManagedTitleDeliveryStatus.AccessDenied => "Dinext отклонил доступ. Пакет сохранён в журнале.",
+                    _ => "Связь с Dinext пока недоступна. Пакет сохранён в журнале.",
+                };
+            }
+        }
+
+        private void Resolve()
+        {
+            var conflict = host.PreviewConflict();
+            using var dialog = new ProjectJournalConflictWindow(conflict, conflict.TaskTypeOptions);
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+            var replacement = host.ResolveConflict(conflict, dialog.Choices());
+            LoadTasks();
+            status.Text = replacement == null
+                ? "Версия Dinext сохранена в MPP."
+                : "Решение сохранено в MPP. Новый пакет готов к отправке.";
+        }
+
+        private void Run(Action action)
+        {
+            try
+            {
+                UseWaitCursor = true;
+                action();
+            }
+            catch (Exception error)
+            {
+                status.Text = Explain(error);
+            }
+            finally
+            {
+                UseWaitCursor = false;
+                var available = host.CanEdit;
+                tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
+                taskType.Enabled = available;
+                var batch = host.Batch;
+                publish.Enabled = available && batch?.State != BatchState.Conflict;
+                resolve.Enabled = available && batch?.State == BatchState.Conflict;
+                var history = host.SavedHistory;
+                undo.Enabled = history == SavedTitleHistoryAction.Undo;
+                redo.Enabled = history == SavedTitleHistoryAction.Redo;
+                var edits = host.Edits;
+                queue.Text = $"Сохранено для отправки — {edits.Count(edit => edit.State == EditState.Saved || edit.State == EditState.Queued)}. " +
+                    $"Требуют сохранения — {edits.Count(edit => edit.State == EditState.Prepared || edit.State == EditState.Applied)}.";
+            }
+        }
+
+        private void ApplyHistory(bool redo)
+        {
+            var selected = tasks.SelectedItem is KeyValuePair<int, string> chosen ? (int?)chosen.Key : null;
+            if (redo)
+                host.RedoSavedTitles();
+            else
+                host.UndoSavedTitles();
+            status.Text = redo ? "Правка повторена и сохранена в MPP." : "Правка отменена и сохранена в MPP.";
+            LoadTasks(selected);
+        }
+
+        internal static string Explain(Exception error)
+        {
+            var message = error switch
+            {
+                JournalException journal when journal.Code == "snapshot_expired" => "Срок действия снимка истёк. Получите новый снимок Dinext.",
+                JournalException journal when journal.Code == "snapshot_invalidated" => "Снимок отозван. Получите новый снимок Dinext.",
+                JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права на эту правку задачи.",
+                JournalException journal when journal.Code == "invalid_title" => "Введите название задачи длиной до 140 символов в одной строке.",
+                JournalException journal when journal.Code == "value_not_allowed" => "Значение запрещено правилами Dinext.",
+                JournalException journal when journal.Code == "type_id_invalid" => "Выберите тип задачи из справочника Dinext.",
+                JournalException journal when journal.Code == "duplicate_title_task" => "UID задачи повторяется.",
+                JournalException journal when journal.Code == "batch_too_large" => "В одном пакете может быть до 100 строк.",
+                JournalException journal when journal.Code == "title_undo_unavailable" => "В журнале нет сохранённой правки для отмены.",
+                JournalException journal when journal.Code == "title_redo_unavailable" => "В журнале нет отменённой правки для повтора.",
+                JournalException journal when journal.Code == "task_deletion_edits_pending" =>
+                    "Завершите обмен сохранёнными правками перед удалением задачи.",
+                MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
+                MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
+                MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
+                MppTaskTypeCatalogChangedException _ => "Сопоставление типа задачи или код справочника изменились. Требуется сверка привязки MPP.",
+                ExchangeException exchange when exchange.Code == "task_deletion_disabled" =>
+                    "Опубликованный профиль Dinext запрещает удаление задач.",
+                ExchangeException exchange when exchange.Code == "task_deletion_protected" || exchange.Code == "task_not_deletable" =>
+                    "Dinext защищает эту задачу от удаления. Проверьте права, состояние задачи и связанные записи.",
+                ExchangeException exchange when exchange.Code == "plan_identity_mismatch" =>
+                    "Вход выполнен с другим пользователем или на другом сайте Dinext.",
+                ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
+                HttpRequestException _ => "Связь с Dinext недоступна.",
+                TaskCanceledException _ => "Dinext не ответил вовремя.",
+                _ => error.Message,
+            };
+            return error is JournalException rejected && rejected.Row is int row ? $"Строка {row}. {message}" : message;
+        }
+
+        private Button Button(string label, Action action)
+        {
+            var button = new Button { Text = label, AutoSize = true };
+            button.Click += (sender, args) => Run(action);
+            return button;
+        }
+
+        private static FlowLayoutPanel Buttons() =>
+            new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+    }
+
+    internal sealed class ProjectJournalSetup : Form
+    {
+        private readonly TextBox site = new TextBox();
+        private readonly TextBox projectId = new TextBox();
+        private readonly TextBox profileId = new TextBox();
+        private readonly TextBox mapping = new TextBox { Multiline = true, Height = 100, ScrollBars = ScrollBars.Vertical };
+        private readonly TextBox token = new TextBox { UseSystemPasswordChar = true };
+        public string SiteAddress => site.Text.Trim();
+        public string ProjectId => projectId.Text.Trim();
+        public string ProfileId => string.IsNullOrWhiteSpace(profileId.Text) ? null : profileId.Text.Trim();
+        public string Mapping => mapping.Text;
+        public string Token => token.Text.Trim();
+
+        public ProjectJournalSetup(ProjectJournalConnection previous)
+        {
+            Text = previous == null ? "Привязать MPP к Dinext" : "Обновить API-ключ Dinext";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(515, previous == null ? 370 : 155);
+            ShowInTaskbar = false;
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(14) };
+            Controls.Add(layout);
+            if (previous == null)
+            {
+                Add(layout, "Адрес сайта Dinext", site);
+                Add(layout, "ID проекта Dinext", projectId);
+                Add(layout, "ID профиля. Оставьте пустым для профиля по умолчанию", profileId);
+                Add(layout, "Соответствия задач. По одному UID=ID задачи Dinext в строке", mapping);
+            }
+            else
+                layout.Controls.Add(new Label { Text = $"Пользователь {previous.UserId}", AutoSize = true });
+            Add(layout, "Ключ и секрет API через двоеточие", token);
+            var commands = new FlowLayoutPanel { AutoSize = true };
+            var apply = new Button { Text = previous == null ? "Привязать" : "Обновить", DialogResult = DialogResult.OK, AutoSize = true };
+            var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, AutoSize = true };
+            commands.Controls.AddRange(new Control[] { apply, cancel });
+            layout.Controls.Add(commands);
+            AcceptButton = apply;
+            CancelButton = cancel;
+        }
+
+        private static void Add(TableLayoutPanel layout, string label, TextBox input)
+        {
+            layout.Controls.Add(new Label { Text = label, AutoSize = true });
+            input.Dock = DockStyle.Top;
+            layout.Controls.Add(input);
+        }
+    }
+}

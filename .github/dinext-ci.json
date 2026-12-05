@@ -1,0 +1,8 @@
+{
+  "app": "dinext_msproject",
+  "package_dir": "dinext_msproject",
+  "mode": "frappe-app",
+  "gitflow": true,
+  "frontend_tests": false,
+  "skip_test_records": true
+}

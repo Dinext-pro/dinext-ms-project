@@ -1,0 +1,200 @@
+"""Project representable dates and hierarchy through Task and retain the source schedule."""
+
+import hmac
+import json
+from collections import defaultdict
+from contextlib import nullcontext
+from hashlib import sha256
+from uuid import uuid4
+
+import frappe
+from frappe.model import get_permitted_fields
+from frappe.utils import cint, flt, getdate
+
+from dinext_msproject import mpp_import
+from dinext_msproject.exchange import ExchangeError, _digest, _uuid
+from dinext_msproject.frappe_store import FrappeExchangeStore
+
+SCHEDULE_REVISION = "MS Project Schedule Revision"
+RELATION_TYPES = {0: "FF", 1: "FS", 2: "SF", 3: "SS"}
+TASK_FIELDS = ("subject", "status", "parent_task", "is_group", "is_milestone", "exp_start_date", "exp_end_date")
+_TASK_SCHEDULE_FIELDS = ("expected_time", "actual_time", "act_start_date", "act_end_date", "progress", "type")
+_RELATION_FIELDS = ("predecessor", "type", "buffer_days", "is_active")
+
+
+def worker_access(worker_id: str) -> bool:
+    if not frappe.db.exists("DocType", "Worker"):
+        return False
+    try:
+        return frappe.get_doc("Worker", worker_id).has_permission("read")
+    except frappe.DoesNotExistError:
+        frappe.clear_last_message()
+        return False
+
+
+def _day(value) -> str | None:
+    return getdate(value).isoformat() if value else None
+
+
+def _task_row(task) -> dict:
+    return {"subject": task.subject, "start": _day(task.exp_start_date), "finish": _day(task.exp_end_date),
+            "isGroup": bool(cint(task.is_group)), "isMilestone": bool(cint(task.is_milestone)),
+            "parentTaskId": task.parent_task or None, "status": task.status}
+
+
+def _relation_rows(task, fields: list[str]) -> list[dict]:
+    return [{"field": name, "predecessor": row.predecessor, "type": row.type, "bufferDays": cint(row.buffer_days),
+             "active": bool(cint(row.is_active))} for name in fields for row in task.get(name) or []]
+
+
+def _relation_fields() -> list[str]:
+    return sorted(field.fieldname for field in frappe.get_meta("Task").get_table_fields() if field.options == "Task Relation")
+
+
+def table_access(field, permission_type: str, child_fields: tuple[str, ...]) -> bool:
+    if not field:
+        return False
+    child = frappe.get_meta(field.options)
+    available = [field, *(child.get_field(name) for name in child_fields)]
+    levels = set(frappe.get_meta("Task").get_permlevel_access(permission_type=permission_type))
+    return all(df and (not df.permlevel or df.permlevel in levels or frappe.session.user == "Administrator") for df in available)
+
+
+def _check_scope(store: FrappeExchangeStore, project, task_ids: dict[str, str], *, lock: bool,
+                 require_task_export: bool = False, frozen_export: bool = False) -> dict:
+    relation_fields = _relation_fields()
+    readable = set(get_permitted_fields("Task", permission_type="read"))
+    meta = frappe.get_meta("Task")
+    fields = {*TASK_FIELDS, *_TASK_SCHEDULE_FIELDS}
+    if not fields <= readable:
+        raise ExchangeError("schedule_scope_incomplete", 403)
+    visible = {row.task_id for row in store.visible_tasks(project.name)}
+    expected = set(task_ids.values())
+    if not expected <= visible or (not frozen_export and expected != visible):
+        raise ExchangeError("schedule_scope_incomplete", 403)
+    if not table_access(meta.get_field("depends_on"), "read", ("task",)) or any(
+        not table_access(meta.get_field(field), "read", _RELATION_FIELDS) for field in relation_fields
+    ):
+        raise ExchangeError("schedule_scope_incomplete", 403)
+    rows = {}
+    for uid, task_id in sorted(task_ids.items(), key=lambda item: item[1]):
+        try:
+            task = frappe.get_doc("Task", task_id, for_update=lock)
+        except frappe.DoesNotExistError as error:
+            frappe.clear_last_message()
+            raise ExchangeError("schedule_scope_incomplete", 403) from error
+        if task.project != project.name or not task.has_permission("read"):
+            raise ExchangeError("schedule_scope_incomplete", 403)
+        if require_task_export and not task.has_permission("export"):
+            raise ExchangeError("export_scope_incomplete", 403)
+        if not frozen_export:
+            rows[uid] = {"taskId": task_id, **_task_row(task), "dependsOn": [row.task for row in task.depends_on],
+                         "relations": _relation_rows(task, relation_fields),
+                         "planning": {"expected_time": flt(task.expected_time), "actual_time": flt(task.actual_time),
+                                      "act_start_date": _day(task.act_start_date), "act_end_date": _day(task.act_end_date),
+                                      "progress": flt(task.progress), "type": task.type}}
+    assignment = "Project Workload Assignment"
+    if not frozen_export and frappe.db.exists("DocType", assignment) and frappe.db.exists(
+        assignment, {"task": ["in", list(task_ids.values())]},
+    ):
+        raise ExchangeError("schedule_projection_changed", 409)
+    return {"projectModified": str(project.modified), "tasks": rows}
+
+
+def insert_projected_tasks(project_id: str, tasks: dict[int, dict], links: list[dict], relation: dict | None) -> dict[str, str]:
+    ids = {}
+    expected_rows = {}
+    for uid, row in tasks.items():
+        parent = ids.get(str(row["parentUid"]))
+        task = frappe.get_doc({"doctype": "Task", "project": project_id, "status": "Open", "subject": row["subject"],
+                               "exp_start_date": row["start"], "exp_end_date": row["finish"], "parent_task": parent,
+                               "is_group": int(row["isGroup"]), "is_milestone": int(row["isMilestone"])}).insert()
+        ids[str(uid)] = task.name
+        expected_rows[task.name] = {"subject": row["subject"], "start": row["start"], "finish": row["finish"],
+                                    "isGroup": row["isGroup"], "isMilestone": row["isMilestone"],
+                                    "parentTaskId": parent, "status": "Open"}
+    linked = defaultdict(list)
+    if relation:
+        for link in links:
+            predecessor = ids[str(link["fromUniqueId"])]
+            successor = ids[str(link["toUniqueId"])]
+            kind = relation["types"][RELATION_TYPES[link["type"]]]
+            linked[successor].append({"field": relation["field"], "predecessor": predecessor, "type": kind,
+                                      "bufferDays": 0, "active": True})
+        for task_id, entries in linked.items():
+            task = frappe.get_doc("Task", task_id, for_update=True)
+            for row in entries:
+                task.append(row["field"], {"predecessor": row["predecessor"], "type": row["type"], "buffer_days": 0,
+                                           "is_active": 1, "project": project_id})
+            task.save()
+    fields = _relation_fields()
+    for task_id, expected in expected_rows.items():
+        task = frappe.get_doc("Task", task_id, for_update=True)
+        if not task.has_permission("read"):
+            raise ExchangeError("task_not_readable", 403)
+        if (task.project != project_id or task.docstatus != 0 or _task_row(task) != expected
+                or _relation_rows(task, fields) != linked[task_id]):
+            raise ExchangeError("native_task_changed", 422)
+    return ids
+
+
+def save_revision(project_id: str, source_file: str, extraction: dict, profile: dict, worker_bindings: dict,
+                  task_ids: dict[str, str], *, accept_manual_summary_projection: bool = False) -> dict:
+    store = FrappeExchangeStore()
+    project = store.read_project(project_id)
+    revision_id = str(uuid4())
+    schedule = mpp_import.revision_snapshot(extraction, profile, worker_bindings, task_ids,
+                                            accept_manual_summary_projection=accept_manual_summary_projection)
+    with store.write_scope(project_id):
+        source_revision = store.revision(project_id)
+        native = _check_scope(store, project, task_ids, lock=True)
+    schedule.update({"projectId": project_id, "revisionId": revision_id, "sourceRevision": source_revision,
+                     "nativeProjection": native})
+    digest = _digest(schedule)
+    frappe.get_doc({"doctype": SCHEDULE_REVISION, "revision_id": revision_id, "project": project_id,
+                    "source_file": source_file, "source_revision": source_revision, "schedule_hash": digest,
+                    "native_fingerprint": _digest(native), "schedule_json": json.dumps(schedule, ensure_ascii=False),
+                    }).insert(ignore_permissions=True)
+    return {"scheduleRevisionId": revision_id, "sourceRevision": source_revision, "scheduleHash": digest}
+
+
+def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, require_task_export: bool = False,
+                      frozen_export: bool = False) -> dict:
+    """Read one frozen schedule, with current permissions for all records in that schedule."""
+    store = FrappeExchangeStore()
+    project = store.read_project(project_id)
+    record = frappe.db.get_value(SCHEDULE_REVISION, {"name": _uuid(revision_id), "project": project.name},
+                                 ["source_file", "source_revision", "schedule_hash", "native_fingerprint", "schedule_json"],
+                                 as_dict=True, for_update=lock and not frozen_export)
+    if not record:
+        raise ExchangeError("schedule_revision_not_found", 404)
+    try:
+        schedule = json.loads(record.schedule_json)
+        if (not hmac.compare_digest(_digest(schedule), record.schedule_hash) or schedule["schemaVersion"] != 1
+                or schedule["revisionId"] != revision_id or schedule["projectId"] != project.name
+                or schedule["sourceRevision"] != record.source_revision
+                or _digest(schedule["nativeProjection"]) != record.native_fingerprint):
+            raise ExchangeError("schedule_revision_corrupt", 409)
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
+        raise ExchangeError("schedule_revision_corrupt", 409) from error
+    with store.write_scope(project_id) if lock else nullcontext():
+        if not frozen_export and store.revision(project_id) != record.source_revision:
+            raise ExchangeError("schedule_projection_changed", 409)
+        native = _check_scope(store, project, schedule["taskIds"], lock=lock, require_task_export=require_task_export,
+                              frozen_export=frozen_export)
+        if not frozen_export and _digest(native) != record.native_fingerprint:
+            raise ExchangeError("schedule_projection_changed", 409)
+    try:
+        source = frappe.get_doc("File", record.source_file, for_update=lock)
+        if (not source.is_private or source.attached_to_doctype != "Project" or source.attached_to_name != project.name
+                or not source.has_permission("read")):
+            raise ExchangeError("schedule_source_forbidden", 403)
+        if sha256(source.get_content()).hexdigest() != schedule["sourceSha256"]:
+            raise ExchangeError("schedule_source_changed", 409)
+    except (frappe.DoesNotExistError, frappe.PermissionError, OSError) as error:
+        frappe.clear_last_message()
+        raise ExchangeError("schedule_source_forbidden", 403) from error
+    bindings = schedule.pop("workerBindings")
+    if any(binding["kind"] == "worker" and not worker_access(binding["workerId"]) for binding in bindings.values()):
+        raise ExchangeError("schedule_worker_forbidden", 403)
+    return {**schedule, "scheduleHash": record.schedule_hash}
