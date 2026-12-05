@@ -342,13 +342,38 @@ internal static class ProjectInputRoutes
                 var customRole = MSP.PjCustomField.pjCustomTaskText8;
                 if (!app.TableApply(roles) || !app.CustomFieldValueListAdd(customRole, allowedRole) ||
                     !app.CustomFieldValueListAdd(customRole, secondRole) ||
-                    !app.CustomFieldValueList(customRole, RestrictToList: true, AppendNew: false, PromptOnNew: false))
+                    !app.CustomFieldProperties(customRole, MSP.PjCustomFieldAttribute.pjFieldAttributeValueList,
+                        MSP.PjSummaryCalc.pjCalcNone, false, false) ||
+                    !app.CustomFieldValueList(customRole, ListDefault: false, RestrictToList: true, AppendNew: false, PromptOnNew: false))
                 {
                     throw new InvalidDataException("Project did not configure the synthetic role field and lookup.");
                 }
                 var roleField = app.FieldConstantToFieldName(MSP.PjField.pjTaskText8);
                 bool SelectRoleCell() => app.SelectTaskField(leaf.ID, roleField, false) &&
                     app.ActiveCell.Task.UniqueID == leaf.UniqueID && app.ActiveCell.FieldID == MSP.PjField.pjTaskText8;
+                var roleEditor = new ProjectRoleEditor(processId);
+                string[] RoleChoices() => Enumerable.Range(1, 3).Select(index => RoleLookupValue(app, index))
+                    .Where(value => !string.IsNullOrEmpty(value)).ToArray();
+                var expectedRoles = new[] { allowedRole, secondRole };
+                object RoleState() => new { leaf.Text8, Choices = RoleChoices() };
+                void CheckRole(string value)
+                {
+                    if (leaf.Text8 != value || !RoleChoices().SequenceEqual(expectedRoles))
+                        throw new InvalidDataException("The native role edit returned an unexpected task value or list.");
+                }
+                CheckRole(allowedRole);
+                if (!Observe("Text8 in-cell typing allowed", RoleState, () =>
+                    SelectRoleCell() && roleEditor.Type(secondRole), expectMutation: true))
+                    throw new InvalidDataException("Project did not commit the permitted typed role.");
+                CheckRole(secondRole);
+                if (!SelectRoleCell())
+                    throw new InvalidDataException("The synthetic lookup cell was not selected.");
+                Observe("Text8 in-cell typing outside the lookup", RoleState, () => roleEditor.Type(forbidden));
+                CheckRole(secondRole);
+                if (!Observe("Text8 native dropdown selection", RoleState, () =>
+                    SelectRoleCell() && roleEditor.ChooseFirst(), expectMutation: true))
+                    throw new InvalidDataException("Project did not commit the chosen role from the native list.");
+                CheckRole(allowedRole);
                 Observe("Text8 single-cell allowed paste", () => leaf.Text8, () =>
                     SelectRoleCell() && Paste(app, secondRole));
                 Observe("Text8 single-cell paste", () => leaf.Text8, () =>
@@ -536,7 +561,7 @@ internal static class ProjectInputRoutes
                     plan.Resources[1].Name = "DINEXT unauthorized resource";
                     return true;
                 });
-                Observe("CustomFieldValueListAdd", () => FirstLookupValue(app), () =>
+                Observe("CustomFieldValueListAdd", () => RoleLookupValue(app, 1), () =>
                     app.CustomFieldValueListAdd(MSP.PjCustomField.pjCustomTaskText8, forbidden, Index: 1));
                 break;
             case "U14":
@@ -657,12 +682,12 @@ internal static class ProjectInputRoutes
         .Select(task => new { task.UniqueID, task.Start, task.Finish, task.LevelingDelay }).ToArray();
     private static object Constraint(MSP.Task task) => new { task.ConstraintType, task.ConstraintDate };
 
-    private static object FirstLookupValue(MSP.Application app)
+    private static string RoleLookupValue(MSP.Application app, int index)
     {
         try
         {
             return app.CustomFieldValueListGetItem(MSP.PjCustomField.pjCustomTaskText8,
-                MSP.PjValueListItem.pjValueListValue, 1);
+                MSP.PjValueListItem.pjValueListValue, index);
         }
         catch (COMException)
         {
