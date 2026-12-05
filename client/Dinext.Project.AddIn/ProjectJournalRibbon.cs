@@ -32,6 +32,7 @@ namespace Dinext.Project.AddIn
                   <command idMso=""ResourcesShare"" onAction=""CheckCompositionCommand""/>
                   <command idMso=""ResourcePoolRefresh"" onAction=""CheckCompositionCommand""/>
                   <command idMso=""ResourcePoolUpdate"" onAction=""CheckCompositionCommand""/>
+                  <command idMso=""SortByDialog"" onAction=""CheckTaskSortCommand""/>
                   <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelNow"" onAction=""CheckLevelingCommand""/>
@@ -61,6 +62,9 @@ namespace Dinext.Project.AddIn
 
         public void CheckCompositionCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Подпроекты и общий пул ресурсов недоступны в связанном с Dinext MPP.");
+
+        public void CheckTaskSortCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Сортировка с перенумерацией задач недоступна в связанном с Dinext MPP.");
 
         public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Выравнивание ресурсов для связанного с Dinext MPP недоступно.");
