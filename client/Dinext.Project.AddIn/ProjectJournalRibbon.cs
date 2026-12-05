@@ -16,13 +16,18 @@ namespace Dinext.Project.AddIn
         private readonly Dictionary<string, ProjectJournalHost> open = new Dictionary<string, ProjectJournalHost>(StringComparer.OrdinalIgnoreCase);
         private ProjectEventTrace guard;
         private Timer cleanup;
+        private Timer historyAfterClose;
+        private MSP._EProjectApp2_Event projectEvents;
+        private Office.IRibbonUI ribbon;
         private MSP.Application Application => getApplication();
 
         internal ProjectJournalRibbon(Func<MSP.Application> getApplication) => this.getApplication = getApplication;
 
         public string GetCustomUI(string ribbonId) =>
-            @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
+            @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"" onLoad=""LoadRibbon"">
                 <commands>
+                  <command idMso=""Undo"" getEnabled=""CanUseNativeHistory""/>
+                  <command idMso=""Redo"" getEnabled=""CanUseNativeHistory""/>
                   <command idMso=""TaskSplit"" onAction=""CheckSplitCommand""/>
                   <command idMso=""BaselineSave"" onAction=""CheckBaselineCommand""/>
                   <command idMso=""BaselineClear"" onAction=""CheckBaselineCommand""/>
@@ -53,6 +58,15 @@ namespace Dinext.Project.AddIn
                 </tab></tabs></ribbon>
               </customUI>";
 
+        public void LoadRibbon(Office.IRibbonUI ribbon) => this.ribbon = ribbon;
+
+        public bool CanUseNativeHistory(Office.IRibbonControl control)
+        {
+            // Project's native history can apply to a plan other than the active one.
+            try { return !HasLinkedPlan(Application); }
+            catch (COMException) { return false; }
+        }
+
         public void CheckSplitCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Разделение задачи в связанном с Dinext MPP недоступно.");
 
@@ -66,7 +80,7 @@ namespace Dinext.Project.AddIn
         {
             var application = Application;
             // Organizer can select any open plan, including one that is not active.
-            cancelDefault = application.Projects.Cast<MSP.Project>().Any(IsLinked);
+            cancelDefault = HasLinkedPlan(application);
             if (cancelDefault)
                 application.StatusBar = "Чтобы открыть Организатор, закройте связанные с Dinext планы.";
         }
@@ -95,9 +109,45 @@ namespace Dinext.Project.AddIn
         {
             if (guard != null)
                 return;
-            guard = new ProjectEventTrace(Application, IsLinked, Cancel);
+            var application = Application;
+            guard = new ProjectEventTrace(application, IsLinked, Cancel);
             cleanup = new Timer { Interval = 1000 };
             cleanup.Tick += RemoveClosed;
+            historyAfterClose = new Timer { Interval = 100 };
+            historyAfterClose.Tick += RefreshHistoryAfterClose;
+            projectEvents = application;
+            projectEvents.NewProject += RefreshHistoryForProject;
+            projectEvents.WindowActivate += RefreshHistoryForWindow;
+            projectEvents.ProjectBeforeClose2 += ScheduleHistoryRefresh;
+        }
+
+        private void RefreshHistoryForProject(MSP.Project project) => RefreshNativeHistory();
+
+        private void RefreshHistoryForWindow(MSP.Window window) => RefreshNativeHistory();
+
+        private void ScheduleHistoryRefresh(MSP.Project project, MSP.EventInfo info)
+        {
+            if (IsLinked(project))
+                historyAfterClose.Start();
+        }
+
+        private void RefreshHistoryAfterClose(object sender, EventArgs args)
+        {
+            historyAfterClose.Stop();
+            RefreshNativeHistory();
+        }
+
+        private void RefreshNativeHistory()
+        {
+            try
+            {
+                ribbon?.InvalidateControlMso("Undo");
+                ribbon?.InvalidateControlMso("Redo");
+            }
+            catch (COMException error)
+            {
+                System.Diagnostics.Trace.TraceWarning("Project did not refresh its Undo and Redo controls: {0}", error.ErrorCode);
+            }
         }
 
         public void LinkPlan(Office.IRibbonControl control) => Run(() =>
@@ -122,6 +172,7 @@ namespace Dinext.Project.AddIn
                 files.Save(previous, replace: true);
                 ReleaseHost(files.PlanPath);
             }
+            RefreshNativeHistory();
             GetHost(files).Open(offline: false);
             MessageBox.Show("Журнал привязан к этому MPP.", "Dinext", MessageBoxButtons.OK, MessageBoxIcon.Information);
         });
@@ -189,6 +240,16 @@ namespace Dinext.Project.AddIn
 
         internal void Stop()
         {
+            if (projectEvents != null)
+            {
+                projectEvents.NewProject -= RefreshHistoryForProject;
+                projectEvents.WindowActivate -= RefreshHistoryForWindow;
+                projectEvents.ProjectBeforeClose2 -= ScheduleHistoryRefresh;
+                projectEvents = null;
+            }
+            historyAfterClose?.Dispose();
+            historyAfterClose = null;
+            ribbon = null;
             cleanup?.Dispose();
             cleanup = null;
             foreach (var path in open.Keys.ToArray())
@@ -196,6 +257,8 @@ namespace Dinext.Project.AddIn
             guard?.Dispose();
             guard = null;
         }
+
+        private static bool HasLinkedPlan(MSP.Application application) => application.Projects.Cast<MSP.Project>().Any(IsLinked);
 
         private static bool IsLinked(MSP.Project project)
         {
