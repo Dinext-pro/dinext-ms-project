@@ -1,19 +1,20 @@
 """Use standard Project and Task records under the current Frappe session."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 
 import frappe
 from frappe.model import get_permitted_fields
 from frappe.model.document import Document
 
-from dinext_msproject.exchange import ExchangeError, Receipt, TaskRecord, TaskValue, _digest
+from dinext_msproject.exchange import ExchangeError, Receipt, TaskChanges, TaskRecord, _digest
 
 PLAN_BINDING = "MS Project Plan Binding"
 _RECEIPT = "MS Project Exchange Receipt"
 _OPERATION = "MS Project Exchange Operation"
 _TASK_LIMIT = 5000
+_NATIVE_TASK_FIELDS = {"title": "subject", "typeId": "type"}
 
 
 def find_plan_binding(project_id: str, *, for_update: bool = False) -> str | None:
@@ -65,6 +66,19 @@ class FrappeExchangeStore:
             raise ExchangeError("project_too_large", 422)
         return [TaskRecord(row.name, row.subject, str(row.modified)) for row in rows]
 
+    def visible_task_types(self, project_id: str, task_ids: Collection[str]) -> dict[str, str | None]:
+        if not task_ids or "type" not in get_permitted_fields("Task", permission_type="read"):
+            return {}
+        try:
+            rows = frappe.get_list(
+                "Task", filters={"project": project_id, "name": ("in", sorted(task_ids))},
+                fields=["name", "type"], order_by="name asc", page_length=_TASK_LIMIT,
+            )
+        except frappe.PermissionError as error:
+            frappe.clear_last_message()
+            raise ExchangeError("task_type_not_readable", 403) from error
+        return {row.name: row.type or None for row in rows}
+
     def revision(self, project_id: str) -> str:
         # Read private row versions only for the digest. Authorization of exported
         # fields is handled by visible_tasks; each edit is checked again on its document.
@@ -90,17 +104,18 @@ class FrappeExchangeStore:
         finally:
             self._writing = False
 
-    def editable_task(self, project_id: str, task_id: str) -> TaskRecord:
-        task = self._read_editable_task(project_id, task_id, for_update=True)
+    def editable_task(self, project_id: str, task_id: str, fields: Collection[str]) -> TaskRecord:
+        native_fields = tuple(_NATIVE_TASK_FIELDS[field] for field in fields)
+        task = self._read_editable_task(project_id, task_id, native_fields, for_update=True)
         self._editable[task_id] = task
-        return TaskRecord(task.name, task.subject, str(task.modified))
+        type_id = (task.get("type") or None) if "typeId" in fields else None
+        return TaskRecord(task.name, task.subject, str(task.modified), type_id)
 
-    def editable_task_ids(self, project_id: str, tasks: list[TaskValue]) -> list[str]:
+    def editable_task_ids(self, project_id: str, task_ids: Iterable[str], *, field: str = "subject") -> list[str]:
         editable = []
-        for task in tasks:
-            task_id = task["taskId"]
+        for task_id in task_ids:
             try:
-                self._read_editable_task(project_id, task_id, for_update=False)
+                self._read_editable_task(project_id, task_id, (field,), for_update=False)
             except ExchangeError as error:
                 if error.code != "task_not_editable":
                     raise
@@ -108,7 +123,9 @@ class FrappeExchangeStore:
                 editable.append(task_id)
         return editable
 
-    def _read_editable_task(self, project_id: str, task_id: str, *, for_update: bool) -> Document:
+    def _read_editable_task(
+        self, project_id: str, task_id: str, fields: Collection[str], *, for_update: bool,
+    ) -> Document:
         try:
             task = frappe.get_doc("Task", task_id, for_update=for_update)
         except frappe.DoesNotExistError as error:
@@ -120,20 +137,24 @@ class FrappeExchangeStore:
             or not task.has_permission("write")
         ):
             raise ExchangeError("task_not_editable", 403)
-        subject = task.meta.get_field("subject")
-        if not subject or subject.read_only or (
-            subject.permlevel and (
-                "subject" not in get_permitted_fields("Task", permission_type="read")
-                or "subject" not in get_permitted_fields("Task", permission_type="write")
-            )
-        ):
-            raise ExchangeError("task_not_editable", 403)
+        for field in fields:
+            definition = task.meta.get_field(field)
+            if not definition or definition.read_only or (
+                definition.permlevel and (
+                    field not in get_permitted_fields("Task", permission_type="read")
+                    or field not in get_permitted_fields("Task", permission_type="write")
+                )
+            ):
+                raise ExchangeError("task_not_editable", 403)
         return task
 
-    def save_title(self, task: TaskRecord, title: str) -> None:
+    def save_task(self, task: TaskRecord, changes: TaskChanges) -> None:
         document = self.editable_document(task)
-        document.subject = title
+        for field, value in changes.items():
+            document.set(_NATIVE_TASK_FIELDS[field], value)
         document.save()
+        if "typeId" in changes and (document.get("type") or None) != changes["typeId"]:
+            raise ExchangeError("native_write_rejected", 422)
 
     def editable_document(self, task: TaskRecord) -> Document:
         return self._editable[task.task_id]

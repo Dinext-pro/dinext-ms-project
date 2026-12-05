@@ -132,6 +132,47 @@ public sealed class ManagedTitleWorkflowTests : IDisposable
         Assert.Empty(Journal.ReadEdits());
     }
 
+    [Theory]
+    [InlineData("work-allowed", null)]
+    [InlineData("work-restricted", "value_not_allowed")]
+    [InlineData(null, "rule_context_missing")]
+    public void TitleValidationUsesThePinnedTaskTypeCode(string? typeId, string? expectedError)
+    {
+        var snapshot = Authorization();
+        var mapping = Mapping("task.workType", "type", "pjTaskText12");
+        using var transform = JsonDocument.Parse("""{"id":"lookupByCode","version":1,"catalog":"catalog.workType"}""");
+        mapping.Transform = transform.RootElement.Clone();
+        snapshot.EffectiveProfile.Profile.Mappings = [.. snapshot.EffectiveProfile.Profile.Mappings, mapping];
+        snapshot.EffectiveProfile.Profile.Rules = [Rule("oneOf", "task.workType", """{"values":["Allowed"]}""")];
+
+        const string entries = """[{"code":"Allowed","id":"work-allowed"},{"code":"Restricted","id":"work-restricted"}]""";
+        snapshot.EffectiveProfile.Catalogs = new Dictionary<string, CatalogSnapshot>
+        {
+            ["catalog.workType"] = new()
+            {
+                Version = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entries))).ToLowerInvariant(),
+                Entries = [new() { Id = "work-allowed", Code = "Allowed" }, new() { Id = "work-restricted", Code = "Restricted" }],
+            },
+        };
+        snapshot.TaskTypes = new TaskTypeSnapshot
+        {
+            Field = "pjTaskText12", Catalog = "catalog.workType",
+            Values = typeId is null ? new Dictionary<string, string?>() : new Dictionary<string, string?> { ["T1"] = typeId },
+            EditableTaskIds = [],
+        };
+        var workflow = Open(snapshot);
+        if (expectedError is not null)
+        {
+            AssertCode(expectedError, () => Prepare(workflow));
+            Assert.Empty(Journal.ReadEdits());
+        }
+        else
+        {
+            Assert.NotEqual(Guid.Empty, Prepare(workflow));
+            Assert.Equal(EditState.Prepared, Assert.Single(Journal.ReadEdits()).State);
+        }
+    }
+
     [Fact]
     public void WarningWithUnavailableFieldDoesNotBlockTitle()
     {

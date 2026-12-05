@@ -218,6 +218,7 @@ namespace Dinext.Project.AddIn
                 JournalException journal when journal.Code == "title_redo_unavailable" => "В журнале нет отменённой правки для повтора.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
+                MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
                 ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
                 HttpRequestException _ => "Связь с Dinext недоступна.",
                 TaskCanceledException _ => "Dinext не ответил вовремя.",

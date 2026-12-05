@@ -84,11 +84,31 @@ public sealed class ExchangeClient
         CheckProfile(result.EffectiveProfile, projectId, "managed-plan", profileId);
         var visible = new HashSet<string>(result.Snapshot.Tasks.Select(task => task.TaskId), StringComparer.Ordinal);
         if (!ProfileDigest.IsMatch(result.EffectiveProfile.RulesVersion ?? "") ||
-            result.EditableTaskIds.Any(taskId => !visible.Remove(taskId)))
+            result.EditableTaskIds.Any(taskId => !visible.Contains(taskId)) ||
+            result.EditableTaskIds.Distinct(StringComparer.Ordinal).Count() != result.EditableTaskIds.Count ||
+            (result.TaskTypes is { } taskTypes && !ValidTaskTypes(taskTypes, result, visible)))
         {
             throw new ExchangeException(502, "invalid_managed_snapshot");
         }
         return result;
+    }
+
+    private static bool ValidTaskTypes(TaskTypeSnapshot taskTypes, ManagedPlanSnapshot plan, HashSet<string> visible)
+    {
+        var mappings = plan.EffectiveProfile.Profile.Mappings.Where(mapping => mapping.Source.Field == "type" &&
+            mapping.Direction == "both" && mapping.CatalogAlias is not null).ToArray();
+        if (mappings.Length != 1 || mappings[0].Target.Field != taskTypes.Field ||
+            mappings[0].CatalogAlias != taskTypes.Catalog || taskTypes.Values is null || taskTypes.EditableTaskIds is null ||
+            (!plan.CanWriteProject && taskTypes.EditableTaskIds.Count != 0))
+        {
+            return false;
+        }
+
+        var catalog = plan.EffectiveProfile.Catalogs[taskTypes.Catalog];
+        var typeIds = new HashSet<string>(catalog.Entries.Select(entry => entry.Id), StringComparer.Ordinal);
+        var tasksWithTypeBaseline = new HashSet<string>(taskTypes.Values.Keys, StringComparer.Ordinal);
+        return taskTypes.Values.All(entry => visible.Contains(entry.Key) && (entry.Value is null || typeIds.Contains(entry.Value))) &&
+            taskTypes.EditableTaskIds.All(tasksWithTypeBaseline.Remove);
     }
 
     private static ProjectSnapshot CheckSnapshot(ProjectSnapshot result, string projectId)

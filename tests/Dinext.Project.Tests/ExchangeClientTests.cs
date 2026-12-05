@@ -135,6 +135,50 @@ public sealed class ExchangeClientTests
             """.Replace("PROFILE", effective);
     }
 
+    private const string ManagedTaskTypes = """
+        {"field":"pjTaskText12","catalog":"catalog.workZone",
+         "values":{"T-1":"work-zone-1","T-2":null},"editableTaskIds":["T-1"]}
+        """;
+
+    private static string ManagedWithTaskTypes(string taskTypes) =>
+        ManagedSnapshotResponse(PublishedProfileWithCatalog(WorkZoneVersion, """[{"id":"work-zone-1","code":"A"}]""")
+            .Replace("custom_zone", "type"))
+        .Replace("\"effectiveProfile\":", $"\"taskTypes\":{taskTypes},\"effectiveProfile\":");
+
+    [Fact]
+    public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
+    {
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, ManagedWithTaskTypes(ManagedTaskTypes))));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var snapshot = await client.GetManagedSnapshotAsync("P / 001", ManagedPlanId, "site-default");
+
+        Assert.NotNull(snapshot.TaskTypes);
+        Assert.Equal("pjTaskText12", snapshot.TaskTypes.Field);
+        Assert.Equal("work-zone-1", snapshot.TaskTypes.Values["T-1"]);
+        Assert.Null(snapshot.TaskTypes.Values["T-2"]);
+        Assert.Equal("T-1", Assert.Single(snapshot.TaskTypes.EditableTaskIds));
+    }
+
+    [Theory]
+    [InlineData("pjTaskText12", "pjTaskText8")]
+    [InlineData("catalog.workZone", "catalog.notPublished")]
+    [InlineData("\"T-2\":null", "\"hidden-task\":null")]
+    [InlineData("work-zone-1", "unlisted-id")]
+    [InlineData("[\"T-1\"]", "[\"T-1\",\"T-1\"]")]
+    [InlineData("[\"T-1\"]", "[\"hidden-task\"]")]
+    public async Task RejectsTaskTypeDataOutsideThePinnedProfileAndTaskScope(string before, string after)
+    {
+        var response = ManagedWithTaskTypes(ManagedTaskTypes.Replace(before, after));
+        using var http = new HttpClient(new Transport(_ => Reply(HttpStatusCode.OK, response)));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+            client.GetManagedSnapshotAsync("P / 001", ManagedPlanId, "site-default"));
+
+        Assert.Equal("invalid_managed_snapshot", error.Code);
+    }
+
     [Theory]
     [InlineData("\"schemaVersion\":1", "\"schemaVersion\":2", "profile_schema_unsupported")]
     [InlineData("\"templateVersion\":1", "\"templateVersion\":2", "profile_template_unsupported")]

@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
 using MSP = Microsoft.Office.Interop.MSProject;
 
@@ -141,6 +142,38 @@ namespace Dinext.Project.AddIn
             var saved = ReadSavedPlan(CaptureTaskText);
             VerifyTaskText(saved, current);
             return saved;
+        }
+
+        internal void VerifyTaskTypeContext(ManagedPlanSnapshot snapshot)
+        {
+            RequireActive();
+            VerifyTaskTypeContext(project, taskIds, snapshot);
+        }
+
+        internal static void VerifyTaskTypeContext(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
+            ManagedPlanSnapshot snapshot)
+        {
+            var taskTypes = snapshot.TaskTypes;
+            if (taskTypes == null)
+                return;
+            var profile = snapshot.EffectiveProfile;
+            var typeKeys = new HashSet<string>(profile.Profile.Mappings.Where(mapping => mapping.Source.Field == "type")
+                .Select(mapping => mapping.Key), StringComparer.Ordinal);
+            if (!profile.Profile.Rules.Any(rule => rule.Severity == "block" && (typeKeys.Contains(rule.Field) ||
+                (rule.Operator == "requiredWhen" && typeKeys.Contains(rule.Parameters.GetProperty("field").GetString())))))
+                return;
+
+            var field = (MSP.PjField)Enum.Parse(typeof(MSP.PjField), taskTypes.Field);
+            var catalog = profile.Catalogs[taskTypes.Catalog];
+            foreach (var pair in taskIds)
+            {
+                if (!taskTypes.Values.TryGetValue(pair.Value, out var typeId))
+                    continue;
+                var task = project.Tasks.get_UniqueID(pair.Key);
+                var expected = catalog.Lookup(typeId, importToDinext: false) ?? string.Empty;
+                if (task == null || !string.Equals(task.GetField(field) ?? string.Empty, expected, StringComparison.Ordinal))
+                    throw new MppTaskTypeMismatchException(pair.Key);
+            }
         }
 
         internal static Dictionary<int, string> CaptureTaskText(MSP.Project project)
@@ -429,5 +462,12 @@ namespace Dinext.Project.AddIn
     internal sealed class MppTaskLookupChangedException : InvalidOperationException
     {
         internal MppTaskLookupChangedException() : base("project_task_lookup_changed") { }
+    }
+
+    internal sealed class MppTaskTypeMismatchException : InvalidOperationException
+    {
+        internal int TaskUid { get; }
+
+        internal MppTaskTypeMismatchException(int taskUid) : base("project_task_type_mismatch") => TaskUid = taskUid;
     }
 }

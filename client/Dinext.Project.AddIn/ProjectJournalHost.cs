@@ -227,11 +227,12 @@ namespace Dinext.Project.AddIn
             OfflineFailure = "offline_cache_missing";
             if (authority == null || !journal.IsInitialized)
                 return false;
-            var available = authority.TryRestore(journal, connection.Scope(), out _, out var restored,
+            var available = authority.TryRestore(journal, connection.Scope(), out var snapshot, out var restored,
                 out var reason, connection.ProfileId);
             OfflineFailure = reason;
             if (!available)
                 return false;
+            document.VerifyTaskTypeContext(snapshot);
             var persisted = document.ReadCheckpoint();
             if (persisted == null)
                 throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
@@ -302,6 +303,13 @@ namespace Dinext.Project.AddIn
         private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()
         {
             var snapshot = GetAuthorizedSnapshot();
+            try { document.VerifyTaskTypeContext(snapshot); }
+            catch (MppTaskTypeMismatchException)
+            {
+                journal.InvalidateSnapshot();
+                DisableEditing();
+                throw;
+            }
             var clock = authority == null ? new VerifiedServerClock() : WindowsManagedAuthority.CreateClock();
             clock.SetServerTime(snapshot.ServerTime);
             return (snapshot, clock, new ManagedTitleWorkflow(journal, snapshot, clock));

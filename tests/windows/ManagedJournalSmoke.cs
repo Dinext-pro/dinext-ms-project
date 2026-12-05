@@ -24,6 +24,8 @@ internal static partial class ManagedJournalSmoke
     {
         if (args.Length == 2 && (args[0] == "prepare" || args[0] == "prepare-range"))
             return Prepare(Path.GetFullPath(args[1]), range: args[0] == "prepare-range");
+        if (args.Length == 3 && args[0] == "prepare-type")
+            return Prepare(Path.GetFullPath(args[1]), range: false, taskTypeCode: args[2]);
         if (args.Length != 4 || !int.TryParse(args[1], out var pid) || !OwnsProject(pid))
             return 2;
         var planPath = Path.GetFullPath(args[2]);
@@ -91,7 +93,7 @@ internal static partial class ManagedJournalSmoke
         }
     }
 
-    private static int Prepare(string path, bool range)
+    private static int Prepare(string path, bool range, string taskTypeCode = null)
     {
         var session = Process.GetCurrentProcess().SessionId;
         if (File.Exists(path) || Process.GetProcessesByName("WINPROJ").Any(project => project.SessionId == session))
@@ -108,6 +110,8 @@ internal static partial class ManagedJournalSmoke
                 throw new InvalidOperationException("Project did not create the synthetic plan in a single Gantt pane.");
             var task = plan.Tasks.Add("Initial");
             task.Manual = true;
+            if (taskTypeCode != null)
+                task.Text12 = taskTypeCode;
             if (range)
             {
                 plan.Tasks.Add("Second").Manual = true;
@@ -300,6 +304,12 @@ internal static partial class ManagedJournalSmoke
         }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode == "working-type-context" || mode == "working-type-context-offline")
+        {
+            CheckTaskTypeContext(app, path, service, (string)config["TaskTypeCode"], proof,
+                offline: mode == "working-type-context-offline");
+            return;
+        }
         if (mode == "working-online")
         {
             if (!app.ActiveProject.Saved)
@@ -634,6 +644,34 @@ internal static partial class ManagedJournalSmoke
             if (IsActive(app, standalone))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckTaskTypeContext(MSP.Application app, string path, object service, string code,
+        List<string> proof, bool offline)
+    {
+        Check(Task(app).Text12 == code, "native Text12 contained the synthetic fixture code", proof);
+        if (offline)
+        {
+            Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+                (string)Call(service, "OpenOffline") == "Unchanged" && Task(app).Name == "Accepted",
+                "a cold Project process restored the typed rule context from the local snapshot", proof);
+        }
+        else
+        {
+            if (!app.ActiveProject.Saved)
+                Check(app.FileSave(), "saved the native code before binding the MPP", proof);
+            Check((string)Call(service, "Open") == "Unchanged" && File.Exists(JournalConnectionPath(path)),
+                "the MPP used the protected working connection on localhost", proof);
+        }
+
+        var title = offline ? "Offline" : "Accepted";
+        var before = ReadSavedBytes(path);
+        Call(service, "Rename", Uid, title);
+        Check(Task(app).Name == title && Task(app).Text12 == code, "the title passed the task type rule in Project", proof);
+        Call(service, "Save");
+        Check(!ReadSavedBytes(path).SequenceEqual(before), "the validated title was saved in the linked MPP", proof);
+        if (offline)
+            Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "the titles were queued from the local snapshot", proof);
     }
 
     private static void CheckLookupBoundary(MSP.Application app, string path, object service, List<string> proof)

@@ -26,7 +26,7 @@ def apply_batch(project_id: str, batch: dict) -> exchange.Receipt | dict[str, st
     frappe.db.savepoint(savepoint)
     store = FrappeExchangeStore()
 
-    def require_unbound_project(_pending: list[tuple[exchange.TaskRecord, str]]) -> None:
+    def require_unbound_project(_pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]]) -> None:
         # Match bind's Project lock after Task rows are locked. A locking read
         # sees bindings committed after the request's initial receipt lookup.
         project = store.read_project(project_id, for_update=True)

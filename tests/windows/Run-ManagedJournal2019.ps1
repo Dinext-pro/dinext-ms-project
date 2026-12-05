@@ -18,7 +18,8 @@ param(
     [string] $OfficeInterop = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\office.dll",
     [switch] $CompositionBoundary,
     [switch] $BaselineRibbon,
-    [switch] $LookupBoundary
+    [switch] $LookupBoundary,
+    [switch] $TaskTypeContext
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,10 @@ if ($BaselineRibbon -and (!$Working -or $CalendarBoundary -or $ResumeConflict -o
 if ($LookupBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon)) {
     throw 'LookupBoundary requires -Working and its own synthetic fixture.'
+}
+if ($TaskTypeContext -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
+        $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary)) {
+    throw 'TaskTypeContext requires -Working and its own synthetic fixture.'
 }
 if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
     throw 'Run -ViewAdmission with -Working against a fresh synthetic project.'
@@ -125,8 +130,15 @@ if ($ViewAdmission) {
     if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
 }
 if (!$resume) {
-    $prepareMode = if ($TitleRange -in 'Apply', 'History' -or $ExternalFileDrift) { 'prepare-range' } else { 'prepare' }
-    & $driver $prepareMode $draft
+    $prepareArguments = if ($TaskTypeContext) {
+        $typeFixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+        if (!$typeFixture.Working -or [string]::IsNullOrWhiteSpace($typeFixture.TaskTypeCode)) {
+            throw 'A working synthetic fixture with a published task type code is required.'
+        }
+        @('prepare-type', $draft, [string]$typeFixture.TaskTypeCode)
+    } elseif ($TitleRange -in 'Apply', 'History' -or $ExternalFileDrift) { @('prepare-range', $draft) }
+    else { @('prepare', $draft) }
+    & $driver @prepareArguments
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
     $preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
     if ($preparation -and @($preparation).Count -eq 1) {
@@ -233,6 +245,12 @@ try {
         Copy-Item -LiteralPath $draft -Destination $checkpointCopy
         Invoke-ExternalFileProbe 'lookup'
         Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
+    } elseif ($TaskTypeContext) {
+        $managedExit = Invoke-NativeProbe 'working-type-context' $draft
+        if ($managedExit -ne 0) { throw 'The Project edit using the published task type failed.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-type-context-offline' $draft
+        if ($offlineExit -ne 0) { throw 'The offline Project edit using the pinned task type failed.' }
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($ExternalFileDrift) {
@@ -307,6 +325,7 @@ try {
         CompositionBoundary = [bool]$CompositionBoundary
         BaselineRibbon = [bool]$BaselineRibbon
         LookupBoundary = [bool]$LookupBoundary
+        TaskTypeContext = [bool]$TaskTypeContext
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

@@ -49,6 +49,7 @@ namespace Dinext.Project.AddIn
             var plan = server.Run(() => server.Client.BindPlanAsync(projectId));
             var authorization = server.Run(() => server.Client.GetManagedSnapshotAsync(projectId, plan.PlanId, profile.ProfileId));
             ProjectJournalHost.VerifyTitles(local, authorization.Snapshot);
+            ManagedMppDocument.VerifyTaskTypeContext(project, taskIds, authorization);
             return new ProjectJournalConnection
             {
                 Site = new Uri(site).AbsoluteUri, ProjectId = projectId, ProfileId = profile.ProfileId,

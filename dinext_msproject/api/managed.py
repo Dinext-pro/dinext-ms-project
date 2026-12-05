@@ -19,7 +19,18 @@ _PROFILE_FIELDS = ("profileId", "profileVersion", "templateVersion", "profileHas
 _CONTEXT_FIELDS = (*_PROFILE_FIELDS, "planId", "siteId", "userId", "catalogVersions")
 
 
-class ManagedPlanSnapshot(TypedDict):
+class TaskTypeSnapshot(TypedDict):
+    field: str
+    catalog: str
+    values: dict[str, str | None]
+    editableTaskIds: list[str]
+
+
+class _ManagedTaskTypes(TypedDict, total=False):
+    taskTypes: TaskTypeSnapshot
+
+
+class ManagedPlanSnapshot(_ManagedTaskTypes):
     snapshot: exchange.Snapshot
     planId: str
     siteId: str
@@ -70,7 +81,8 @@ def plan_snapshot(
         if type(ttl) is not int or ttl <= 0:
             raise exchange.ExchangeError("snapshot_expiry_not_configured", 409)
         can_write = bool(project.has_permission("write"))
-        return {
+        task_ids = [task["taskId"] for task in snapshot["tasks"]]
+        result: ManagedPlanSnapshot = {
             "snapshot": snapshot,
             "planId": plan_id,
             "siteId": frappe.local.site,
@@ -79,16 +91,28 @@ def plan_snapshot(
             "validFrom": now.isoformat(),
             "validUntil": (now + timedelta(seconds=ttl)).isoformat(),
             "canWriteProject": can_write,
-            "editableTaskIds": store.editable_task_ids(project.name, snapshot["tasks"]) if can_write else [],
+            "editableTaskIds": store.editable_task_ids(project.name, task_ids) if can_write else [],
             "effectiveProfile": profile,
         }
+        if type_mapping := _type_mapping(profile):
+            field, alias = type_mapping
+            catalog_ids = {entry["id"] for entry in profile["catalogs"][alias]["entries"]}
+            values = {task_id: value for task_id, value in store.visible_task_types(project.name, task_ids).items()
+                      if value is None or value in catalog_ids}
+            result["taskTypes"] = {
+                "field": field, "catalog": alias, "values": values,
+                "editableTaskIds": store.editable_task_ids(project.name, values, field="type") if can_write else [],
+            }
+            if store.revision(project.name) != snapshot["revision"]:
+                raise exchange.ExchangeError("stale_snapshot", 409)
+        return result
     except exchange.ExchangeError as error:
         return _error(error)
 
 
 @frappe.whitelist(methods=["POST"])
 def apply_batch(project_id: str, batch: dict | str):
-    """Validate the current managed policy and save the titles and receipt together."""
+    """Validate the current managed policy and save task changes and receipt together."""
     savepoint = "dinext_msproject_managed_apply"
     frappe.db.savepoint(savepoint)
     try:
@@ -102,7 +126,7 @@ def apply_batch(project_id: str, batch: dict | str):
             profile = None
             policy_error = error
 
-        def validate(pending: list[tuple[exchange.TaskRecord, str]]) -> None:
+        def validate(pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]]) -> None:
             project = store.read_project(project_id, for_update=True)
             if not project.has_permission("write"):
                 raise exchange.ExchangeError("forbidden", 403)
@@ -110,9 +134,10 @@ def apply_batch(project_id: str, batch: dict | str):
                 raise policy_error
             assert profile is not None
             _validate_policy(context, profile)
-            _validate_titles(store, profile, pending)
+            _validate_changes(profile, pending)
+            _validate_task_rules(store, profile, pending)
 
-        return exchange.apply_batch(store, project_id, operations, context=context, validate=validate)
+        return exchange.apply_batch(store, project_id, operations, context=context, validate=validate, allow_task_type=True)
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
         frappe.db.rollback()
         return _error(exchange.ExchangeError("exchange_busy", 503))
@@ -180,16 +205,41 @@ def _validate_policy(context: dict, profile: profile_service.EffectiveProfileRes
     catalog_versions = {key: entry["version"] for key, entry in profile["catalogs"].items()}
     if any(context[key] != profile[key] for key in _PROFILE_FIELDS) or context["catalogVersions"] != catalog_versions:
         raise exchange.ExchangeError("policy_changed", 409)
-    if not any(
+
+
+def _type_mapping(profile: profile_service.EffectiveProfileResponse) -> tuple[str, str] | None:
+    mappings = [item for item in profile["profile"]["mappings"]
+                if item["source"]["field"] == "type" and item["direction"] == "both" and item.get("transform")]
+    if len(mappings) != 1:
+        return None
+    item = mappings[0]
+    return item["target"]["field"], item["transform"]["catalog"]
+
+
+def _validate_changes(
+    profile: profile_service.EffectiveProfileResponse, pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]],
+) -> None:
+    if any("title" in changes for _, changes in pending) and not any(
         item["source"]["field"] == "subject" and item["direction"] in ("import", "both")
         for item in profile["profile"]["mappings"]
     ):
         raise exchange.ExchangeError("title_not_managed", 403)
+    type_updates = [(task, changes["typeId"]) for task, changes in pending if "typeId" in changes]
+    if type_updates:
+        mapping = _type_mapping(profile)
+        if mapping is None:
+            raise exchange.ExchangeError("task_type_not_managed", 403)
+        catalog_ids = {entry["id"] for entry in profile["catalogs"][mapping[1]]["entries"]}
+        for task, type_id in type_updates:
+            if task.type_id is not None and task.type_id not in catalog_ids:
+                raise exchange.ExchangeError("task_type_not_readable", 403)
+            if type_id is not None and type_id not in catalog_ids:
+                raise exchange.ExchangeError("unknown_catalog_value", 422)
 
 
-def _validate_titles(
+def _validate_task_rules(
     store: FrappeExchangeStore, profile: profile_service.EffectiveProfileResponse,
-    pending: list[tuple[exchange.TaskRecord, str]],
+    pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]],
 ) -> None:
     definition = profile["profile"]
     active_rules = definition.get("rules", [])
@@ -199,14 +249,19 @@ def _validate_titles(
     inputs.update(rule["parameters"]["field"] for rule in active_rules if rule["operator"] == "requiredWhen")
     mappings = [item for item in definition["mappings"] if item["key"] in inputs]
     readable = task_fields()
-    for task, title in pending:
+    for task, changes in pending:
         document = store.editable_document(task)
+        proposed = {}
+        if "title" in changes:
+            proposed["subject"] = changes["title"]
+        if "typeId" in changes:
+            proposed["type"] = changes["typeId"]
         values = {}
         for item in mappings:
             field = item["source"]["field"]
             if field not in readable:
                 raise exchange.ExchangeError("rule_context_missing", 403)
-            value = title if field == "subject" else document.get(field)
+            value = proposed.get(field, document.get(field))
             if readable[field].kind == "flag" and value is not None:
                 value = bool(value)
             if transform := item.get("transform"):

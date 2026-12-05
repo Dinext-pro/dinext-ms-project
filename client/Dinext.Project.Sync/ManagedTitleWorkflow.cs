@@ -18,6 +18,8 @@ public sealed partial class ManagedTitleWorkflow
     private readonly ManagedPlanSnapshot _authorization;
     private readonly Dictionary<string, TaskValue> _tasks;
     private readonly Dictionary<string, CatalogSnapshot?> _subjectMappings;
+    private readonly Dictionary<string, CatalogSnapshot> _taskTypeMappings;
+    private readonly Dictionary<string, string?> _taskTypeIds;
     private readonly ProfileRule[] _rules;
 
     public OfflineSnapshot Policy { get; }
@@ -53,6 +55,11 @@ public sealed partial class ManagedTitleWorkflow
         _tasks = project.Tasks.ToDictionary(task => task.TaskId, CopyTask, StringComparer.Ordinal);
         _subjectMappings = subjectMappings.ToDictionary(mapping => mapping.Key,
             mapping => mapping.CatalogAlias is { } alias ? catalogs[alias] : null, StringComparer.Ordinal);
+        _taskTypeMappings = profile.Profile.Mappings
+            .Where(mapping => mapping.Source.Field == "type" && mapping.CatalogAlias is not null)
+            .ToDictionary(mapping => mapping.Key, mapping => catalogs[mapping.CatalogAlias!], StringComparer.Ordinal);
+        _taskTypeIds = snapshot.TaskTypes?.Values.ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal)
+            ?? new Dictionary<string, string?>(StringComparer.Ordinal);
         _rules = profile.Profile.Rules.Select(CopyRule).ToArray();
 
         _authorization = new ManagedPlanSnapshot
@@ -248,15 +255,15 @@ public sealed partial class ManagedTitleWorkflow
         foreach (var rule in _rules)
         {
             var dependent = rule.Operator == "requiredWhen" ? rule.Parameters.GetProperty("field").GetString() : null;
-            if (!_subjectMappings.ContainsKey(rule.Field) || (dependent is not null && !_subjectMappings.ContainsKey(dependent)))
+            if (!HasRuleInput(rule.Field, taskId) || (dependent is not null && !HasRuleInput(dependent, taskId)))
             {
                 if (rule.Severity == "block")
                     throw new JournalException("rule_context_missing");
                 continue;
             }
-            AddRuleInput(values, rule.Field, proposedTitle);
+            AddRuleInput(values, rule.Field, taskId, proposedTitle);
             if (dependent is not null)
-                AddRuleInput(values, dependent, proposedTitle);
+                AddRuleInput(values, dependent, taskId, proposedTitle);
             availableRules.Add(rule);
         }
         var issue = ProfileRuleEvaluator.Evaluate(availableRules, values, online: false).FirstOrDefault(item => item.Severity == "block");
@@ -273,10 +280,17 @@ public sealed partial class ManagedTitleWorkflow
         return task;
     }
 
-    private void AddRuleInput(Dictionary<string, JsonElement> values, string field, string title)
+    private bool HasRuleInput(string field, string taskId) => _subjectMappings.ContainsKey(field) ||
+        (_taskTypeMappings.ContainsKey(field) && _taskTypeIds.ContainsKey(taskId));
+
+    private void AddRuleInput(Dictionary<string, JsonElement> values, string field, string taskId, string title)
     {
-        if (!values.ContainsKey(field))
-            values.Add(field, JsonSerializer.SerializeToElement(ResolveTitle(_subjectMappings[field], title)));
+        if (values.ContainsKey(field))
+            return;
+        var code = _subjectMappings.TryGetValue(field, out var catalog)
+            ? ResolveCode(catalog, title)
+            : ResolveCode(_taskTypeMappings[field], _taskTypeIds[taskId]);
+        values.Add(field, JsonSerializer.SerializeToElement(code));
     }
 
     private string ReadCurrentLocalTitle(TaskValue task, IReadOnlyList<JournalEdit> edits)
@@ -298,11 +312,11 @@ public sealed partial class ManagedTitleWorkflow
         return ReadTitle(TitleChange(last).ProposedJson);
     }
 
-    private static string? ResolveTitle(CatalogSnapshot? catalog, string title)
+    private static string? ResolveCode(CatalogSnapshot? catalog, string? value)
     {
         try
         {
-            return catalog is null ? title : catalog.Lookup(title, importToDinext: false);
+            return catalog is null ? value : catalog.Lookup(value, importToDinext: false);
         }
         catch (ExchangeException error)
         {

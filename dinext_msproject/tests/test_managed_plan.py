@@ -16,6 +16,22 @@ except ImportError:
     FrappeTestCase = unittest.TestCase
 
 
+def managed_batch(snapshot, updates):
+    profile = snapshot["effectiveProfile"]
+    base = snapshot["snapshot"]
+    versions = {task["taskId"]: task["version"] for task in base["tasks"]}
+    return {
+        "planId": snapshot["planId"], "siteId": snapshot["siteId"], "userId": snapshot["userId"],
+        "schemaVersion": 1, "baseRevision": base["revision"], "batchId": str(uuid4()),
+        "profileId": profile["profileId"], "profileVersion": profile["profileVersion"],
+        "templateVersion": profile["templateVersion"], "profileHash": profile["profileHash"],
+        "rulesVersion": profile["rulesVersion"],
+        "catalogVersions": {alias: catalog["version"] for alias, catalog in profile["catalogs"].items()},
+        "operations": [{"opId": str(uuid4()), "taskId": task_id, "expectedVersion": versions[task_id], **changes}
+                       for task_id, changes in updates.items()],
+    }
+
+
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
 class TestManagedPlan(FrappeTestCase):
     def setUp(self):
@@ -139,20 +155,85 @@ class TestManagedPlan(FrappeTestCase):
         plan_id = bind(self.project.name)["planId"]
         profile_id, revision = self.publish_title_profile(only_title=only_title)
         result = plan_snapshot(self.project.name, plan_id, profile_id)
-        profile = result["effectiveProfile"]
-        base = result["snapshot"]
-        batch = {
-            "planId": plan_id, "siteId": result["siteId"], "userId": result["userId"],
-            "schemaVersion": 1, "baseRevision": base["revision"], "batchId": str(uuid4()),
-            "profileId": profile_id, "profileVersion": profile["profileVersion"],
-            "templateVersion": profile["templateVersion"], "profileHash": profile["profileHash"],
-            "rulesVersion": profile["rulesVersion"], "catalogVersions": {},
-            "operations": [{
-                "opId": str(uuid4()), "taskId": task.name, "expectedVersion": base["tasks"][0]["version"],
-                "title": "After",
-            }],
-        }
-        return task.name, batch, revision
+        return task.name, managed_batch(result, {task.name: {"title": "After"}}), revision
+
+    def start_type_exchange(self, *, restrict_types=False):
+        from dinext_msproject.api import profiles
+        from dinext_msproject.api.managed import bind, plan_snapshot
+
+        prefix = uuid4().hex
+        type_ids = tuple(frappe.get_doc({"doctype": "Task Type", "name": f"MSP-{prefix}-{label}"}).insert().name
+                         for label in ("Initial", "Allowed", "Restricted"))
+        tasks = tuple(frappe.get_doc({
+            "doctype": "Task", "project": self.project.name, "subject": title, "type": type_id,
+        }).insert().name for title, type_id in (("First", type_ids[0]), ("Second", type_ids[0] if restrict_types else None)))
+        type_mapping = mapping("task.workType", "type", "pjTaskText12")
+        type_mapping["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.workType"}
+        profile = draft(mapping("task.title", "subject"), type_mapping)
+        if restrict_types:
+            profile["rules"] = [{
+                "id": "work-type", "field": "task.workType", "operator": "oneOf", "version": 1,
+                "severity": "block", "parameters": {"values": list(type_ids[:2])},
+            }]
+        saved = profiles.save_draft(prefix, {
+            "label": "Managed task type test", "projectType": None, "isDefault": False, "profile": profile,
+            "catalogBindings": {"catalog.workType": {"doctype": "Task Type", "codeField": "name"}},
+        })
+        self.assertIn("draftRevision", saved, saved)
+        preview = profiles.preview(prefix)
+        self.assertEqual(preview["issues"], [])
+        published = profiles.publish(prefix, str(uuid4()), preview["previewToken"], preview["activeRevision"])
+        self.assertIn("profileVersion", published, published)
+        plan_id = bind(self.project.name)["planId"]
+        return tasks, type_ids, plan_snapshot(self.project.name, plan_id, prefix)
+
+    def test_managed_type_snapshot_and_update_keep_native_id_and_receipt(self):
+        from dinext_msproject.api.managed import apply_batch, plan_snapshot, receipt
+
+        (first, second), (initial, allowed, _), snapshot = self.start_type_exchange()
+        self.assertEqual(snapshot["taskTypes"], {
+            "field": "pjTaskText12", "catalog": "catalog.workType",
+            "values": {first: initial, second: None}, "editableTaskIds": sorted((first, second)),
+        })
+        batch = managed_batch(snapshot, {first: {"title": "Changed", "typeId": allowed}})
+        frozen = json.dumps(batch, ensure_ascii=False, indent=2)
+        result = apply_batch(self.project.name, frozen)
+        self.assertEqual(result.get("applied"), 1, result)
+        self.assertEqual(result["requestSha256"], hashlib.sha256(frozen.encode()).hexdigest())
+        self.assertEqual(frappe.db.get_value("Task", first, ("subject", "type")), ("Changed", allowed))
+        self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), result)
+        self.assertEqual(apply_batch(self.project.name, frozen), result)
+
+        refreshed = plan_snapshot(self.project.name, batch["planId"], batch["profileId"])
+        cleared = apply_batch(self.project.name, managed_batch(refreshed, {first: {"typeId": None}}))
+        self.assertEqual(cleared.get("applied"), 1, cleared)
+        self.assertEqual(frappe.db.get_value("Task", first, "subject"), "Changed")
+        self.assertFalse(frappe.db.get_value("Task", first, "type"))
+
+    def test_rejected_type_preserves_the_entire_batch(self):
+        from dinext_msproject.api.managed import apply_batch, receipt
+
+        (first, second), (initial, allowed, restricted), snapshot = self.start_type_exchange(restrict_types=True)
+        for type_id, error in ((restricted, "profile_rule_blocked"), ("Missing task type", "unknown_catalog_value")):
+            with self.subTest(type_id=type_id):
+                batch = managed_batch(snapshot, {first: {"title": "Changed", "typeId": allowed},
+                                                 second: {"typeId": type_id}})
+                self.assertEqual(apply_batch(self.project.name, batch), {"code": error})
+                self.assertEqual(frappe.db.get_value("Task", first, ("subject", "type")), ("First", initial))
+                self.assertEqual(frappe.db.get_value("Task", second, "type"), initial)
+                self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), {"code": "receipt_missing"})
+
+    def test_managed_type_update_detects_a_concurrent_native_edit(self):
+        from dinext_msproject.api.managed import apply_batch, receipt
+
+        (first, _), (_, allowed, concurrent), snapshot = self.start_type_exchange()
+        batch = managed_batch(snapshot, {first: {"typeId": allowed}})
+        task = frappe.get_doc("Task", first)
+        task.type = concurrent
+        task.save()
+        self.assertEqual(apply_batch(self.project.name, batch), {"code": "stale_revision"})
+        self.assertEqual(frappe.db.get_value("Task", first, "type"), concurrent)
+        self.assertEqual(receipt(self.project.name, batch["planId"], batch["batchId"]), {"code": "receipt_missing"})
 
     def test_managed_batch_replays_with_immutable_scope_after_policy_changes(self):
         from dinext_msproject.api.managed import apply_batch, receipt

@@ -40,7 +40,7 @@ class Store:
         ]
         return ",".join(sorted(versions))
 
-    def editable_task(self, project_id, task_id):
+    def editable_task(self, project_id, task_id, fields):
         assert self.locked
         scoped = self.tasks.get(task_id)
         if self.actor == "reader" or not scoped or scoped[0] != project_id:
@@ -60,11 +60,12 @@ class Store:
         finally:
             self.locked = False
 
-    def save_title(self, record, title):
+    def save_task(self, record, changes):
         assert self.locked
         self.save_count += 1
         self.tasks[record.task_id] = (
-            self.tasks[record.task_id][0], TaskRecord(record.task_id, title, f"updated-{self.save_count}")
+            self.tasks[record.task_id][0], TaskRecord(record.task_id, changes.get("title", record.title),
+                                                     f"updated-{self.save_count}", changes.get("typeId", record.type_id))
         )
 
     def find_receipt(self, project_id, batch_id):

@@ -21,4 +21,13 @@ public sealed class ManagedPlanSnapshot
     public IReadOnlyList<string>? EditableTaskIds { get; set; }
     public ProjectSnapshot Snapshot { get; set; } = null!;
     public EffectiveProfile EffectiveProfile { get; set; } = null!;
+    public TaskTypeSnapshot? TaskTypes { get; set; }
+}
+
+public sealed class TaskTypeSnapshot
+{
+    public string Field { get; set; } = "";
+    public string Catalog { get; set; } = "";
+    public IReadOnlyDictionary<string, string?> Values { get; set; } = null!;
+    public IReadOnlyList<string> EditableTaskIds { get; set; } = null!;
 }
