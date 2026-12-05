@@ -104,7 +104,15 @@ $token = (Get-Content -Raw -LiteralPath $TokenFile).Trim()
 if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe credential is unavailable.' }
 
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll $source
+$baselineSearchArguments = @()
+if ($BaselineRibbon) {
+    $wpf = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'WPF'
+    $baselineSearchArguments += '/define:BASELINE_COMMAND_SEARCH'
+    $baselineSearchArguments += 'UIAutomationClient.dll', 'UIAutomationTypes.dll', 'WindowsBase.dll' |
+        ForEach-Object { "/reference:$(Join-Path $wpf $_)" }
+    $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
+}
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'

@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using MSP = Microsoft.Office.Interop.MSProject;
 using Office = Microsoft.Office.Core;
 
-internal static class ManagedJournalSmoke
+internal static partial class ManagedJournalSmoke
 {
     private const string ProgId = "Dinext.Project.AddIn";
     private const int Uid = 1;
@@ -712,6 +712,9 @@ internal static class ManagedJournalSmoke
             else
                 proof.Add($"{id} canceled before its dialog and reported the reason");
         }
+#if BASELINE_COMMAND_SEARCH
+        CheckBaselineSearch(app, path, proof, processId, blockedReason);
+#endif
 
         Check(Ready(() => app.SelectRow(1, false)), "the existing synthetic task was selected", proof);
         foreach (var all in new[] { true, false })
@@ -744,6 +747,9 @@ internal static class ManagedJournalSmoke
                         dialog.IndexOf("baseline", StringComparison.OrdinalIgnoreCase) >= 0),
                     $"the ordinary MPP still opened its {id} dialog ({dialog})", proof);
             }
+#if BASELINE_COMMAND_SEARCH
+            CheckBaselineSearch(app, ordinary, proof, processId);
+#endif
         }
         finally
         {
@@ -766,7 +772,10 @@ internal static class ManagedJournalSmoke
         }
     }
 
-    private static string ExecuteMsoAndCloseDialog(Office.CommandBars commands, string command, int processId)
+    private static string ExecuteMsoAndCloseDialog(Office.CommandBars commands, string command, int processId) =>
+        ExecuteAndCloseDialog(() => commands.ExecuteMso(command), command, processId);
+
+    private static string ExecuteAndCloseDialog(Action execute, string command, int processId)
     {
         var existing = VisibleDialogs(processId).ToArray();
         string title = null;
@@ -792,11 +801,11 @@ internal static class ManagedJournalSmoke
             }) { IsBackground = true };
             observer.Start();
             COMException error = null;
-            try { commands.ExecuteMso(command); }
+            try { execute(); }
             catch (COMException failure) { error = failure; }
             finally
             {
-                opened.WaitOne(500);
+                opened.WaitOne(900);
                 finished.Set();
                 observer.Join();
             }
