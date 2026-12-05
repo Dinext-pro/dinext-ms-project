@@ -79,7 +79,7 @@ internal sealed partial class ProjectDesktop
                 if (pinned is null)
                     return (format, null);
                 if (pinned.Length is <= 0 or > 10 * 1024 * 1024)
-                    throw new InvalidDataException("The verified contractor MPP exceeds the supported upload size.");
+                    throw new InvalidDataException("The verified MPP exceeds the supported upload size.");
                 var artifact = new byte[pinned.Length];
                 pinned.ReadExactly(artifact);
                 return (format, artifact);

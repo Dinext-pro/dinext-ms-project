@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from dinext_msproject.exchange import ExchangeError
 from dinext_msproject.tests.test_mpp_import import SOURCE, extraction
-from dinext_msproject.tests.test_mpp_schedule import scheduled_plan
+from dinext_msproject.tests.test_mpp_schedule import plan_with_additional_baseline, scheduled_plan
 from dinext_msproject.tests.test_profiles import draft, mapping
 
 try:
@@ -252,14 +252,16 @@ class TestContractorScheduleManifest(unittest.TestCase):
             contractor_schedule_manifest(str(uuid4()), broken)
 
 
-def signed_output(manifest, key, artifact=SOURCE, **writer_changes):
+def signed_output(manifest, key, artifact=SOURCE, *, internal=False, **writer_changes):
     writer = {"edition": 2019, "version": "16.0", "build": "16.0.14334.21048", "architecture": "x64",
               "editionConfirmed": True, **writer_changes}
-    report = {"schemaVersion": 1, "kind": "contractor-schedule", "revisionId": json.loads(manifest)["revisionId"],
+    report = {"schemaVersion": 1, "kind": "schedule" if internal else "contractor-schedule",
+              "revisionId": json.loads(manifest)["revisionId"],
               "manifestSha256": hashlib.sha256(manifest.encode()).hexdigest(),
               "artifactSha256": hashlib.sha256(artifact).hexdigest(), "writer": writer, "passed": True,
-              "verifiedReadOnly": True, "contractorFieldsVerified": True, "nativeFormat": "MSProject.MPP.14"}
-    message = ("Dinext contractor MPP v1\n"
+              "verifiedReadOnly": True, "contractorFieldsVerified": not internal, "nativeFormat": "MSProject.MPP.14"}
+    purpose = "internal" if internal else "contractor"
+    message = (f"Dinext {purpose} MPP v1\n"
                f"{report['revisionId']}\n{report['manifestSha256']}\n{report['artifactSha256']}\n"
                f"MSProject.MPP.14\n{writer['edition']}\n{writer['version']}\n{writer['build']}\n{writer['architecture']}\n"
                f"{str(writer['editionConfirmed']).lower()}").encode()
@@ -289,6 +291,21 @@ class TestContractorOutput(unittest.TestCase):
 
     def test_accepts_native_report_for_the_exact_frozen_manifest_and_bytes(self):
         self.assertEqual(self.verify(self.output), SOURCE)
+
+    def test_internal_output_requires_a_signature_for_the_internal_purpose(self):
+        from dinext_msproject.mpp_export import schedule_manifest, verify_schedule_output
+
+        manifest = schedule_manifest(str(uuid4()), TestScheduleManifest.snapshot())
+        output = signed_output(manifest, self.key, internal=True)
+        options = {"public_key": public_key(self.key), "max_bytes": 1024}
+        self.assertEqual(verify_schedule_output(manifest, **output, **options), SOURCE)
+        external = signed_output(manifest, self.key)["report"]
+        wrong_signature = {**output["report"], "signature": external["signature"]}
+        for report in (external, wrong_signature, {**output["report"], "verifiedReadOnly": False}):
+            with self.subTest(report=report), self.assertRaisesRegex(ExchangeError, "invalid_export_verification"):
+                verify_schedule_output(manifest, report, output["artifact_base64"], **options)
+        with self.assertRaisesRegex(ExchangeError, "invalid_export_verification"):
+            self.verify(output)
 
     def test_rejects_unsigned_modified_or_unconfirmed_native_verification(self):
         report = self.output["report"]
@@ -387,11 +404,11 @@ class TestFrappeDraftExport(FrappeTestCase):
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe test site")
 class TestFrappeContractorScheduleExport(FrappeTestCase):
-    def verifier(self):
+    def verifier(self, purpose="contractor"):
         user = frappe.get_doc({"doctype": "User", "email": f"msp-verifier-{uuid4().hex}@example.invalid",
                                "first_name": "Synthetic MPP verifier", "send_welcome_email": 0}).insert().name
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        config = {"ms_project_contractor_verifier_user": user, "ms_project_contractor_verifier_public_key": public_key(key)}
+        config = {f"ms_project_{purpose}_verifier_user": user, f"ms_project_{purpose}_verifier_public_key": public_key(key)}
         return user, key, config
 
     def publish_profile(self, purpose, *mappings):
@@ -407,7 +424,7 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertIn("profileVersion", version, version)
         return profile_id
 
-    def import_schedule(self):
+    def import_schedule(self, *, additional_baseline=False):
         from dinext_msproject.api import mpp
         from dinext_msproject.tests.fixtures import make_project
         from dinext_msproject.tests.test_frappe_mpp_import import _existing_project_fixture
@@ -415,13 +432,14 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         frappe.set_user("Administrator")
         project = _existing_project_fixture(make_project)
         initial = self.publish_profile("initial-import")
-        plan = scheduled_plan()
+        plan = plan_with_additional_baseline() if additional_baseline else scheduled_plan()
         for state in (plan["onOpen"], plan["recalculated"]):
             section = state["model"]["tasks"][0]
             section["constraint"]["type"] = section["effortDriven"] = None
         import_args = {"project_id": project.name, "source_name": "synthetic-contractor.mpp",
                        "source_base64": base64.b64encode(SOURCE).decode(), "extraction": plan,
-                       "profile_id": initial, "compatibility_confirmed": True, "schedule_projection": True}
+                       "profile_id": initial, "compatibility_confirmed": True, "schedule_projection": True,
+                       "accept_additional_baseline_loss": additional_baseline}
         checked = mpp.preview_import(**import_args)
         self.assertTrue(checked.get("canCommit"), checked)
         revision = mpp.commit_import(**import_args, preview_token=checked["previewToken"], request_id=str(uuid4()))
@@ -568,6 +586,66 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
                                  {"code": "native_schedule_calendar_forbidden"})
         finally:
             frappe.set_user("Administrator")
+
+    def test_protected_internal_export_keeps_frozen_schedule_and_rechecks_download_access(self):
+        from dinext_msproject.api import mpp_export
+
+        project, revision = self.import_schedule(additional_baseline=True)
+        profile = self.publish_profile("internal-export")
+        verifier, key, config = self.verifier(purpose="internal")
+        external_verifier, _, external_config = self.verifier()
+        request = {"project_id": project.name, "request_id": str(uuid4()), "source_revision": revision["sourceRevision"],
+                   "schedule_revision_id": revision["scheduleRevisionId"], "profile_id": profile}
+        start = mpp_export.start_internal_schedule_export
+
+        with patch.dict(frappe.conf, {**config, **external_config}):
+            started = start(**request)
+            self.assertIn("exportId", started, started)
+            self.assertNotIn("manifest", started)
+            self.assertEqual(started, start(**request))
+            job = started["exportId"]
+            self.assertEqual(mpp_export.download_internal_export(job), {"code": "export_not_ready"})
+            self.assertEqual(mpp_export.load_internal_export_manifest(job), {"code": "forbidden"})
+            task = frappe.get_doc("Task", revision["taskIds"]["10"])
+            task.subject = "Updated following the export request"
+            task.save()
+            self.assertEqual(started, start(**request))
+            self.assertEqual(start(**{**request, "schedule_revision_id": str(uuid4())}), {"code": "request_id_reused"})
+
+            try:
+                frappe.set_user(external_verifier)
+                self.assertEqual(mpp_export.load_internal_export_manifest(job), {"code": "forbidden"})
+                self.assertEqual(mpp_export.load_contractor_export_manifest(job), {"code": "export_not_found"})
+                frappe.set_user(verifier)
+                worker = mpp_export.load_internal_export_manifest(job)
+                self.assertEqual(worker.get("manifestSha256"), started["manifestSha256"], worker)
+                self.assertNotIn(task.subject, worker["manifest"])
+                output = signed_output(worker["manifest"], key, internal=True)
+                self.assertEqual(mpp_export.download_internal_export(job), {"code": "forbidden"})
+                self.assertEqual(mpp_export.finish_internal_export(job, **signed_output(worker["manifest"], key)),
+                                 {"code": "invalid_export_verification"})
+                completed = mpp_export.finish_internal_export(job, **output)
+                self.assertEqual(completed, {"exportId": job, "state": "ready", "artifactSha256": hashlib.sha256(SOURCE).hexdigest()})
+                self.assertEqual(completed, mpp_export.finish_internal_export(job, **output))
+                replacement = signed_output(worker["manifest"], key, SOURCE + b"X", internal=True)
+                self.assertEqual(mpp_export.finish_internal_export(job, **replacement), {"code": "export_already_finalized"})
+            finally:
+                frappe.set_user("Administrator")
+
+            download = mpp_export.download_internal_export(job)
+            self.assertEqual(download.data, SOURCE)
+            self.assertEqual(download.headers["Cache-Control"], "private, no-store")
+            receipt = mpp_export.download_internal_export(job, part="report").json
+            self.assertEqual(receipt["artifactSha256"], completed["artifactSha256"])
+            self.assertEqual(receipt["scheduleRevisionId"], revision["scheduleRevisionId"])
+            self.assertEqual(receipt["profile"]["profileId"], profile)
+            self.assertIn("additionalBaselines", receipt["omittedFields"])
+            self.assertEqual(receipt["warnings"], ["additional_baseline_in_source_only"])
+            row = frappe.db.get_value("MS Project Export Snapshot", job, ["manifest_json", "receipt_ciphertext"], as_dict=True)
+            self.assertNotEqual(row.manifest_json, worker["manifest"])
+            self.assertNotIn(receipt["artifactSha256"], row.receipt_ciphertext)
+            frappe.db.set_value("File", revision["sourceFileId"], "is_private", 0)
+            self.assertEqual(mpp_export.download_internal_export(job), {"code": "schedule_source_forbidden"})
 
     def test_current_role_and_published_profile_guard_frozen_retry(self):
         from dinext_msproject.api.mpp_export import start_contractor_schedule_export, start_schedule_export

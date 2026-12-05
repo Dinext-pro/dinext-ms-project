@@ -255,6 +255,22 @@ def _check_token_format(preview_token: str) -> None:
         raise ExchangeError("invalid_preview_token", 422)
 
 
+def schedule_source_warnings(project_id: str, schedule_revision_id: str, source_sha256: str) -> list[str]:
+    """Read source-only fields from the matching initial import review."""
+    receipt = frappe.db.get_value(_IMPORT, {"project": project_id}, ("response_json", "review_json"), as_dict=True)
+    if receipt is None:
+        return []
+    try:
+        result = json.loads(receipt.response_json)
+        if result.get("scheduleRevisionId") != schedule_revision_id or result.get("sourceSha256") != source_sha256:
+            return []
+        issues = json.loads(receipt.review_json)["issues"]
+        warning = "additional_baseline_in_source_only"
+        return [warning] if any(item["code"] == warning for item in issues) else []
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ExchangeError("import_receipt_corrupt", 409) from error
+
+
 def _import_error(error) -> dict[str, str]:
     if not isinstance(error, ExchangeError):
         frappe.clear_last_message()

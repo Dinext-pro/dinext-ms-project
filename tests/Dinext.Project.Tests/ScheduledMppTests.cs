@@ -137,17 +137,19 @@ public sealed class ScheduledMppTests
             ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind));
     }
 
-    [Fact]
-    public void ContractorSignatureBindsTheReleaseAndTheVerified2019Binary()
+    [Theory]
+    [InlineData(true, "contractor")]
+    [InlineData(false, "internal")]
+    public void ScheduleSignatureBindsThePurposeAndTheVerified2019Binary(bool contractor, string purpose)
     {
         using var signer = RSA.Create(2048);
         var manifestHash = new string('a', 64);
         var artifactHash = new string('b', 64);
         const string nativeFormat = "MSProject.MPP.14";
         var writer = new DesktopVersion(2019, "16.0", "16.0.14334.21048", "x64", EditionConfirmed: true);
-        var signature = ContractorVerification.Sign(signer, Revision, manifestHash, artifactHash, nativeFormat, writer);
+        var signature = ScheduleVerification.Sign(signer, Revision, manifestHash, artifactHash, nativeFormat, writer, contractor);
         var signedMessage = Encoding.UTF8.GetBytes(
-            $"Dinext contractor MPP v1\n9bc19926-eff0-4871-acf6-142ea96c4560\n{manifestHash}\n{artifactHash}\n" +
+            $"Dinext {purpose} MPP v1\n9bc19926-eff0-4871-acf6-142ea96c4560\n{manifestHash}\n{artifactHash}\n" +
             "MSProject.MPP.14\n2019\n16.0\n16.0.14334.21048\nx64\ntrue");
 
         Assert.True(signer.VerifyData(signedMessage, Convert.FromBase64String(signature),
@@ -163,9 +165,9 @@ public sealed class ScheduledMppTests
     [InlineData("ProjectPro2019Retail,ProjectPro2021Volume", false)]
     [InlineData("ProjectPro2024Volume", false)]
     [InlineData(null, false)]
-    public void ContractorEditionRequiresOneProject2019ClickToRunProduct(string? installedProducts, bool expected)
+    public void AttestationRequiresOneProject2019ClickToRunProduct(string? installedProducts, bool expected)
     {
-        Assert.Equal(expected, ContractorVerification.HasSingle2019Edition(installedProducts));
+        Assert.Equal(expected, ScheduleVerification.HasSingle2019Edition(installedProducts));
     }
 
     [Fact]

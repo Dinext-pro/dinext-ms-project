@@ -1,4 +1,4 @@
-"""Freeze native MPP exports and deliver verified contractor copies."""
+"""Freeze native MPP exports and deliver verified internal and contractor copies."""
 
 import hashlib
 import hmac
@@ -22,22 +22,26 @@ from dinext_msproject.frappe_store import FrappeExchangeStore
 from dinext_msproject.mpp_export import (
     CONTRACTOR_PROJECTION_VERSION,
     ContractorVerification,
-    ContractorWriter,
+    NativeWriter,
+    ScheduleVerification,
     contractor_identity_map,
     contractor_schedule_manifest,
-    contractor_verifier_key_hash,
     draft_manifest,
     export_job_binding,
     open_export_value,
     schedule_manifest,
     seal_export_value,
+    verifier_key_hash,
     verify_contractor_output,
+    verify_schedule_output,
 )
 from dinext_msproject.mpp_native_export import validate_working_week
 
 _EXPORT = "MS Project Export Snapshot"
 _CONTRACTOR_EXPORTER = "MS Project Contractor Exporter"
 _CONTRACTOR_PURPOSE = "contractor-export"
+_INTERNAL_PURPOSE = "internal-export"
+_ExportPurpose = Literal["contractor-export", "internal-export"]
 _DINEXT_SOURCE = "dinext-draft"
 _EXPORT_ID = re.compile(r"[a-f0-9]{64}")
 _JOB_FIELDS = ("actor", "project", "source_revision", "policy_json", "manifest_json")
@@ -75,7 +79,7 @@ class _ContractorExportResult(_ScheduleExportResult):
     exportId: str
 
 
-class _ContractorExportJob(_ExportInfo):
+class _ManagedScheduleExportJob(_ExportInfo):
     exportId: str
     scheduleRevisionId: str
 
@@ -91,16 +95,17 @@ class _VerifierEnrollment(TypedDict):
     pin: str
 
 
-class _ContractorWorkerManifest(TypedDict):
+class _WorkerManifest(TypedDict):
     exportId: str
     manifest: str
     manifestSha256: str
 
 
-class _AuthorizedContractorJob(TypedDict):
+class _AuthorizedExportJob(TypedDict):
     binding: str
     manifest: str
     policy: dict
+    sourceRevision: str
     schedule: dict | None
     scope: NativeExportScope | None
 
@@ -113,6 +118,10 @@ class _ContractorReceiptProfile(TypedDict):
     rulesVersion: str
 
 
+class _InternalReceiptProfile(_ExportPolicy):
+    purpose: Literal["internal-export"]
+
+
 class _DinextSourceReceipt(TypedDict):
     origin: Literal["dinext"]
     revision: str
@@ -123,20 +132,37 @@ class _OptionalReceiptSource(TypedDict, total=False):
     source: _DinextSourceReceipt
 
 
-class _ContractorReceipt(_OptionalReceiptSource):
+class _NativeReceipt(TypedDict):
     schemaVersion: Literal[1]
     state: Literal["ready"]
-    status: Literal["draft"]
     revisionId: str
     verifiedAt: str
     manifestSha256: str
     artifactSha256: str
     nativeFormat: str
-    writer: ContractorWriter
-    profile: _ContractorReceiptProfile
+    writer: NativeWriter
     composition: dict[str, int]
+
+
+class _ContractorReceipt(_NativeReceipt, _OptionalReceiptSource):
+    status: Literal["draft"]
+    profile: _ContractorReceiptProfile
     omittedFields: list[str]
     warnings: list[str]
+
+
+class _InternalReceipt(_NativeReceipt):
+    scheduleRevisionId: str
+    sourceRevision: str
+    profile: _InternalReceiptProfile
+    omittedFields: list[str]
+    warnings: list[str]
+
+
+class _InternalExportCompletion(TypedDict):
+    exportId: str
+    state: Literal["ready"]
+    artifactSha256: str
 
 
 @frappe.whitelist(methods=["POST"])
@@ -150,7 +176,7 @@ def start_draft_export(
         if confirmed_draft is not True:
             raise exchange.ExchangeError("draft_confirmation_required", 422)
         request_id = exchange._uuid(request_id)
-        profile = profile_service.resolve(project_id, "internal-export", profile_id, lock=True)
+        profile = profile_service.resolve(project_id, _INTERNAL_PURPOSE, profile_id, lock=True)
         _check_profile(profile["profile"])
         policy = {key: profile[key] for key in _POLICY_FIELDS}
         with store.write_scope(project_id):
@@ -173,10 +199,19 @@ def start_schedule_export(
 
 
 @frappe.whitelist(methods=["POST"])
+def start_internal_schedule_export(
+    project_id: str, request_id: str, schedule_revision_id: str, source_revision: str, profile_id: str | None = None,
+) -> _ManagedScheduleExportJob | dict[str, str]:
+    """Freeze an internal schedule for delivery by the enrolled Project verifier."""
+    return _start_schedule_export(project_id, request_id, schedule_revision_id, source_revision, profile_id,
+                                  protected_internal=True)
+
+
+@frappe.whitelist(methods=["POST"])
 def start_contractor_schedule_export(
     project_id: str, request_id: str, schedule_revision_id: str, source_revision: str,
     confirmed_draft: bool = False, profile_id: str | None = None,
-) -> _ContractorExportResult | _ContractorExportJob | dict[str, str]:
+) -> _ContractorExportResult | _ManagedScheduleExportJob | dict[str, str]:
     """Freeze a sanitized contractor copy of a confirmed draft schedule revision."""
     return _start_schedule_export(project_id, request_id, schedule_revision_id, source_revision, profile_id,
                                   contractor=True, confirmed_draft=confirmed_draft)
@@ -195,7 +230,7 @@ def start_dinext_contractor_schedule_export(
         project_id = store.read_project(project_id).name
         if confirmed_draft is not True:
             raise exchange.ExchangeError("draft_confirmation_required", 422)
-        enrollment = _require_verifier_enrollment()
+        enrollment = _require_verifier_enrollment(_CONTRACTOR_PURPOSE)
         request_id = exchange._uuid(request_id)
         working_week = validate_working_week(working_week)
         policy = _schedule_export_policy(project_id, _CONTRACTOR_PURPOSE, profile_id)
@@ -232,7 +267,7 @@ def _replay_dinext_export(export_id: str, previous, project_id: str, enrollment:
             or saved.get("sourceKind") != _DINEXT_SOURCE or old_intent not in (None, intent)
             or any(saved.get(key) != policy[key] for key in _POLICY_FIELDS)):
         raise exchange.ExchangeError("request_id_reused", 409)
-    manifest = _contractor_job(export_id, enrollment, existing=previous)["manifest"]
+    manifest = _verified_job(export_id, enrollment, _CONTRACTOR_PURPOSE, existing=previous)["manifest"]
     if old_intent is None:
         # Earlier native jobs already recorded the explicit week in their authenticated manifest.
         days = json.loads(manifest)["snapshot"]["model"]["weekdays"]
@@ -245,25 +280,33 @@ def _replay_dinext_export(export_id: str, previous, project_id: str, enrollment:
 
 def _start_schedule_export(
     project_id: str, request_id: str, schedule_revision_id: str, source_revision: str, profile_id: str | None,
-    *, contractor: bool = False, confirmed_draft: bool = False,
-) -> _ScheduleExportResult | _ContractorExportResult | _ContractorExportJob | dict[str, str]:
+    *, contractor: bool = False, confirmed_draft: bool = False, protected_internal: bool = False,
+) -> _ScheduleExportResult | _ContractorExportResult | _ManagedScheduleExportJob | dict[str, str]:
     savepoint = "dinext_msp_schedule_export"
     frappe.db.savepoint(savepoint)
     try:
         enrollment = None
+        purpose = _CONTRACTOR_PURPOSE if contractor else _INTERNAL_PURPOSE
         if contractor:
             store = FrappeExchangeStore()
             _require_contractor_export(store.actor)
             store.read_project(project_id)
             if confirmed_draft is not True:
                 raise exchange.ExchangeError("draft_confirmation_required", 422)
-            enrollment = _verifier_enrollment()
+            enrollment = _verifier_enrollment(purpose)
         else:
             store = _authorized_store(project_id)
+            if protected_internal:
+                enrollment = _require_verifier_enrollment(purpose)
+                _require_independent_verifier(store.actor, enrollment)
         request_id = exchange._uuid(request_id)
         schedule_revision_id = exchange._uuid(schedule_revision_id)
-        purpose = _CONTRACTOR_PURPOSE if contractor else "internal-export"
         policy = _schedule_export_policy(project_id, purpose, profile_id)
+        export_id = _request_key(store, project_id, request_id)
+        if protected_internal:
+            replay = _replay_internal_export(export_id, project_id, source_revision, schedule_revision_id, policy, enrollment)
+            if replay is not None:
+                return replay
         with store.write_scope(project_id):
             if store.revision(project_id) != source_revision:
                 raise exchange.ExchangeError("stale_revision", 409)
@@ -273,20 +316,49 @@ def _start_schedule_export(
             inputs = {**policy, "scheduleRevisionId": schedule_revision_id, "scheduleHash": schedule["scheduleHash"]}
             if contractor:
                 inputs.update(purpose=purpose, contractorProjectionVersion=CONTRACTOR_PROJECTION_VERSION)
-                if enrollment is not None:
-                    inputs["verifierPin"] = enrollment["pin"]
+            if enrollment is not None:
+                inputs.update(purpose=purpose, verifierPin=enrollment["pin"])
+            if protected_internal:
+                inputs["sourceWarnings"] = mpp.schedule_source_warnings(project_id, schedule_revision_id, schedule["sourceSha256"])
             build_manifest = contractor_schedule_manifest if contractor else schedule_manifest
             manifest = _freeze(store, project_id, request_id, source_revision, inputs,
                                lambda edition: build_manifest(edition, schedule["recalculated"]))
+        if enrollment is not None:
+            return _managed_schedule_result(export_id, source_revision, schedule_revision_id, policy, manifest)
         result = {**_result(source_revision, policy, manifest), "scheduleRevisionId": schedule_revision_id}
         if contractor:
-            result["exportId"] = _request_key(store, project_id, request_id)
-            if enrollment is not None:
-                del result["manifest"]
+            result["exportId"] = export_id
         return result
+    except (frappe.QueryDeadlockError, frappe.QueryTimeoutError, frappe.DuplicateEntryError):
+        frappe.db.rollback()
+        return _error(exchange.ExchangeError("export_busy", 409))
     except exchange.ExchangeError as error:
         frappe.db.rollback(save_point=savepoint)
         return _error(error)
+
+
+def _replay_internal_export(export_id: str, project_id: str, source_revision: str, schedule_revision_id: str,
+                            current: _ExportPolicy, enrollment: _VerifierEnrollment) -> _ManagedScheduleExportJob | None:
+    # Recheck the export row under lock after the schedule and file, as in a new freeze.
+    previous = frappe.db.get_value(_EXPORT, export_id, _JOB_FIELDS, as_dict=True)
+    if previous is None:
+        return None
+    saved = json.loads(previous.policy_json)
+    if (previous.actor != frappe.session.user or previous.project != project_id or previous.source_revision != source_revision
+            or saved.get("purpose") != _INTERNAL_PURPOSE or saved.get("profileId") != current["profileId"]
+            or saved.get("scheduleRevisionId") != schedule_revision_id):
+        raise exchange.ExchangeError("request_id_reused", 409)
+    job = _verified_job(export_id, enrollment, _INTERNAL_PURPOSE, existing=previous)
+    policy = {key: saved[key] for key in _POLICY_FIELDS}
+    return _managed_schedule_result(export_id, source_revision, schedule_revision_id, policy, job["manifest"])
+
+
+def _managed_schedule_result(export_id: str, source_revision: str, schedule_revision_id: str,
+                             policy: _ExportPolicy, manifest: str) -> _ManagedScheduleExportJob:
+    return {
+        "exportId": export_id, "scheduleRevisionId": schedule_revision_id, "sourceRevision": source_revision,
+        "policy": policy, "manifestSha256": hashlib.sha256(manifest.encode("utf-8")).hexdigest(),
+    }
 
 
 def _schedule_export_policy(project_id: str, purpose: str, profile_id: str | None) -> _ExportPolicy:
@@ -299,11 +371,21 @@ def _schedule_export_policy(project_id: str, purpose: str, profile_id: str | Non
 
 
 @frappe.whitelist(methods=["POST"])
-def load_contractor_export_manifest(export_id: str) -> _ContractorWorkerManifest | dict[str, str]:
+def load_contractor_export_manifest(export_id: str) -> _WorkerManifest | dict[str, str]:
     """Give an enrolled verifier the projection for one managed export."""
+    return _load_export_manifest(export_id, _CONTRACTOR_PURPOSE)
+
+
+@frappe.whitelist(methods=["POST"])
+def load_internal_export_manifest(export_id: str) -> _WorkerManifest | dict[str, str]:
+    """Give the enrolled internal verifier the frozen schedule."""
+    return _load_export_manifest(export_id, _INTERNAL_PURPOSE)
+
+
+def _load_export_manifest(export_id: str, purpose: _ExportPurpose) -> _WorkerManifest | dict[str, str]:
     try:
-        enrollment = _require_verifier_enrollment()
-        job = _contractor_job(export_id, enrollment, by_verifier=True)
+        enrollment = _require_verifier_enrollment(purpose)
+        job = _verified_job(export_id, enrollment, purpose, by_verifier=True)
         manifest = job["manifest"]
         return {"exportId": export_id, "manifest": manifest, "manifestSha256": hashlib.sha256(manifest.encode()).hexdigest()}
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
@@ -317,14 +399,31 @@ def load_contractor_export_manifest(export_id: str) -> _ContractorWorkerManifest
 def finish_contractor_export(export_id: str, artifact_base64: str,
                              report: "ContractorVerification") -> _ContractorReceipt | dict[str, str]:
     """Store the artifact once its native writer attestation has been checked."""
-    savepoint = "dinext_msp_finish_contractor_export"
+    return _finish_export(export_id, artifact_base64, report, _CONTRACTOR_PURPOSE)
+
+
+@frappe.whitelist(methods=["POST"])
+def finish_internal_export(export_id: str, artifact_base64: str,
+                           report: "ScheduleVerification") -> _InternalExportCompletion | dict[str, str]:
+    """Store the internal artifact after verifying its native writer attestation."""
+    result = _finish_export(export_id, artifact_base64, report, _INTERNAL_PURPOSE)
+    if "code" in result:
+        return result
+    return {"exportId": export_id, "state": result["state"], "artifactSha256": result["artifactSha256"]}
+
+
+def _finish_export(export_id: str, artifact_base64: str, report: ContractorVerification | ScheduleVerification,
+                   purpose: _ExportPurpose) -> _ContractorReceipt | _InternalReceipt | dict[str, str]:
+    savepoint = "dinext_msp_finish_export"
     frappe.db.savepoint(savepoint)
     try:
-        enrollment = _require_verifier_enrollment()
-        job = _contractor_job(export_id, enrollment, by_verifier=True)
+        enrollment = _require_verifier_enrollment(purpose)
+        job = _verified_job(export_id, enrollment, purpose, by_verifier=True)
         manifest, binding, schedule = job["manifest"], job["binding"], job["schedule"]
-        artifact = verify_contractor_output(manifest, report, artifact_base64, public_key=enrollment["publicKey"],
-                                           max_bytes=min(get_max_file_size(), _MAX_ARTIFACT_BYTES))
+        contractor = purpose == _CONTRACTOR_PURPOSE
+        verify = verify_contractor_output if contractor else verify_schedule_output
+        artifact = verify(manifest, report, artifact_base64, public_key=enrollment["publicKey"],
+                          max_bytes=min(get_max_file_size(), _MAX_ARTIFACT_BYTES))
         encryption_key = frappe.conf.get("encryption_key")
         previous = frappe.db.get_value(_EXPORT, export_id, "receipt_ciphertext", for_update=True)
         if previous:
@@ -332,10 +431,13 @@ def finish_contractor_export(export_id: str, artifact_base64: str,
             if receipt["artifactSha256"] != report["artifactSha256"]:
                 raise exchange.ExchangeError("export_already_finalized", 409)
             return receipt
-        receipt = _contractor_receipt(manifest, job["policy"], report)
+        receipt = (_contractor_receipt(manifest, job["policy"], report) if contractor
+                   else _internal_receipt(manifest, job["policy"], report, job["sourceRevision"]))
         evidence = {"summary": receipt, "verification": report}
         if schedule is not None:
-            evidence.update(sourceSha256=schedule["sourceSha256"], aliases=contractor_identity_map(schedule["recalculated"]))
+            evidence["sourceSha256"] = schedule["sourceSha256"]
+            if contractor:
+                evidence["aliases"] = contractor_identity_map(schedule["recalculated"])
         else:
             evidence["sourceScope"] = job["scope"]
         # Frappe Document/DocShare access must never reveal plaintext artifacts or receipts.
@@ -354,18 +456,28 @@ def finish_contractor_export(export_id: str, artifact_base64: str,
 
 @frappe.whitelist(methods=["GET"])
 def download_contractor_export(export_id: str, part: str = "mpp") -> Response | dict[str, str]:
+    return _download_export(export_id, part, _CONTRACTOR_PURPOSE)
+
+
+@frappe.whitelist(methods=["GET"])
+def download_internal_export(export_id: str, part: str = "mpp") -> Response | dict[str, str]:
+    return _download_export(export_id, part, _INTERNAL_PURPOSE)
+
+
+def _download_export(export_id: str, part: str, purpose: _ExportPurpose) -> Response | dict[str, str]:
     """Download an owned result after rechecking its current scope and profile."""
     try:
         if part not in ("mpp", "report"):
             raise exchange.ExchangeError("invalid_export_part", 422)
-        job = _contractor_job(export_id, _require_verifier_enrollment())
+        job = _verified_job(export_id, _require_verifier_enrollment(purpose), purpose)
         fields = ["receipt_ciphertext"] + (["artifact_ciphertext"] if part == "mpp" else [])
         result = frappe.db.get_value(_EXPORT, export_id, fields, as_dict=True, for_update=True)
         if not result or not result.receipt_ciphertext:
             raise exchange.ExchangeError("export_not_ready", 409)
         encryption_key = frappe.conf.get("encryption_key")
         receipt = json.loads(open_export_value(encryption_key, job["binding"], "receipt", result.receipt_ciphertext))["summary"]
-        stem = f"contractor-schedule-draft-{receipt['revisionId']}"
+        label = "contractor-schedule-draft" if purpose == _CONTRACTOR_PURPOSE else "internal-schedule"
+        stem = f"{label}-{receipt['revisionId']}"
         if part == "report":
             content, filename, media_type = json.dumps(receipt), f"{stem}.json", "application/json"
         else:
@@ -385,9 +497,10 @@ def download_contractor_export(export_id: str, part: str = "mpp") -> Response | 
         return _error(error)
 
 
-def _verifier_enrollment() -> _VerifierEnrollment | None:
-    configured_user = frappe.conf.get("ms_project_contractor_verifier_user")
-    public_key = frappe.conf.get("ms_project_contractor_verifier_public_key")
+def _verifier_enrollment(purpose: _ExportPurpose) -> _VerifierEnrollment | None:
+    prefix = "ms_project_contractor_verifier" if purpose == _CONTRACTOR_PURPOSE else "ms_project_internal_verifier"
+    configured_user = frappe.conf.get(f"{prefix}_user")
+    public_key = frappe.conf.get(f"{prefix}_public_key")
     if configured_user is None and public_key is None:
         return None
     if not exchange._valid_line(configured_user) or not public_key:
@@ -395,24 +508,29 @@ def _verifier_enrollment() -> _VerifierEnrollment | None:
     user = frappe.db.get_value("User", {"name": configured_user, "enabled": 1}, "name")
     if not user or user in ("Administrator", "Guest") or _contractor_role_assigned(user) or "System Manager" in frappe.get_roles(user):
         raise exchange.ExchangeError("export_verifier_unconfigured", 409)
-    return {"user": user, "publicKey": public_key, "pin": exchange._digest([user, contractor_verifier_key_hash(public_key)])}
+    return {"user": user, "publicKey": public_key, "pin": exchange._digest([user, verifier_key_hash(public_key)])}
 
 
-def _require_verifier_enrollment() -> _VerifierEnrollment:
-    enrollment = _verifier_enrollment()
+def _require_verifier_enrollment(purpose: _ExportPurpose) -> _VerifierEnrollment:
+    enrollment = _verifier_enrollment(purpose)
     if enrollment is None:
         raise exchange.ExchangeError("export_verifier_unconfigured", 409)
     return enrollment
 
 
-def _contractor_job(export_id: str, enrollment: _VerifierEnrollment, *, by_verifier: bool = False,
-                    existing=None) -> _AuthorizedContractorJob:
+def _require_independent_verifier(issuer: str, enrollment: _VerifierEnrollment) -> None:
+    if issuer == enrollment["user"]:
+        raise exchange.ExchangeError("export_verifier_unconfigured", 409)
+
+
+def _verified_job(export_id: str, enrollment: _VerifierEnrollment, purpose: _ExportPurpose, *, by_verifier: bool = False,
+                  existing=None) -> _AuthorizedExportJob:
     actor = frappe.session.user
     if by_verifier:
         if actor != enrollment["user"]:
             raise exchange.ExchangeError("forbidden", 403)
     else:
-        _require_contractor_export(actor)
+        _require_export_permission(actor, purpose)
     if not isinstance(export_id, str) or not _EXPORT_ID.fullmatch(export_id):
         raise exchange.ExchangeError("export_not_found", 404)
     filters = {"name": export_id} if by_verifier else {"name": export_id, "actor": actor}
@@ -420,17 +538,19 @@ def _contractor_job(export_id: str, enrollment: _VerifierEnrollment, *, by_verif
     if not job:
         raise exchange.ExchangeError("export_not_found", 404)
     policy = json.loads(job.policy_json)
-    if policy.get("purpose") != _CONTRACTOR_PURPOSE or not policy.get("verifierPin"):
+    if policy.get("purpose") != purpose or not policy.get("verifierPin"):
         raise exchange.ExchangeError("export_not_found", 404)
     if policy["verifierPin"] != enrollment["pin"]:
         raise exchange.ExchangeError("export_verifier_changed", 409)
+    _require_independent_verifier(job.actor, enrollment)
     binding = export_job_binding(export_id, job.actor, job.project, job.source_revision, policy)
     manifest, scope = _open_job_source(binding, job.manifest_json, policy.get("sourceKind") == _DINEXT_SOURCE)
     with _read_as_issuer(job.actor) if by_verifier else nullcontext():
-        schedule = _check_current_export_access(job, policy, scope)
+        schedule = _check_current_export_access(job, policy, scope, purpose)
     if frappe.db.get_value(_EXPORT, filters, _JOB_FIELDS, as_dict=True, for_update=True) != job:
         raise exchange.ExchangeError("export_source_changed", 409)
-    return {"binding": binding, "manifest": manifest, "policy": policy, "schedule": schedule, "scope": scope}
+    return {"binding": binding, "manifest": manifest, "policy": policy, "sourceRevision": job.source_revision,
+            "schedule": schedule, "scope": scope}
 
 
 @contextmanager
@@ -445,38 +565,47 @@ def _read_as_issuer(issuer: str):
         frappe.session.user, frappe.local.cache, frappe.local.role_permissions, frappe.local.user_perms = previous
 
 
-def _check_current_export_access(job, policy: dict, scope: NativeExportScope | None) -> dict | None:
-    _require_contractor_export(job.actor)
+def _check_current_export_access(job, policy: dict, scope: NativeExportScope | None, purpose: _ExportPurpose) -> dict | None:
+    _require_export_permission(job.actor, purpose)
     if not frappe.db.get_value("User", job.actor, "enabled"):
         raise exchange.ExchangeError("forbidden", 403)
     try:
-        current = profile_service.resolve(job.project, _CONTRACTOR_PURPOSE, policy["profileId"], lock=True)
+        current = profile_service.resolve(job.project, purpose, policy["profileId"], lock=True)
     except exchange.ExchangeError as error:
         if error.code not in ("profile_not_available", "profile_incompatible"):
             raise
         raise exchange.ExchangeError("export_profile_changed", 409) from error
-    if (policy.get("contractorProjectionVersion") != CONTRACTOR_PROJECTION_VERSION
+    contractor = purpose == _CONTRACTOR_PURPOSE
+    if ((contractor and policy.get("contractorProjectionVersion") != CONTRACTOR_PROJECTION_VERSION)
             or any(current[key] != policy[key] for key in ("profileHash", "templateVersion", "rulesVersion"))):
         raise exchange.ExchangeError("export_profile_changed", 409)
     if scope is not None:
         check_native_export_scope(job.project, scope)
         return None
-    schedule = mpp.revision_schedule(job.project, policy["scheduleRevisionId"], lock=True, frozen_export=True)
+    schedule = mpp.revision_schedule(job.project, policy["scheduleRevisionId"], lock=True,
+                                     require_task_export=not contractor, frozen_export=True)
     if schedule["scheduleHash"] != policy["scheduleHash"] or schedule["sourceRevision"] != job.source_revision:
         raise exchange.ExchangeError("export_source_changed", 409)
     return schedule
+
+
+def _native_receipt(model: dict, report: ContractorVerification | ScheduleVerification) -> _NativeReceipt:
+    return {
+        "schemaVersion": 1, "state": "ready", "revisionId": report["revisionId"],
+        "verifiedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "manifestSha256": report["manifestSha256"], "artifactSha256": report["artifactSha256"],
+        "nativeFormat": report["nativeFormat"], "writer": report["writer"],
+        "composition": {key: len(model[key]) for key in ("tasks", "dependencies", "resources", "assignments", "exceptions")},
+    }
 
 
 def _contractor_receipt(manifest: str, policy: dict, report: ContractorVerification) -> _ContractorReceipt:
     snapshot = json.loads(manifest)["snapshot"]
     model = snapshot["model"]
     receipt: _ContractorReceipt = {
-        "schemaVersion": 1, "state": "ready", "status": "draft", "revisionId": report["revisionId"],
-        "verifiedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "manifestSha256": report["manifestSha256"], "artifactSha256": report["artifactSha256"],
-        "nativeFormat": report["nativeFormat"], "writer": report["writer"],
+        **_native_receipt(model, report),
+        "status": "draft",
         "profile": {"purpose": _CONTRACTOR_PURPOSE, **{key: policy[key] for key in _POLICY_FIELDS if key != "profileId"}},
-        "composition": {key: len(model[key]) for key in ("tasks", "dependencies", "resources", "assignments", "exceptions")},
         "omittedFields": ["attachments", "contacts", "costs", "externalLinks", "internalIdentifiers", "notes", "rates"],
         "warnings": ["schedule_labels_replaced"],
     }
@@ -485,6 +614,24 @@ def _contractor_receipt(manifest: str, policy: dict, report: ContractorVerificat
                              "calendarSha256": exchange._digest(
                                  [snapshot["projectCalendar"], model["weekdays"], model["exceptions"]])}
     return receipt
+
+
+def _internal_receipt(manifest: str, policy: dict, report: ScheduleVerification, source_revision: str) -> _InternalReceipt:
+    return {
+        **_native_receipt(json.loads(manifest)["snapshot"]["model"], report),
+        "scheduleRevisionId": policy["scheduleRevisionId"],
+        "sourceRevision": source_revision,
+        "profile": {"purpose": _INTERNAL_PURPOSE, **{key: policy[key] for key in _POLICY_FIELDS}},
+        "omittedFields": ["additionalBaselines", "documentMetadataOutsideSchedule"],
+        "warnings": policy.get("sourceWarnings", []),
+    }
+
+
+def _require_export_permission(actor: str, purpose: _ExportPurpose) -> None:
+    if purpose == _CONTRACTOR_PURPOSE:
+        _require_contractor_export(actor)
+    else:
+        _require_task_export()
 
 
 def _require_contractor_export(actor: str) -> None:
@@ -503,9 +650,13 @@ def _contractor_role_assigned(actor: str) -> bool:
 def _authorized_store(project_id: str) -> FrappeExchangeStore:
     store = FrappeExchangeStore()
     store.read_project(project_id)
+    _require_task_export()
+    return store
+
+
+def _require_task_export() -> None:
     if not frappe.has_permission("Task", "export") and not can_export("Task", is_owner=True):
         raise exchange.ExchangeError("forbidden", 403)
-    return store
 
 
 def _freeze(store, project_id, request_id, source_revision, inputs, make_manifest, *, scope: NativeExportScope | None = None):

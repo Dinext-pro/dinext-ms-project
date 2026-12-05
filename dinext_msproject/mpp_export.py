@@ -23,7 +23,7 @@ _DESKTOP_VERSION = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}")
 _ExportComponent = Literal["artifact", "manifest", "receipt"]
 
 
-class ContractorWriter(TypedDict):
+class NativeWriter(TypedDict):
     edition: Literal[2019]
     version: str
     build: str
@@ -31,18 +31,26 @@ class ContractorWriter(TypedDict):
     editionConfirmed: Literal[True]
 
 
-class ContractorVerification(TypedDict):
+class _VerificationFields(TypedDict):
     schemaVersion: Literal[1]
-    kind: Literal["contractor-schedule"]
     revisionId: str
     manifestSha256: str
     artifactSha256: str
-    writer: ContractorWriter
+    writer: NativeWriter
     passed: Literal[True]
     verifiedReadOnly: Literal[True]
-    contractorFieldsVerified: Literal[True]
     nativeFormat: Literal["MSProject.MPP.14"]
     signature: str
+
+
+class ContractorVerification(_VerificationFields):
+    kind: Literal["contractor-schedule"]
+    contractorFieldsVerified: Literal[True]
+
+
+class ScheduleVerification(_VerificationFields):
+    kind: Literal["schedule"]
+    contractorFieldsVerified: Literal[False]
 
 
 def export_job_binding(export_id: str, issuer: str, project: str, source_revision: str, policy: dict) -> str:
@@ -76,7 +84,7 @@ def _export_cipher(key: str | None) -> Fernet:
         raise ExchangeError("export_storage_unavailable", 409) from error
 
 
-def _contractor_public_key(public_key: str | None) -> rsa.RSAPublicKey:
+def _verifier_public_key(public_key: str | None) -> rsa.RSAPublicKey:
     if not isinstance(public_key, str) or not public_key:
         raise ExchangeError("export_verifier_unconfigured", 409)
     try:
@@ -88,21 +96,36 @@ def _contractor_public_key(public_key: str | None) -> rsa.RSAPublicKey:
     return key
 
 
-def contractor_verifier_key_hash(public_key: str) -> str:
-    key = _contractor_public_key(public_key)
+def verifier_key_hash(public_key: str) -> str:
+    key = _verifier_public_key(public_key)
     return sha256(key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
 
 
 def verify_contractor_output(
     manifest: str, report: ContractorVerification, artifact_base64: str, *, public_key: str | None, max_bytes: int,
 ) -> bytes:
+    return _verify_native_output(manifest, report, artifact_base64, public_key=public_key, max_bytes=max_bytes, contractor=True)
+
+
+def verify_schedule_output(
+    manifest: str, report: ScheduleVerification, artifact_base64: str, *, public_key: str | None, max_bytes: int,
+) -> bytes:
+    return _verify_native_output(manifest, report, artifact_base64, public_key=public_key, max_bytes=max_bytes, contractor=False)
+
+
+def _verify_native_output(
+    manifest: str, report: ContractorVerification | ScheduleVerification, artifact_base64: str, *,
+    public_key: str | None, max_bytes: int, contractor: bool,
+) -> bytes:
+    kind = "contractor-schedule" if contractor else "schedule"
     if (not isinstance(report, dict) or set(report) != ContractorVerification.__required_keys__
             or type(report["schemaVersion"]) is not int or report["schemaVersion"] != 1
-            or report["kind"] != "contractor-schedule" or report["nativeFormat"] != _NATIVE_FORMAT
-            or not all(report[flag] is True for flag in ("passed", "verifiedReadOnly", "contractorFieldsVerified"))):
+            or report["kind"] != kind or report["nativeFormat"] != _NATIVE_FORMAT
+            or report["contractorFieldsVerified"] is not contractor
+            or not all(report[flag] is True for flag in ("passed", "verifiedReadOnly"))):
         raise ExchangeError("invalid_export_verification", 422)
     writer = report["writer"]
-    if (not isinstance(writer, dict) or set(writer) != ContractorWriter.__required_keys__
+    if (not isinstance(writer, dict) or set(writer) != NativeWriter.__required_keys__
             or type(writer["edition"]) is not int or writer["edition"] != 2019 or writer["editionConfirmed"] is not True
             or writer["architecture"] not in ("x86", "x64", "arm64")
             or not all(isinstance(writer[key], str) and _DESKTOP_VERSION.fullmatch(writer[key])
@@ -111,18 +134,19 @@ def verify_contractor_output(
     frozen = json.loads(manifest)
     revision = frozen["revisionId"]
     manifest_hash = sha256(manifest.encode("utf-8")).hexdigest()
-    if frozen["kind"] != "contractor-schedule" or report["revisionId"] != revision or report["manifestSha256"] != manifest_hash:
+    if frozen["kind"] != kind or report["revisionId"] != revision or report["manifestSha256"] != manifest_hash:
         raise ExchangeError("export_manifest_mismatch", 409)
 
-    artifact = mpp_import.decode_source(artifact_base64, "contractor.mpp", report["artifactSha256"], max_bytes=max_bytes)
+    artifact = mpp_import.decode_source(artifact_base64, "schedule.mpp", report["artifactSha256"], max_bytes=max_bytes)
     if not mpp_import.has_native_header(artifact):
         raise ExchangeError("wrong_format", 422)
-    key = _contractor_public_key(public_key)
+    key = _verifier_public_key(public_key)
     signature = report["signature"]
     signature_bytes = (key.key_size + 7) // 8
     if not isinstance(signature, str) or len(signature) != 4 * ((signature_bytes + 2) // 3):
         raise ExchangeError("invalid_export_verification", 422)
-    message = "\n".join(("Dinext contractor MPP v1", revision, manifest_hash, report["artifactSha256"], _NATIVE_FORMAT,
+    purpose = "contractor" if contractor else "internal"
+    message = "\n".join((f"Dinext {purpose} MPP v1", revision, manifest_hash, report["artifactSha256"], _NATIVE_FORMAT,
                          "2019", writer["version"], writer["build"], writer["architecture"], "true")).encode("ascii")
     try:
         key.verify(base64.b64decode(signature, validate=True), message, padding.PKCS1v15(), hashes.SHA256())

@@ -102,6 +102,10 @@ python tools/verify_desktop_matrix.py pair-*.json
 
 Передайте номер редакции и версию штатных задач в `api.mpp_export.start_schedule_export`. Сохраните полученный `manifest` в UTF-8 и проверьте его SHA-256 по ответу сервера. Для записи запустите `Dinext.Project.DesktopProbe.exe export-schedule 2019 frozen-schedule.json plan.mpp export-report.json`. Выдача проходит после повторного открытия, пересчёта и сверки. Отчёт содержит идентификатор редакции и хеши манифеста и MPP.
 
+Для защищённой внутренней выдачи задайте отдельную активную учётную запись проверки в `ms_project_internal_verifier_user` и её открытый ключ RSA PEM в `ms_project_internal_verifier_public_key`. Используйте ключ не короче 2048 бит. На станции проверки с Project 2019 задайте `DINEXT_MPP_INTERNAL_VERIFIER_PRIVATE_KEY_PATH` с путём к закрытому ключу PEM. Храните ключ и рабочие файлы в закрытом каталоге учётной записи проверки.
+
+Инициатор передаёт те же параметры редакции в `api.mpp_export.start_internal_schedule_export`. Проверяющий передаёт полученный `exportId` как `export_id` в POST `api.mpp_export.load_internal_export_manifest`. Он проверяет `manifestSha256`, сохраняет манифест в UTF-8 и получает подписанный отчёт командой `export-schedule`. Затем он передаёт `export_id`, `artifact_base64` и подписанный `report` в POST `api.mpp_export.finish_internal_export`. Инициатор скачивает результат через GET `api.mpp_export.download_internal_export` с `export_id` и `part=mpp` или `part=report`. Dinext повторно проверяет профиль, право экспорта задач и доступ к исходнику.
+
 Для выдачи черновика подрядчику передайте те же параметры редакции и `confirmed_draft: true` в `api.mpp_export.start_contractor_schedule_export`. Руководителю нужны явно назначенная роль `MS Project Contractor Exporter` и права чтения проекта, всех задач и полей расписания, исходного файла и связанных работников. Выберите опубликованный профиль `contractor-export` с пустыми сопоставлениями и правилами. Dinext заменяет названия и идентификаторы нейтральными метками и сохраняет поддерживаемое расписание.
 
 ```powershell
