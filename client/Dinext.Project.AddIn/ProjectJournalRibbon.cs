@@ -24,6 +24,8 @@ namespace Dinext.Project.AddIn
             @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
                 <commands>
                   <command idMso=""TaskSplit"" onAction=""CheckSplitCommand""/>
+                  <command idMso=""BaselineSave"" onAction=""CheckBaselineCommand""/>
+                  <command idMso=""BaselineClear"" onAction=""CheckBaselineCommand""/>
                   <command idMso=""ChangeWorkingTime"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""CustomFieldDialog"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""SubprojectInsert"" onAction=""CheckCompositionCommand""/>
@@ -50,6 +52,9 @@ namespace Dinext.Project.AddIn
 
         public void CheckSplitCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Разделение задачи в связанном с Dinext MPP недоступно.");
+
+        public void CheckBaselineCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Установка и очистка базового плана недоступны в связанном с Dinext MPP.");
 
         public void CheckCalendarAndFieldsCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.");

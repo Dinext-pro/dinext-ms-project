@@ -265,6 +265,11 @@ internal static class ManagedJournalSmoke
             CheckCompositionBoundary(app, path, service, proof);
             return;
         }
+        if (mode == "working-baseline-ribbon")
+        {
+            CheckBaselineRibbon(app, path, service, proof, processId);
+            return;
+        }
         if (mode == "working-title-range" || mode == "working-title-range-resume")
         {
             RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
@@ -674,6 +679,81 @@ internal static class ManagedJournalSmoke
             if (IsActive(app, poolPath))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckBaselineRibbon(MSP.Application app, string path, object service, List<string> proof, int processId)
+    {
+        var task = Task(app);
+        var start = new DateTime(2030, 6, 10, 9, 0, 0);
+        task.Start = start;
+        task.Finish = start.AddHours(8);
+        Check(app.BaselineSave(All: true, SetDefaults: false) && Convert.ToDateTime(task.BaselineStart) == start,
+            "the synthetic MPP had a saved baseline before linking", proof);
+
+        task.Start = start.AddDays(1);
+        task.Finish = start.AddDays(1).AddHours(8);
+        Check(Convert.ToDateTime(task.Start) != Convert.ToDateTime(task.BaselineStart) && app.FileSave(),
+            "the current dates differed from the baseline in the saved MPP", proof);
+        Check((string)Call(service, "Open") == "Unchanged", "the scheduled synthetic MPP was linked on localhost", proof);
+
+        var baseline = new { task.BaselineStart, task.BaselineFinish, task.BaselineWork };
+        var saved = ReadSavedBytes(path);
+        var linkedWindow = app.ActiveWindow;
+        var blockedReason = "Установка и очистка базового плана недоступны в связанном с Dinext MPP.";
+        var ids = new[] { "BaselineSave", "BaselineClear" };
+        var missed = new List<string>();
+        var commands = (Office.CommandBars)app.CommandBars;
+        foreach (var id in ids)
+        {
+            app.StatusBar = false;
+            var dialog = ExecuteMsoAndCloseDialog(commands, id, processId);
+            if (dialog != null || (app.StatusBar as string) != blockedReason)
+                missed.Add($"{id} ({dialog ?? "no dialog"})");
+            else
+                proof.Add($"{id} canceled before its dialog and reported the reason");
+        }
+
+        Check(Ready(() => app.SelectRow(1, false)), "the existing synthetic task was selected", proof);
+        foreach (var all in new[] { true, false })
+        {
+            Check(!app.BaselineSave(All: all, SetDefaults: false) &&
+                Ready(() => baseline.Equals(new { task.BaselineStart, task.BaselineFinish, task.BaselineWork })),
+                $"native BaselineSave preserved the initial baseline (all tasks: {all})", proof);
+            Check(!app.BaselineClear(All: all, From: 0) &&
+                Ready(() => baseline.Equals(new { task.BaselineStart, task.BaselineFinish, task.BaselineWork })),
+                $"native BaselineClear preserved the initial baseline (all tasks: {all})", proof);
+        }
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && (string)Call(service, "States") == "",
+            "neither the saved MPP nor the empty queue changed during baseline commands", proof);
+
+        var ordinary = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
+        Check(app.FileOpenEx(Name: ordinary, NoAuto: true, DoNotLoadFromEnterprise: true) && IsActive(app, ordinary),
+            "an ordinary synthetic MPP was active for the baseline control", proof);
+        try
+        {
+            var ordinaryTask = Task(app);
+            ordinaryTask.Start = start;
+            ordinaryTask.Finish = start.AddHours(8);
+            Check(app.BaselineSave(All: true, SetDefaults: false) && Convert.ToDateTime(ordinaryTask.BaselineStart) == start,
+                "a native baseline remained writable for the ordinary MPP", proof);
+            var ordinaryCommands = (Office.CommandBars)app.CommandBars;
+            foreach (var id in ids)
+            {
+                var dialog = ExecuteMsoAndCloseDialog(ordinaryCommands, id, processId);
+                Check(dialog != null && (dialog.IndexOf("базов", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        dialog.IndexOf("baseline", StringComparison.OrdinalIgnoreCase) >= 0),
+                    $"the ordinary MPP still opened its {id} dialog ({dialog})", proof);
+            }
+        }
+        finally
+        {
+            if (IsActive(app, ordinary))
+                app.FileCloseEx(Save: Discard);
+            linkedWindow.Activate();
+        }
+
+        if (missed.Count != 0)
+            throw new InvalidOperationException($"Linked baseline commands opened or bypassed the guard. {string.Join(", ", missed)}");
     }
 
     private static string JournalConnectionPath(string path)

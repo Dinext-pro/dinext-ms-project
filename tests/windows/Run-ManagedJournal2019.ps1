@@ -16,7 +16,8 @@ param(
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
     [string] $OfficeInterop = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\office.dll",
-    [switch] $CompositionBoundary
+    [switch] $CompositionBoundary,
+    [switch] $BaselineRibbon
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,10 @@ if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached
 if ($CompositionBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture)) {
     throw 'CompositionBoundary requires -Working and its own synthetic fixture.'
+}
+if ($BaselineRibbon -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
+        $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary)) {
+    throw 'BaselineRibbon requires -Working and its own synthetic fixture.'
 }
 if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
     throw 'Run -ViewAdmission with -Working against a fresh synthetic project.'
@@ -189,6 +194,8 @@ try {
         $managedExit = Invoke-NativeProbe 'working-title-range' $draft
     } elseif ($CompositionBoundary) {
         $managedExit = Invoke-NativeProbe 'working-composition-boundary' $draft
+    } elseif ($BaselineRibbon) {
+        $managedExit = Invoke-NativeProbe 'working-baseline-ribbon' $draft
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($ExternalFileDrift) {
@@ -272,6 +279,7 @@ try {
         ManagedExit = $managedExit
         Working = [bool]$Working
         CompositionBoundary = [bool]$CompositionBoundary
+        BaselineRibbon = [bool]$BaselineRibbon
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange
