@@ -27,6 +27,7 @@ namespace Dinext.Project.AddIn
                   <command idMso=""BaselineSave"" onAction=""CheckBaselineCommand""/>
                   <command idMso=""BaselineClear"" onAction=""CheckBaselineCommand""/>
                   <command idMso=""ProjectInformationDialog"" onAction=""CheckProjectInformationCommand""/>
+                  <command idMso=""Organizer"" onAction=""CheckOrganizerCommand""/>
                   <command idMso=""ChangeWorkingTime"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""CustomFieldDialog"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""SubprojectInsert"" onAction=""CheckCompositionCommand""/>
@@ -60,6 +61,15 @@ namespace Dinext.Project.AddIn
 
         public void CheckProjectInformationCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Изменение параметров расписания в связанном с Dinext MPP недоступно.");
+
+        public void CheckOrganizerCommand(Office.IRibbonControl control, ref bool cancelDefault)
+        {
+            var application = Application;
+            // Organizer can select any open plan, including one that is not active.
+            cancelDefault = application.Projects.Cast<MSP.Project>().Any(IsLinked);
+            if (cancelDefault)
+                application.StatusBar = "Чтобы открыть Организатор, закройте связанные с Dinext планы.";
+        }
 
         public void CheckCalendarAndFieldsCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.");
