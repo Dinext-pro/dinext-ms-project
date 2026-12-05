@@ -24,6 +24,7 @@ internal static class MppPreview
 {
     private const int WorkingMinutes = 3;
     private const int ElapsedMinutes = 4;
+    internal const int WorkingDays = 7;
     private const int DailyException = 1;
     private static readonly DesktopTaskSchedule EmptyTaskSchedule = new(null, null, null, null, null, null);
 
@@ -208,9 +209,8 @@ internal static class MppPreview
                 issues.Add(new("unresolved_dependency", TaskUniqueId: link.ToUniqueId));
             if (link.FromUniqueId == link.ToUniqueId || link.Type is < 0 or > 3)
                 issues.Add(new("unsupported_dependency", TaskUniqueId: link.ToUniqueId));
-            // Numeric COM lag values can be rounded when the source stores fractions of a different unit.
-            if ((link.LagUnit is not (WorkingMinutes or ElapsedMinutes) &&
-                    (link.LagMinutes != 0 || link.LagUnit is not (5 or 7 or 9 or 11))) ||
+            if ((link.LagUnit is not (WorkingMinutes or ElapsedMinutes or WorkingDays) &&
+                    (link.LagMinutes != 0 || link.LagUnit is not (5 or 9 or 11))) ||
                 link.LagMinutes is < int.MinValue or > int.MaxValue ||
                 !double.IsFinite(link.LagMinutes) || link.LagMinutes != Math.Truncate(link.LagMinutes))
             {

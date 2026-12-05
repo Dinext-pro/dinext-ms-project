@@ -15,6 +15,7 @@ public sealed class ScheduledMppTests
     [Theory]
     [InlineData(3)]
     [InlineData(4)]
+    [InlineData(7)]
     public void AcceptsAStandaloneScheduleWithCalendarHierarchyActualWorkAndSignedLag(int lagUnit)
     {
         var snapshot = Snapshot();

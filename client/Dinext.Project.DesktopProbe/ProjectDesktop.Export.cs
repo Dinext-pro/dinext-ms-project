@@ -33,11 +33,16 @@ internal sealed partial class ProjectDesktop
         var tasks = CreateScheduleTasks(project, snapshot);
         foreach (var link in snapshot.Model.Dependencies)
         {
-            var lag = (string?)Call(_application, "DurationFormat", Math.Abs(link.LagMinutes), link.LagUnit)
+            // A day-formatted string can round the minute value. Set the unit with zero, then write the exact minutes.
+            var formattedMinutes = link.LagUnit == MppPreview.WorkingDays ? 0 : link.LagMinutes;
+            var lag = (string?)Call(_application, "DurationFormat", Math.Abs(formattedMinutes), link.LagUnit)
                 ?? throw new InvalidOperationException("Project did not format the dependency lag.");
-            if (link.LagMinutes < 0)
+            if (formattedMinutes < 0)
                 lag = "-" + lag;
-            Call(Get(tasks[link.ToUniqueId], "TaskDependencies"), "Add", tasks[link.FromUniqueId], link.Type, lag);
+            var dependency = Call(Get(tasks[link.ToUniqueId], "TaskDependencies"), "Add", tasks[link.FromUniqueId], link.Type, lag);
+            if (formattedMinutes != link.LagMinutes)
+                Set(dependency ?? throw new InvalidOperationException("Project did not create the dependency."),
+                    "Lag", checked((int)link.LagMinutes));
         }
 
         var assignments = CreateScheduleAssignments(project, snapshot.Model, tasks);

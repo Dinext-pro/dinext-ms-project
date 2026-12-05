@@ -302,7 +302,8 @@ public sealed class MppPreviewTests
     [InlineData(-60, 4, false)]
     [InlineData(60.4, 3, true)]
     [InlineData(-60.5, 4, true)]
-    [InlineData(60, 7, true)]
+    [InlineData(60, 7, false)]
+    [InlineData(60.4, 7, true)]
     [InlineData(60, 6, true)]
     [InlineData(2147483648d, 4, true)]
     public void NumericLagMustBeExactInItsObservedNativeUnit(double minutes, int unit, bool blocks)

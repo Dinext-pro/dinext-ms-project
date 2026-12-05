@@ -80,6 +80,18 @@ class TestMppSchedule(TestCase):
         snapshot = mpp_import.revision_snapshot(plan, effective_profile(), {}, {"9": "Group", "10": "A", "11": "B"})
         self.assertEqual(snapshot["stored"]["model"]["dependencies"][0]["lagUnit"], 7)
 
+    def test_working_minutes_are_retained_when_project_displays_the_lag_in_days(self):
+        plan = scheduled_plan()
+        link = {"fromUniqueId": 10, "toUniqueId": 11, "type": 1, "lagMinutes": 120, "lagUnit": 7}
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["dependencies"] = [link.copy()]
+        report, _ = self.review(plan)
+        self.assertFalse(any(item["severity"] == "block" for item in report["issues"]), report)
+        self.assertEqual(report["nativeRelations"], [])
+        snapshot = mpp_import.revision_snapshot(plan, effective_profile(), {}, {"9": "Group", "10": "A", "11": "B"})
+        for phase in ("stored", "recalculated"):
+            self.assertEqual(snapshot[phase]["model"]["dependencies"], [link])
+
     def test_keeps_negative_working_minutes_and_refuses_unknown_units(self):
         plan = scheduled_plan()
         for phase in ("onOpen", "recalculated"):
