@@ -128,9 +128,12 @@ namespace Dinext.Project.AddIn
         internal Dictionary<int, string> CaptureSavedTaskText()
         {
             RequireActive();
-            if (!project.Saved)
-                throw new InvalidDataException("Откройте последнюю сохранённую редакцию MPP для сверки текстовых полей.");
-            return CaptureTaskText(project);
+            var current = CaptureTaskText(project);
+            if (project.Saved)
+                return current;
+            var saved = ReadSavedPlan(CaptureTaskText);
+            VerifyTaskText(saved, current);
+            return saved;
         }
 
         internal static Dictionary<int, string> CaptureTaskText(MSP.Project project)
@@ -155,9 +158,14 @@ namespace Dinext.Project.AddIn
             if (ProtectedTaskText == null)
                 return;
             RequireActive();
-            var current = CaptureTaskText(project);
-            var changed = ProtectedTaskText.Keys.Union(current.Keys).Where(uid =>
-                !ProtectedTaskText.TryGetValue(uid, out var expected) ||
+            VerifyTaskText(ProtectedTaskText, CaptureTaskText(project));
+        }
+
+        private static void VerifyTaskText(IReadOnlyDictionary<int, string> protectedText,
+            IReadOnlyDictionary<int, string> current)
+        {
+            var changed = protectedText.Keys.Union(current.Keys).Where(uid =>
+                !protectedText.TryGetValue(uid, out var expected) ||
                 !current.TryGetValue(uid, out var observed) || expected != observed).OrderBy(uid => uid).ToArray();
             if (changed.Length != 0)
                 throw new InvalidDataException(
@@ -267,9 +275,17 @@ namespace Dinext.Project.AddIn
                 return;
 
             // Opening an MPP can mark its view as dirty. Read the calendar from the saved bytes before adopting it.
+            if (ReadSavedPlan(MppCalendarFingerprint.Capture) != CalendarFingerprint)
+                throw new MppCalendarChangedException();
+            calendarVerified = true;
+        }
+
+        private T ReadSavedPlan<T>(Func<MSP.Project, T> capture)
+        {
             var originalWindow = application.ActiveWindow;
-            var copy = Path.Combine(Path.GetTempPath(), $"Dinext-calendar-{Guid.NewGuid():N}.mpp");
+            var copy = Path.Combine(Path.GetTempPath(), $"Dinext-checkpoint-{Guid.NewGuid():N}.mpp");
             var created = false;
+            T result;
             try
             {
                 using (var source = new FileStream(planPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -278,18 +294,16 @@ namespace Dinext.Project.AddIn
                     created = true;
                     source.CopyTo(target);
                     if (source.Length != target.Length)
-                        throw new IOException("MPP изменился во время проверки сохранённого календаря.");
+                        throw new IOException("MPP изменился во время проверки сохранённой редакции.");
                 }
 
                 if (!application.FileOpenEx(Name: copy, ReadOnly: true, NoAuto: true,
                         openPool: MSP.PjPoolOpen.pjDoNotOpenPool, IgnoreReadOnlyRecommended: true, DoNotLoadFromEnterprise: true))
-                    throw new IOException("Project не открыл сохранённую редакцию MPP для проверки календаря.");
+                    throw new IOException("Project не открыл сохранённую редакцию MPP для проверки.");
                 var saved = application.ActiveProject;
                 if (!string.Equals(saved?.FullName, copy, StringComparison.OrdinalIgnoreCase) || !saved.ReadOnly)
                     throw new IOException("Project не открыл копию MPP в режиме чтения.");
-                if (MppCalendarFingerprint.Capture(saved) != CalendarFingerprint)
-                    throw new MppCalendarChangedException();
-                calendarVerified = true;
+                result = capture(saved);
             }
             finally
             {
@@ -306,6 +320,7 @@ namespace Dinext.Project.AddIn
                 }
             }
             RequireActive();
+            return result;
         }
 
         private static bool IsFingerprint(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);

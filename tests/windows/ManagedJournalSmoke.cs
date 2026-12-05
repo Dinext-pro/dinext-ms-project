@@ -243,6 +243,16 @@ internal static class ManagedJournalSmoke
         var addIn = Ready(() => FindAddIn(app));
         Check(addIn?.Connect == true, "working VSTO loaded", proof);
         var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("Working VSTO is absent.");
+        if (mode == "working-legacy-text")
+        {
+            CheckLegacyText(app, path, service, proof);
+            return;
+        }
+        if (mode == "working-split-ribbon")
+        {
+            CheckSplitRibbon(app, service, proof);
+            return;
+        }
         if (mode == "working-title-range" || mode == "working-title-range-resume")
         {
             RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
@@ -502,6 +512,29 @@ internal static class ManagedJournalSmoke
             Check((string)ReadProperty(scope, "Value") == "X05 external scope", "changed the saved binding identifier", proof);
         }
         Check(app.FileSave(), "saved the changed synthetic MPP outside the add-in", proof);
+    }
+
+    private static void CheckSplitRibbon(MSP.Application app, object service, List<string> proof)
+    {
+        Call(service, "ShowGantt");
+        Check(app.SelectRow(1, false), "a task in the linked Gantt was selected", proof);
+        app.StatusBar = false;
+        var commands = (Office.CommandBars)app.CommandBars;
+        commands.ExecuteMso("TaskSplit");
+        Check((app.StatusBar as string) == "Разделение задачи в связанном с Dinext MPP недоступно.",
+            "the TaskSplit ribbon command was canceled for the linked MPP", proof);
+    }
+
+    private static void CheckLegacyText(MSP.Application app, string path, object service, List<string> proof)
+    {
+        var saved = ReadSavedBytes(path);
+        Call(service, "ShowTaskSheet");
+        Check(!app.ActiveProject.Saved && ReadSavedBytes(path).SequenceEqual(saved),
+            "Project marked the view dirty without changing the saved MPP", proof);
+        var recovery = (string)Call(service, "Open");
+        Check(recovery == "Unchanged", $"an older binding reopened from a saved text baseline ({recovery})", proof);
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && Task(app).Name == "Initial",
+            "upgrading the earlier binding preserved the MPP bytes and task name", proof);
     }
 
     private static object ReadProperty(object instance, string field, params object[] arguments) =>

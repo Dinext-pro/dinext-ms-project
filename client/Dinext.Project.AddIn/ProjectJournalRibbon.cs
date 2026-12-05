@@ -23,6 +23,7 @@ namespace Dinext.Project.AddIn
         public string GetCustomUI(string ribbonId) =>
             @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
                 <commands>
+                  <command idMso=""TaskSplit"" onAction=""CheckSplitCommand""/>
                   <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelNow"" onAction=""CheckLevelingCommand""/>
@@ -40,6 +41,16 @@ namespace Dinext.Project.AddIn
                   </group>
                 </tab></tabs></ribbon>
               </customUI>";
+
+        public void CheckSplitCommand(Office.IRibbonControl control, ref bool cancelDefault)
+        {
+            var application = Application;
+            if (!IsLinked(application.ActiveProject))
+                return;
+
+            cancelDefault = true;
+            application.StatusBar = "Разделение задачи в связанном с Dinext MPP недоступно.";
+        }
 
         public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault)
         {

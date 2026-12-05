@@ -9,6 +9,7 @@ param(
     [switch] $ViewAdmission,
     [switch] $ExternalFileDrift,
     [switch] $ResumeExternalFileDrift,
+    [switch] $VerifyLegacyText,
     [ValidateSet('Apply', 'Resume', 'History', 'RevokedRedo')][string] $TitleRange,
     [ValidateSet('Seed', 'Reopen')][string] $LegacyFixture,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
@@ -32,6 +33,9 @@ if ($ExternalFileDrift -and (!$Working -or $ResumeConflict -or $ViewAdmission -o
 }
 if ($ResumeExternalFileDrift -and !$ExternalFileDrift) {
     throw 'ResumeExternalFileDrift requires -ExternalFileDrift.'
+}
+if ($VerifyLegacyText -and !$ResumeExternalFileDrift) {
+    throw 'VerifyLegacyText requires a prepared legacy binding and -ResumeExternalFileDrift.'
 }
 $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
@@ -189,7 +193,13 @@ try {
             if ($managedExit -ne 0) { throw 'Working journal could not initialize a checkpoint.' }
             Copy-Item -LiteralPath $draft -Destination $checkpointCopy
         }
+        if ($VerifyLegacyText -and (Invoke-NativeProbe 'working-legacy-text' $draft) -ne 0) {
+            throw 'The legacy binding did not reopen and protect the Project document.'
+        }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        if ($VerifyLegacyText -and (Invoke-NativeProbe 'working-split-ribbon' $draft) -ne 0) {
+            throw 'The task split command remained available on the linked ribbon.'
+        }
         foreach ($change in 'text', 'scope') {
             Remove-Item -LiteralPath $registration
             $registered = $false
