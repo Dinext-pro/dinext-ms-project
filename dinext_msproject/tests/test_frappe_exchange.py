@@ -120,27 +120,34 @@ class TestFrappeExchange(FrappeTestCase):
 
         from dinext_msproject.api.v1 import apply_batch, snapshot
 
+        original = snapshot(self.project.name)["tasks"][0]
         user = frappe.get_doc({
             "doctype": "User",
             "email": f"msp-share-{uuid4().hex}@example.invalid",
             "first_name": "MPP synthetic reader",
             "send_welcome_email": 0,
         }).insert()
-        frappe.share.add("Project", self.project.name, user=user.name, read=1, write=1)
-        frappe.share.add("Task", self.task.name, user=user.name, read=1, write=1)
+        frappe.share.add("Project", self.project.name, user=user.name, read=1, write=1, notify=0)
+        frappe.share.add("Task", self.task.name, user=user.name, read=1, write=1, notify=0)
         frappe.set_user(user.name)
         try:
             base = snapshot(self.project.name)
+            # Native list visibility can be narrower than document-level sharing.
+            visible = frappe.get_list("Task", filters={"project": self.project.name}, pluck="name", order_by="name asc")
+            self.assertEqual([task["taskId"] for task in base["tasks"]], visible)
+            shared = frappe.get_doc("Task", self.task.name)
+            self.assertTrue(shared.has_permission("read"))
+            self.assertTrue(shared.has_permission("write"))
             result = apply_batch(self.project.name, {
                 "schemaVersion": 1,
                 "baseRevision": base["revision"],
                 "batchId": str(uuid4()),
                 "operations": [{
                     "opId": str(uuid4()), "taskId": self.task.name,
-                    "expectedVersion": base["tasks"][0]["version"], "title": "Разрешённая правка",
+                    "expectedVersion": original["version"], "title": "Разрешённая правка",
                 }],
             })
             self.assertEqual(result.get("applied"), 1, result)
-            self.assertEqual(snapshot(self.project.name)["tasks"][0]["title"], "Разрешённая правка")
+            self.assertEqual(frappe.get_doc("Task", self.task.name).subject, "Разрешённая правка")
         finally:
             frappe.set_user("Administrator")
