@@ -39,10 +39,16 @@ internal static class ProjectInputRoutes
             PrepareFixture(args[1], args[2], args[3], AddRowPasteDonor);
             return 0;
         }
+        if (args.Length == 4 && args[0] == "--prepare-composition-xml")
+        {
+            PrepareFixture(args[1], args[2], args[3], (app, plan) => { }, formatId: "MSProject.XML");
+            return 0;
+        }
         if (args.Length < 5 || !int.TryParse(args[1], out var processId) || !MatchesProcess(processId))
             throw new ArgumentException("Use Run-VstoTrace.ps1 -InputRoute with a synthetic MPP.");
         var (caseId, copy, trace, forbidden) = (args[0], args[2], args[3], args[4]);
         var second = args.ElementAtOrDefault(5);
+        var compositionOperation = args.ElementAtOrDefault(6);
         var app = Ready(() => (MSP.Application)Marshal.GetActiveObject("MSProject.Application"));
         bool attached = false;
         bool displayAlerts = true;
@@ -62,7 +68,7 @@ internal static class ProjectInputRoutes
             displayAlerts = app.DisplayAlerts;
             app.DisplayAlerts = false;
             var (observations, rowPasteGuardPassed, baselineGuardPassed, documentScopePassed) =
-                Run(caseId, app, plan, trace, forbidden, second, processId);
+                Run(caseId, app, plan, trace, forbidden, second, processId, compositionOperation);
             File.WriteAllText(Path.Combine(Path.GetDirectoryName(trace), "input-route.json"), Json.Serialize(new
             {
                 SchemaVersion = 1,
@@ -112,7 +118,7 @@ internal static class ProjectInputRoutes
         !string.IsNullOrWhiteSpace(right) && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private static void PrepareFixture(string source, string output, string projectExe,
-        Action<MSP.Application, MSP.Project> prepare)
+        Action<MSP.Application, MSP.Project> prepare, string formatId = null)
     {
         var session = Process.GetCurrentProcess().SessionId;
         if (session == 0 || !Environment.UserInteractive || File.Exists(output) ||
@@ -144,7 +150,12 @@ internal static class ProjectInputRoutes
             prepare(app, plan);
             if (!MatchesProcess(process.Id) || app.Projects.Count != 1 || !SamePath(app.ActiveProject?.FullName, temporaryPlan))
                 throw new InvalidOperationException("The synthetic preparation plan must remain the only open document.");
-            if (File.Exists(output) || !app.FileSaveAs(Name: output, Format: MSP.PjFileFormat.pjMPP))
+            if (File.Exists(output))
+                throw new IOException("The synthetic fixture destination already exists.");
+            var saved = formatId == null
+                ? app.FileSaveAs(Name: output, Format: MSP.PjFileFormat.pjMPP)
+                : app.FileSaveAs(Name: output, FormatID: formatId);
+            if (!saved)
                 throw new IOException("Project did not save the synthetic fixture.");
         }
         finally
@@ -194,7 +205,8 @@ internal static class ProjectInputRoutes
     }
 
     private static (List<object> Observations, bool? RowPasteGuardPassed, bool? BaselineGuardPassed, bool? DocumentScopePassed) Run(
-        string caseId, MSP.Application app, MSP.Project plan, string trace, string forbidden, string secondSource, int processId)
+        string caseId, MSP.Application app, MSP.Project plan, string trace, string forbidden, string secondSource, int processId,
+        string compositionOperation)
     {
         var observations = new List<object>();
         bool? rowPasteGuardPassed = null;
@@ -409,9 +421,44 @@ internal static class ProjectInputRoutes
                 break;
             case "U08":
                 if (secondSource == null)
-                    throw new ArgumentException("U08 requires -SecondSource pointing to another synthetic MPP.");
-                Observe("Task.Subproject", () => new { plan.Subprojects.Count, Tasks = Titles(plan) },
-                    () => { leaf.Subproject = secondSource; return true; });
+                    throw new ArgumentException("U08 requires -SecondSource pointing to a separate synthetic fixture.");
+                object Composition() => new
+                {
+                    Subprojects = plan.Subprojects.Count,
+                    Tasks = Titles(plan),
+                    Pool = plan.ResourcePoolName,
+                    Resources = plan.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
+                        .Select(resource => new { resource.UniqueID, resource.Name }).ToArray(),
+                };
+                switch (compositionOperation)
+                {
+                    case null:
+                        Observe("Task.Subproject", () => new { plan.Subprojects.Count, Tasks = Titles(plan) },
+                            () => { leaf.Subproject = secondSource; return true; });
+                        break;
+                    case "InsertSubproject":
+                        Observe("ConsolidateProjects into the active MPP", Composition, () =>
+                            app.SelectRow(leaf.ID, false) && app.ConsolidateProjects(Filenames: secondSource,
+                                NewWindow: false, AttachToSources: true, openPool: MSP.PjPoolOpen.pjDoNotOpenPool));
+                        break;
+                    case "ShareResourcePool":
+                        var targetWindow = app.ActiveWindow;
+                        if (!app.FileOpenEx(Name: secondSource, NoAuto: true, openPool: MSP.PjPoolOpen.pjDoNotOpenPool,
+                                DoNotLoadFromEnterprise: true) || !SamePath(app.ActiveProject?.FullName, secondSource)
+                            || app.ActiveProject.Resources.Count == 0)
+                            throw new InvalidDataException("Open a distinct synthetic MPP containing resources.");
+                        targetWindow.Activate();
+                        Observe("ResourceSharing from a separate MPP", Composition,
+                            () => app.ResourceSharing(Share: true, Name: Path.GetFileName(secondSource), Pool: true));
+                        break;
+                    case "AppendXml":
+                        Observe("FileOpenEx append Project XML", Composition, () => app.FileOpenEx(Name: secondSource,
+                            Merge: MSP.PjMergeType.pjAppend, TaskInformation: true, NoAuto: true,
+                            FormatID: "MSProject.XML", openPool: MSP.PjPoolOpen.pjDoNotOpenPool, DoNotLoadFromEnterprise: true));
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(compositionOperation));
+                }
                 break;
             case "U09":
                 if (leaf.Name != forbidden)

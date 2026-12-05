@@ -88,6 +88,7 @@ namespace Dinext.Project.AddIn
 
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds)
         {
+            RequireOwnResourcePool(project);
             if (project.Resources.Count != 0)
                 throw new InvalidOperationException("The title journal requires a plan with no resources.");
 
@@ -228,6 +229,7 @@ namespace Dinext.Project.AddIn
         public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
         {
             RequireActive();
+            RequireOwnResourcePool(project);
             VerifyCalendar();
             VerifyProtectedTaskText();
             if ((bool)Get(project, "RemoveFileProperties"))
@@ -261,6 +263,12 @@ namespace Dinext.Project.AddIn
         {
             if (!Contains(application.ActiveProject) || project.ReadOnly || !File.Exists(planPath))
                 throw new InvalidOperationException("Open the linked writable MPP in Project.");
+        }
+
+        private static void RequireOwnResourcePool(MSP.Project project)
+        {
+            if (!string.Equals(project.ResourcePoolName, project.FullName, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("MPP использует общий пул ресурсов. Отключите его перед продолжением.");
         }
 
         private void VerifyCalendar()

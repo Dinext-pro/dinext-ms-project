@@ -9,12 +9,16 @@ param(
     [string] $BlockedValue = "DINEXT E0 blocked title",
     [switch] $BlockResourceChanges,
     [switch] $BlockResourceBaseline,
-    [switch] $WithoutResources
+    [switch] $WithoutResources,
+    [ValidateSet('InsertSubproject', 'ShareResourcePool', 'AppendXml', IgnoreCase = $false)][string] $CompositionOperation
 )
 
 $ErrorActionPreference = "Stop"
 if (!$InputRoute -and $PSBoundParameters.ContainsKey("BlockedValue")) {
     throw "Use -BlockedValue with -InputRoute."
+}
+if ($CompositionOperation -and ($InputRoute -ne "U08" -or !$SecondSource)) {
+    throw "Use -CompositionOperation with U08 and a separate synthetic fixture."
 }
 if (($InputRoute -eq "U02" -or $InputRoute -eq "U09") -and !$PSBoundParameters.ContainsKey("BlockedValue")) {
     throw "Provide the existing title of the first automatic leaf with -BlockedValue."
@@ -32,6 +36,10 @@ $program = (Resolve-Path -LiteralPath $ProjectExe).Path
 $driver = (Resolve-Path -LiteralPath $DriverExe).Path
 $sourcePath = (Resolve-Path -LiteralPath $Source).Path
 $secondPath = if ($SecondSource) { (Resolve-Path -LiteralPath $SecondSource).Path }
+$secondExtension = if ($CompositionOperation -eq "AppendXml") { ".xml" } else { ".mpp" }
+if ($secondPath -and [IO.Path]::GetExtension($secondPath) -ne $secondExtension) {
+    throw "Use a synthetic $secondExtension fixture."
+}
 $registration = "HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn"
 if (Test-Path -LiteralPath $registration) {
     throw "An existing Dinext add-in registration must be preserved."
@@ -41,7 +49,7 @@ New-Item -ItemType Directory -Path $Output | Out-Null
 $copy = Join-Path $Output "trace-fixture.mpp"
 Copy-Item -LiteralPath $sourcePath -Destination $copy
 if ($secondPath) {
-    $secondCopy = Join-Path $Output "second-fixture.mpp"
+    $secondCopy = Join-Path $Output ("second-fixture" + $secondExtension)
     Copy-Item -LiteralPath $secondPath -Destination $secondCopy
 }
 $trace = Join-Path $Output "trace.jsonl"
@@ -95,6 +103,7 @@ try {
     if ($InputRoute) {
         $arguments = @($InputRoute, [string]$process.Id, $copy, $trace, $BlockedValue)
         if ($secondCopy) { $arguments += $secondCopy }
+        if ($CompositionOperation) { $arguments += $CompositionOperation }
     } else {
         $arguments = @("--vsto", $copy, $trace)
         if ($WithoutResources) { $arguments += "--without-resources" }

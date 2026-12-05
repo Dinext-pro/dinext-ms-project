@@ -26,6 +26,10 @@ namespace Dinext.Project.AddIn
                   <command idMso=""TaskSplit"" onAction=""CheckSplitCommand""/>
                   <command idMso=""ChangeWorkingTime"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""CustomFieldDialog"" onAction=""CheckCalendarAndFieldsCommand""/>
+                  <command idMso=""SubprojectInsert"" onAction=""CheckCompositionCommand""/>
+                  <command idMso=""ResourcesShare"" onAction=""CheckCompositionCommand""/>
+                  <command idMso=""ResourcePoolRefresh"" onAction=""CheckCompositionCommand""/>
+                  <command idMso=""ResourcePoolUpdate"" onAction=""CheckCompositionCommand""/>
                   <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelNow"" onAction=""CheckLevelingCommand""/>
@@ -50,17 +54,18 @@ namespace Dinext.Project.AddIn
         public void CheckCalendarAndFieldsCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.");
 
+        public void CheckCompositionCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Подпроекты и общий пул ресурсов недоступны в связанном с Dinext MPP.");
+
         public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Выравнивание ресурсов для связанного с Dinext MPP недоступно.");
 
         private void CancelLinkedCommand(ref bool cancelDefault, string message)
         {
             var application = Application;
-            if (!IsLinked(application.ActiveProject))
-                return;
-
-            cancelDefault = true;
-            application.StatusBar = message;
+            cancelDefault = IsLinked(application.ActiveProject);
+            if (cancelDefault)
+                application.StatusBar = message;
         }
 
         internal void Start()

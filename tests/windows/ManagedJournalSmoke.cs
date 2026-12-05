@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using MSP = Microsoft.Office.Interop.MSProject;
@@ -55,7 +57,7 @@ internal static class ManagedJournalSmoke
             else if (args[0] == "external-text" || args[0] == "external-scope")
                 ChangeExternalFile(app, args[0], proof);
             else if (args[0].StartsWith("working-", StringComparison.Ordinal))
-                RunWorking(app, planPath, args[0], proof);
+                RunWorking(app, planPath, args[0], proof, pid);
             else
                 throw new ArgumentException("Use managed or standalone.");
 
@@ -238,7 +240,7 @@ internal static class ManagedJournalSmoke
         Check(ReadSavedBytes(path).SequenceEqual(saved), "journal rejected the changed calendar without rewriting the MPP", proof);
     }
 
-    private static void RunWorking(MSP.Application app, string path, string mode, List<string> proof)
+    private static void RunWorking(MSP.Application app, string path, string mode, List<string> proof, int processId)
     {
         var addIn = Ready(() => FindAddIn(app));
         Check(addIn?.Connect == true, "working VSTO loaded", proof);
@@ -255,7 +257,12 @@ internal static class ManagedJournalSmoke
         }
         if (mode == "working-project-ribbon")
         {
-            CheckProjectRibbon(app, service, proof);
+            CheckProjectRibbon(app, service, proof, processId, path);
+            return;
+        }
+        if (mode == "working-composition-boundary")
+        {
+            CheckCompositionBoundary(app, path, service, proof);
             return;
         }
         if (mode == "working-title-range" || mode == "working-title-range-resume")
@@ -542,7 +549,7 @@ internal static class ManagedJournalSmoke
             "upgrading the earlier binding preserved the MPP bytes and task name", proof);
     }
 
-    private static void CheckProjectRibbon(MSP.Application app, object service, List<string> proof)
+    private static void CheckProjectRibbon(MSP.Application app, object service, List<string> proof, int processId, string path)
     {
         CheckSplitRibbon(app, service, proof);
         var commands = (Office.CommandBars)app.CommandBars;
@@ -553,7 +560,206 @@ internal static class ManagedJournalSmoke
             Check((app.StatusBar as string) == "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.",
                 $"the {id} ribbon command was canceled before opening its editor", proof);
         }
+        var plan = app.ActiveProject;
+        var taskCount = plan.Tasks.Count;
+        var subprojectCount = plan.Subprojects.Count;
+        var resourceCount = plan.Resources.Count;
+        var poolName = plan.ResourcePoolName;
+        var compositionCommands = new[]
+        {
+            (Id: "SubprojectInsert", RussianCaption: "Вставка проекта", EnglishCaption: "Insert Project"),
+            (Id: "ResourcesShare", RussianCaption: "Общий доступ к ресурсам", EnglishCaption: "Share Resources"),
+        };
+        var linkedWindow = app.ActiveWindow;
+        var standalone = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
+        Check(app.FileOpenEx(Name: standalone, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            IsActive(app, standalone), "opened a separate synthetic MPP alongside the linked one", proof);
+        var standaloneWindow = app.ActiveWindow;
+        try
+        {
+            linkedWindow.Activate();
+            Check(IsActive(app, path), "the linked MPP was active for the restricted commands", proof);
+            var unprotected = new List<string>();
+            foreach (var command in compositionCommands)
+            {
+                app.StatusBar = false;
+                var dialog = ExecuteMsoAndCloseDialog(commands, command.Id, processId);
+                if (dialog != null || (app.StatusBar as string) != "Подпроекты и общий пул ресурсов недоступны в связанном с Dinext MPP.")
+                    unprotected.Add($"{command.Id} ({dialog ?? "no dialog"})");
+                else
+                    proof.Add($"the {command.Id} ribbon command was canceled before opening its dialog");
+                Check(plan.Tasks.Count == taskCount && plan.Subprojects.Count == subprojectCount &&
+                    plan.Resources.Count == resourceCount && plan.ResourcePoolName == poolName,
+                    $"the {command.Id} ribbon command did not change the linked plan", proof);
+            }
+            if (unprotected.Count != 0)
+                throw new InvalidOperationException($"Linked composition commands opened or bypassed the guard. {string.Join(", ", unprotected)}");
+
+            standaloneWindow.Activate();
+            Check(IsActive(app, standalone), "the ordinary MPP was active for the control commands", proof);
+            Check(app.SelectRow(1, false), "a task in the ordinary MPP was selected", proof);
+            var standaloneCommands = (Office.CommandBars)app.CommandBars;
+            foreach (var command in compositionCommands)
+            {
+                var dialog = ExecuteMsoAndCloseDialog(standaloneCommands, command.Id, processId);
+                Check(dialog == command.RussianCaption || dialog == command.EnglishCaption,
+                    $"the {command.Id} dialog remained available for an ordinary MPP ({dialog})", proof);
+            }
+        }
+        finally
+        {
+            standaloneWindow.Activate();
+            if (IsActive(app, standalone))
+                app.FileCloseEx(Save: Discard);
+        }
     }
+
+    private static void CheckCompositionBoundary(MSP.Application app, string path, object service, List<string> proof)
+    {
+        var linkedWindow = app.ActiveWindow;
+        var poolPath = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
+        Check(app.FileOpenEx(Name: poolPath, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            IsActive(app, poolPath) && app.ActiveProject.Resources.Count == 0,
+            "an empty resource pool was opened from a separate test file", proof);
+        var poolWindow = app.ActiveWindow;
+
+        void AttachEmptyPool() =>
+            Check(app.ResourceSharing(Share: true, Name: Path.GetFileName(poolPath), Pool: true) &&
+                app.ActiveProject.Resources.Count == 0 &&
+                string.Equals(app.ActiveProject.ResourcePoolName, poolPath, StringComparison.OrdinalIgnoreCase),
+                "Project linked an empty pool through its object model", proof);
+
+        void DetachEmptyPool() =>
+            Check(app.ResourceSharing(Share: false) &&
+                string.Equals(app.ActiveProject.ResourcePoolName, path, StringComparison.OrdinalIgnoreCase),
+                "the synthetic MPP returned to its own resources", proof);
+
+        try
+        {
+            linkedWindow.Activate();
+            Check(IsActive(app, path), "the synthetic MPP was active before binding", proof);
+            AttachEmptyPool();
+            Check(app.FileSave(), "the unbound MPP with the empty pool saved normally", proof);
+            Reject("общий пул ресурсов", () => Call(service, "Open"));
+            Check(!File.Exists(JournalConnectionPath(path)), "binding with an empty pool did not create a connection", proof);
+            DetachEmptyPool();
+            Check(app.FileSave(), "the unbound MPP saved after detaching the pool", proof);
+            Check((string)Call(service, "Open") == "Unchanged", "the linked MPP opened with the current localhost snapshot", proof);
+            var original = ReadSavedBytes(path);
+            Call(service, "Rename", Uid, "Accepted");
+            Check(Task(app).Name == "Accepted" && (string)Call(service, "States") == "Applied",
+                "the validated title was pending save in Project", proof);
+
+            AttachEmptyPool();
+            Reject("общий пул ресурсов", () => Call(service, "Save"));
+            Check(ReadSavedBytes(path).SequenceEqual(original) && (string)Call(service, "States") == "Applied",
+                "the rejected pool link did not change the MPP bytes or journal state", proof);
+
+            DetachEmptyPool();
+            Call(service, "Save");
+            var saved = ReadSavedBytes(path);
+            Check((string)Call(service, "States") == "Saved" && !saved.SequenceEqual(original),
+                "the authorized title was saved after detaching the empty pool", proof);
+
+            AttachEmptyPool();
+            Reject("общий пул ресурсов", () => Call(service, "Freeze"));
+            Check((string)Call(service, "States") == "Saved" && ReadSavedBytes(path).SequenceEqual(saved),
+                "the saved title remained unqueued and the MPP unchanged while the pool was attached", proof);
+            DetachEmptyPool();
+            Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "only the saved title was queued", proof);
+        }
+        finally
+        {
+            poolWindow.Activate();
+            if (IsActive(app, poolPath))
+                app.FileCloseEx(Save: Discard);
+        }
+    }
+
+    private static string JournalConnectionPath(string path)
+    {
+        using (var hash = SHA256.Create())
+        {
+            var key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path.ToUpperInvariant()))).Replace("-", "");
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Dinext", "Project", "Journal", key + ".connection");
+        }
+    }
+
+    private static string ExecuteMsoAndCloseDialog(Office.CommandBars commands, string command, int processId)
+    {
+        var existing = VisibleDialogs(processId).ToArray();
+        string title = null;
+        using (var finished = new ManualResetEvent(false))
+        using (var opened = new ManualResetEvent(false))
+        {
+            var observer = new Thread(() =>
+            {
+                while (!finished.WaitOne(30))
+                {
+                    foreach (var dialog in VisibleDialogs(processId).Except(existing))
+                    {
+                        if (title == null)
+                        {
+                            var caption = new StringBuilder(256);
+                            GetWindowText(dialog, caption, caption.Capacity);
+                            title = caption.ToString();
+                        }
+                        opened.Set();
+                        PostMessage(dialog, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+            }) { IsBackground = true };
+            observer.Start();
+            COMException error = null;
+            try { commands.ExecuteMso(command); }
+            catch (COMException failure) { error = failure; }
+            finally
+            {
+                opened.WaitOne(500);
+                finished.Set();
+                observer.Join();
+            }
+            if (error != null && !opened.WaitOne(0))
+                throw new InvalidOperationException($"Project did not open the {command} dialog (0x{error.HResult:X8}).", error);
+            return title;
+        }
+    }
+
+    private static IEnumerable<IntPtr> VisibleDialogs(int processId)
+    {
+        var matches = new List<IntPtr>();
+        EnumWindows((window, _) =>
+        {
+            GetWindowThreadProcessId(window, out var ownerProcess);
+            if (ownerProcess == processId && IsWindowVisible(window) && GetWindow(window, 4) != IntPtr.Zero)
+            {
+                var name = new StringBuilder(64);
+                GetClassName(window, name, name.Capacity);
+                if (name.ToString() == "#32770" || name.ToString() == "JWinproj-MLSDialog")
+                    matches.Add(window);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return matches;
+    }
+
+    private delegate bool EnumWindowCallback(IntPtr window, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr parameter);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
     private static object ReadProperty(object instance, string field, params object[] arguments) =>
         instance.GetType().InvokeMember(field, BindingFlags.GetProperty, null, instance, arguments);
