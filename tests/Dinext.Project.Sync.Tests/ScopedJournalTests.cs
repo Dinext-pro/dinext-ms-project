@@ -110,7 +110,7 @@ public sealed class ScopedJournalTests : IDisposable
         var receipt = $"{{\"batchId\":\"{batchId:D}\"}}";
         journal.RecordReceipt(batchId, receipt);
 
-        using (var connection = new SqliteConnection($"Data Source={Database}"))
+        using (var connection = new SqliteConnection($"Data Source={Database};Pooling=False"))
         {
             connection.Open();
             using var command = connection.CreateCommand();
@@ -150,7 +150,7 @@ public sealed class ScopedJournalTests : IDisposable
         Assert.Equal(EditState.Queued, Assert.Single(upgraded.ReadEdits()).State);
         Assert.Equal(request, upgraded.ReadBatch(batchId)?.RequestJson);
         Assert.Equal(receipt, upgraded.ReadBatch(batchId)?.ReceiptJson);
-        using var reopened = new SqliteConnection($"Data Source={Database}");
+        using var reopened = new SqliteConnection($"Data Source={Database};Pooling=False");
         reopened.Open();
         using var takeVersion = reopened.CreateCommand();
         takeVersion.CommandText = "PRAGMA user_version";

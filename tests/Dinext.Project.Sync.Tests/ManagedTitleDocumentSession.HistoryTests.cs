@@ -328,7 +328,7 @@ public sealed partial class ManagedTitleDocumentSessionTests
         var (session, workflow) = Open(document);
         session.Rename("T1", "Revised");
         var checkpoint = session.Save();
-        using var connection = new SqliteConnection($"Data Source={Path.Combine(_directory, "journal.sqlite")}");
+        using var connection = new SqliteConnection($"Data Source={Path.Combine(_directory, "journal.sqlite")};Pooling=False");
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
