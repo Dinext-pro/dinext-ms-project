@@ -106,7 +106,15 @@
           $("<button type='button' class='btn btn-default btn-sm mb-2 mr-2'>").text(formats[purpose].label)
             .prop("disabled", busy).on("click", () => {
               if (purpose === "contractor-export") {
-                frappe.confirm(__("Request a draft MPP for the contractor?"), () => run(() => start(purpose)));
+                const confirmation = frappe.confirm(__("Request a draft MPP for the contractor?"),
+                  () => run(() => start(purpose)));
+                // Bootstrap ignores dismissal while the modal is still opening.
+                if (!confirmation.display) {
+                  const buttons = confirmation.get_primary_btn().add(confirmation.get_secondary_btn())
+                    .add(confirmation.get_close_btn());
+                  buttons.prop("disabled", true);
+                  confirmation.$wrapper.one("shown.bs.modal", () => buttons.prop("disabled", false));
+                }
               } else {
                 run(() => start(purpose));
               }

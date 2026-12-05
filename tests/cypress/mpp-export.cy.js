@@ -76,11 +76,18 @@ describe('Protected MPP export from a Project form', () => {
     openExport();
     cy.wait('@exports');
     dialog().contains('button', 'Internal MPP').should('not.exist');
+    cy.document().then(doc => {
+      const style = doc.createElement('style');
+      style.textContent = '.modal.fade .modal-dialog {transition-duration: 1s !important; transform: none !important;}';
+      doc.head.append(style);
+    });
     dialog().contains('button', 'Contractor draft MPP').click();
-    cy.contains('.modal:visible', 'Request a draft MPP for the contractor?').contains('button', 'Yes').click();
+    cy.contains('.modal:visible', 'Request a draft MPP for the contractor?').contains('button', 'Yes')
+      .click({waitForAnimations: false});
     cy.wait('@start').its('request.body').should('include', {
       confirmed_draft: true, require_verified: true, schedule_revision_id: revision.id,
     });
+    cy.contains('.modal:visible .modal-title', /^Confirm$/).should('not.exist');
     dialog().find('[role="status"]').should('contain.text', 'You do not have permission to export this schedule.');
     dialog().contains('a', 'Download MPP').should('not.exist');
   });
