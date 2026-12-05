@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Dinext.Project.Sync.Tests;
 
-public sealed class ManagedTitleDocumentSessionTests : IDisposable
+public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-04T10:00:00Z");
     private readonly string _directory = Directory.CreateTempSubdirectory("dinext-managed-document-").FullName;

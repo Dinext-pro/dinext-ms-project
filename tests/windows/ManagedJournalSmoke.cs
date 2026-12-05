@@ -52,6 +52,8 @@ internal static class ManagedJournalSmoke
             }
             else if (args[0] == "standalone")
                 RunStandalone(app, planPath, proof);
+            else if (args[0] == "external-text" || args[0] == "external-scope")
+                ChangeExternalFile(app, args[0], proof);
             else if (args[0].StartsWith("working-", StringComparison.Ordinal))
                 RunWorking(app, planPath, args[0], proof);
             else
@@ -246,6 +248,16 @@ internal static class ManagedJournalSmoke
             RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
             return;
         }
+        if (mode == "working-title-history" || mode == "working-title-history-revoked")
+        {
+            RunTitleHistory(app, path, service, proof, revoked: mode == "working-title-history-revoked");
+            return;
+        }
+        if (mode == "working-external-text" || mode == "working-external-scope")
+        {
+            CheckExternalFileRejection(path, service, mode, proof);
+            return;
+        }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
         if (mode == "working-online")
@@ -416,6 +428,50 @@ internal static class ManagedJournalSmoke
         return (string)Call(service, "Deliver");
     }
 
+    private static void RunTitleHistory(MSP.Application app, string path, object service, List<string> proof, bool revoked)
+    {
+        var original = new[] { "Initial", "Second", "Third" };
+        var revised = new[] { "Accepted", "Second revised", "Third revised" };
+        string[] Titles() => app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null)
+            .OrderBy(task => task.UniqueID).Select(task => task.Name).ToArray();
+
+        if (!revoked && !app.ActiveProject.Saved)
+            Check(app.FileSave(), "saved the synthetic history fixture before binding", proof);
+        Check((string)Call(service, "Open") == "Unchanged" && Titles().SequenceEqual(original),
+            "authenticated snapshot loaded for all three titles", proof);
+        if (revoked)
+        {
+            var before = ReadSavedBytes(path);
+            var states = (string)Call(service, "States");
+            Check((string)Call(service, "SavedHistory") == "Redo", "redo candidate survived cold restart", proof);
+            Reject("value_not_allowed", () => Call(service, "RedoSavedTitles"));
+            Check(Titles().SequenceEqual(original) && ReadSavedBytes(path).SequenceEqual(before) &&
+                (string)Call(service, "States") == states,
+                "the withdrawn middle title rejected the complete redo with no document or queue changes", proof);
+            Reject("В журнале нет сохранённых правок", () => Call(service, "Freeze"));
+            proof.Add("the undone command remained outside the outbox after the profile changed");
+            return;
+        }
+
+        Check((int)Call(service, "RenameMany", "1\tAccepted\r\n2\tSecond revised\r\n3\tThird revised") == 3 &&
+            Titles().SequenceEqual(revised), "the journal applied one permitted three-title command", proof);
+        Call(service, "Save");
+        Check((string)Call(service, "SavedHistory") == "Undo" && (int)Call(service, "UndoSavedTitles") == 3 &&
+            Titles().SequenceEqual(original) && (string)Call(service, "States") == "Undone,Undone,Undone",
+            "undo restored all three native values and removed the complete command from publication", proof);
+        Reject("В журнале нет сохранённых правок", () => Call(service, "Freeze"));
+        Check(app.FileCloseEx(Save: Discard), "closed the saved undone MPP", proof);
+        Call(service, "DetachClosedDocument");
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            (string)Call(service, "OpenOffline") == "Unchanged" && Titles().SequenceEqual(original),
+            "undo reopened from the saved MPP using the offline snapshot", proof);
+        Check((string)Call(service, "SavedHistory") == "Redo" && (int)Call(service, "RedoSavedTitles") == 3 &&
+            Titles().SequenceEqual(revised) && (string)Call(service, "SavedHistory") == "Undo",
+            "redo reapplied the whole allowed range in Project", proof);
+        Check((int)Call(service, "UndoSavedTitles") == 3 && Titles().SequenceEqual(original),
+            "the repeated range was saved back to the original titles for the next Windows process", proof);
+    }
+
     private static void RunStandalone(MSP.Application app, string path, List<string> proof)
     {
         Check(!app.ActiveProject.ReadOnly && Task(app).Name == "Initial", "standalone copy opened writable", proof);
@@ -424,6 +480,45 @@ internal static class ManagedJournalSmoke
         Check(app.FileCloseEx(Save: Discard), "standalone copy closed", proof);
         Check(app.FileOpenEx(Name: path, ReadOnly: true, NoAuto: true, DoNotLoadFromEnterprise: true) &&
             app.ActiveProject.ReadOnly && Task(app).Name == "Standalone", "standalone edit verified from disk", proof);
+    }
+
+    private static void ChangeExternalFile(MSP.Application app, string mode, List<string> proof)
+    {
+        var project = app.ActiveProject;
+        if (mode == "external-text")
+        {
+            var changed = project.Tasks.get_UniqueID(2);
+            Check(changed != null && string.IsNullOrEmpty(changed.Text12), "the protected field started empty", proof);
+            changed.Text12 = "X05 external code";
+            Check(changed.Text12 == "X05 external code", "changed Text12 only on native UID 2", proof);
+        }
+        else
+        {
+            var properties = ReadProperty(project, "CustomDocumentProperties");
+            var count = (int)ReadProperty(properties, "Count");
+            var scope = Enumerable.Range(1, count).Select(index => ReadProperty(properties, "Item", index))
+                .Single(property => (string)ReadProperty(property, "Name") == "DinextCheckpointScope");
+            scope.GetType().InvokeMember("Value", BindingFlags.SetProperty, null, scope, new object[] { "X05 external scope" });
+            Check((string)ReadProperty(scope, "Value") == "X05 external scope", "changed the saved binding identifier", proof);
+        }
+        Check(app.FileSave(), "saved the changed synthetic MPP outside the add-in", proof);
+    }
+
+    private static object ReadProperty(object instance, string field, params object[] arguments) =>
+        instance.GetType().InvokeMember(field, BindingFlags.GetProperty, null, instance, arguments);
+
+    private static void CheckExternalFileRejection(string path, object service, string mode, List<string> proof)
+    {
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
+            "no process token supplied at cold start", proof);
+        var saved = ReadSavedBytes(path);
+        var reason = mode == "working-external-text" ? "UID 2" : "saved MPP checkpoint does not belong";
+        Reject(reason, () => Call(service, "OpenOffline"));
+        proof.Add(mode == "working-external-text"
+            ? "identified native UID 2 and refused admission"
+            : "refused to open a different checkpoint scope");
+        Reject("Open the synthetic MPP journal first.", () => Call(service, "Freeze"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved), "refused to queue the modified plan without rewriting the MPP", proof);
     }
 
     private static Office.COMAddIn FindAddIn(MSP.Application app)
@@ -474,9 +569,11 @@ internal static class ManagedJournalSmoke
     private static void Reject(string reason, Action action)
     {
         try { action(); }
-        catch (Exception error) when (error.GetBaseException().Message.IndexOf(reason, StringComparison.Ordinal) >= 0)
+        catch (Exception error)
         {
-            return;
+            if (error.GetBaseException().Message.IndexOf(reason, StringComparison.Ordinal) >= 0)
+                return;
+            throw new InvalidOperationException("The operation failed for an unexpected reason.", error);
         }
         throw new InvalidOperationException("The prohibited operation returned successfully.");
     }

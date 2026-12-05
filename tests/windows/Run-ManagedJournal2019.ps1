@@ -7,7 +7,9 @@ param(
     [switch] $CalendarBoundary,
     [switch] $ResumeConflict,
     [switch] $ViewAdmission,
-    [ValidateSet('Apply', 'Resume')][string] $TitleRange,
+    [switch] $ExternalFileDrift,
+    [switch] $ResumeExternalFileDrift,
+    [ValidateSet('Apply', 'Resume', 'History', 'RevokedRedo')][string] $TitleRange,
     [ValidateSet('Seed', 'Reopen')][string] $LegacyFixture,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
@@ -25,9 +27,16 @@ if ($LegacyFixture -and (!$Working -or $ResumeConflict -or $ViewAdmission)) {
 if ($TitleRange -and (!$Working -or $ResumeConflict -or $ViewAdmission -or $LegacyFixture)) {
     throw 'TitleRange requires -Working and its own synthetic project with three tasks.'
 }
+if ($ExternalFileDrift -and (!$Working -or $ResumeConflict -or $ViewAdmission -or $LegacyFixture -or $TitleRange)) {
+    throw 'ExternalFileDrift requires -Working and its own synthetic project with three tasks.'
+}
+if ($ResumeExternalFileDrift -and !$ExternalFileDrift) {
+    throw 'ResumeExternalFileDrift requires -ExternalFileDrift.'
+}
 $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
-$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange
+$resumeTitleHistory = $TitleRange -eq 'RevokedRedo'
+$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -54,12 +63,16 @@ $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' }
     'legacy-environment.json'
 } elseif ($resumeTitleRange) {
     'title-range-resume-environment.json'
+} elseif ($resumeTitleHistory) {
+    'title-history-resume-environment.json'
 } elseif ($ViewAdmission) {
     'view-admission-environment.json'
 } else { 'native-environment.json' })
 if ($resume) {
-    $requiredReport = if ($resumeLegacy) { 'working-online.report.json' } elseif ($resumeTitleRange) {
+    $requiredReport = if ($resumeLegacy -or $ResumeExternalFileDrift) { 'working-online.report.json' } elseif ($resumeTitleRange) {
         'working-title-range.report.json'
+    } elseif ($resumeTitleHistory) {
+        'working-title-history.report.json'
     } else { 'working-offline.report.json' }
     if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out $requiredReport))) {
         throw 'Resume only the existing synthetic working probe for this phase.'
@@ -81,7 +94,7 @@ if ($ViewAdmission) {
     if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
 }
 if (!$resume) {
-    $prepareMode = if ($TitleRange -eq 'Apply') { 'prepare-range' } else { 'prepare' }
+    $prepareMode = if ($TitleRange -in 'Apply', 'History' -or $ExternalFileDrift) { 'prepare-range' } else { 'prepare' }
     & $driver $prepareMode $draft
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $draft)) { throw 'Project did not create the synthetic MPP.' }
     $preparation = Get-Process WINPROJ -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
@@ -121,18 +134,21 @@ $offlineExit = -1
 $conflictExit = -1
 $copyExit = -1
 $registered = $false
+$manifestUri = ([Uri]::new($manifestPath)).AbsoluteUri + '|vstolocal'
+function Register-TestAddIn {
+    $null = New-Item -Path $registration
+    $script:registered = $true
+    $null = New-ItemProperty -Path $registration -Name Manifest -Value $manifestUri -PropertyType String
+    $null = New-ItemProperty -Path $registration -Name FriendlyName -Value 'Dinext Project Journal 2019' -PropertyType String
+    $null = New-ItemProperty -Path $registration -Name LoadBehavior -Value 3 -PropertyType DWord
+}
 try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
     if (!$resume -and !$ViewAdmission) { $standaloneExit = Invoke-NativeProbe 'standalone' $standalone }
 
-    $null = New-Item -Path $registration
-    $registered = $true
-    $manifestUri = ([Uri]::new($manifestPath)).AbsoluteUri + '|vstolocal'
-    $null = New-ItemProperty -Path $registration -Name Manifest -Value $manifestUri -PropertyType String
-    $null = New-ItemProperty -Path $registration -Name FriendlyName -Value 'Dinext Project Journal 2019' -PropertyType String
-    $null = New-ItemProperty -Path $registration -Name LoadBehavior -Value 3 -PropertyType DWord
+    Register-TestAddIn
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $configurationPath
     $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $token.Substring(6)
     $env:VSTO_LOGALERTS = '1'
@@ -151,10 +167,44 @@ try {
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $managedExit = Invoke-NativeProbe 'working-title-range-resume' $draft
         if ($managedExit -ne 0) { throw 'Title range delivery resume failed.' }
+    } elseif ($resumeTitleHistory) {
+        $managedExit = Invoke-NativeProbe 'working-title-history-revoked' $draft
+        if ($managedExit -ne 0) { throw 'Redo under the new profile was not rejected.' }
+    } elseif ($TitleRange -eq 'History') {
+        $managedExit = Invoke-NativeProbe 'working-title-history' $draft
     } elseif ($TitleRange) {
         $managedExit = Invoke-NativeProbe 'working-title-range' $draft
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
+    } elseif ($ExternalFileDrift) {
+        $checkpointCopy = Join-Path $out 'original-checkpoint.mpp'
+        if ($ResumeExternalFileDrift) {
+            $onlineReport = Get-Content -Raw -LiteralPath (Join-Path $out 'working-online.report.json') | ConvertFrom-Json
+            if (!$onlineReport.Passed -or !(Test-Path -LiteralPath $checkpointCopy)) {
+                throw 'An initialized checkpoint is required to resume the external file probe.'
+            }
+            Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
+        } else {
+            $managedExit = Invoke-NativeProbe 'working-online' $draft
+            if ($managedExit -ne 0) { throw 'Working journal could not initialize a checkpoint.' }
+            Copy-Item -LiteralPath $draft -Destination $checkpointCopy
+        }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        foreach ($change in 'text', 'scope') {
+            Remove-Item -LiteralPath $registration
+            $registered = $false
+            if ((Test-Path $registration) -or (Test-Path $machine) -or (Test-Path $machine32)) {
+                throw 'The probe must edit the external file without a registered Dinext add-in.'
+            }
+            if ((Invoke-NativeProbe "external-$change" $draft) -ne 0) {
+                throw "The isolated $change edit did not persist."
+            }
+            Register-TestAddIn
+            if ((Invoke-NativeProbe "working-external-$change" $draft) -ne 0) {
+                throw "The journal admitted an external $change edit."
+            }
+            Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
+        }
     } elseif ($Working) {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
         if ($managedExit -ne 0) { throw 'Working journal could not initialize a snapshot.' }
@@ -196,6 +246,7 @@ try {
         ManagedExit = $managedExit
         Working = [bool]$Working
         ViewAdmission = [bool]$ViewAdmission
+        ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange
         LegacyFixture = $LegacyFixture
         OfflineExit = $offlineExit

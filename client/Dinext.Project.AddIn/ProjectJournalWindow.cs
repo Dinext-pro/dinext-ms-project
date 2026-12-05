@@ -22,14 +22,16 @@ namespace Dinext.Project.AddIn
         private readonly Button save;
         private readonly Button publish;
         private readonly Button resolve;
+        private readonly Button undo;
+        private readonly Button redo;
 
         public ProjectJournalWindow(ProjectJournalHost host)
         {
             this.host = host;
             Text = "Журнал правок Dinext";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(640, 335);
-            MinimumSize = new Size(600, 360);
+            ClientSize = new Size(640, 380);
+            MinimumSize = new Size(600, 405);
             ShowInTaskbar = false;
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16) };
@@ -70,6 +72,12 @@ namespace Dinext.Project.AddIn
             resolve = Button("Разрешить конфликт", Resolve);
             commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve });
             layout.Controls.Add(commands);
+
+            var history = Buttons();
+            undo = Button("Отменить сохранённую правку", () => ApplyHistory(redo: false));
+            redo = Button("Повторить отменённую правку", () => ApplyHistory(redo: true));
+            history.Controls.AddRange(new Control[] { undo, redo });
+            layout.Controls.Add(history);
             Shown += (sender, args) => Run(() =>
             {
                 if (!host.CanEdit)
@@ -175,10 +183,24 @@ namespace Dinext.Project.AddIn
                 var batch = host.Batch;
                 publish.Enabled = available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = available && batch?.State == BatchState.Conflict;
+                var history = host.SavedHistory;
+                undo.Enabled = history == SavedTitleHistoryAction.Undo;
+                redo.Enabled = history == SavedTitleHistoryAction.Redo;
                 var edits = host.Edits;
                 queue.Text = $"Сохранено для отправки — {edits.Count(edit => edit.State == EditState.Saved || edit.State == EditState.Queued)}. " +
                     $"Требуют сохранения — {edits.Count(edit => edit.State == EditState.Prepared || edit.State == EditState.Applied)}.";
             }
+        }
+
+        private void ApplyHistory(bool redo)
+        {
+            var selected = tasks.SelectedItem is KeyValuePair<int, string> chosen ? (int?)chosen.Key : null;
+            if (redo)
+                host.RedoSavedTitles();
+            else
+                host.UndoSavedTitles();
+            status.Text = redo ? "Правка повторена и сохранена в MPP." : "Правка отменена и сохранена в MPP.";
+            LoadTasks(selected);
         }
 
         internal static string Explain(Exception error)
@@ -192,6 +214,8 @@ namespace Dinext.Project.AddIn
                 JournalException journal when journal.Code == "value_not_allowed" => "Название запрещено правилами Dinext.",
                 JournalException journal when journal.Code == "duplicate_title_task" => "UID задачи повторяется.",
                 JournalException journal when journal.Code == "batch_too_large" => "В одном пакете может быть до 100 строк.",
+                JournalException journal when journal.Code == "title_undo_unavailable" => "В журнале нет сохранённой правки для отмены.",
+                JournalException journal when journal.Code == "title_redo_unavailable" => "В журнале нет отменённой правки для повтора.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
                 HttpRequestException _ => "Связь с Dinext недоступна.",

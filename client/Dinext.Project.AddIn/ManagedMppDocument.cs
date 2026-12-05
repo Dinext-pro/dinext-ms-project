@@ -16,6 +16,9 @@ namespace Dinext.Project.AddIn
     {
         private static readonly string[] PropertyNames =
             { "DinextPlanId", "DinextCheckpointScope", "DinextCheckpointId", "DinextCheckpointFingerprint" };
+        private static readonly MSP.PjField[] ProtectedTextFields = Enumerable.Range(1, 30)
+            .Select(slot => (MSP.PjField)Enum.Parse(typeof(MSP.PjField),
+                "pjTaskText" + slot.ToString(CultureInfo.InvariantCulture))).ToArray();
         private const string CalendarCheckpointVersion = "v2";
 
         private readonly MSP.Application application;
@@ -24,6 +27,7 @@ namespace Dinext.Project.AddIn
         private readonly PlanScope scope;
         private readonly string scopeFingerprint;
         internal string CalendarFingerprint { get; }
+        internal IReadOnlyDictionary<int, string> ProtectedTaskText { private get; set; }
         private readonly IReadOnlyDictionary<int, string> taskIds;
         private readonly ProjectEventTrace events;
         private bool calendarVerified;
@@ -40,7 +44,8 @@ namespace Dinext.Project.AddIn
         }
 
         public ManagedMppDocument(MSP.Application application, string path, PlanScope scope,
-            IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null)
+            IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null,
+            IReadOnlyDictionary<int, string> expectedTaskText = null)
         {
             this.application = application;
             planPath = Path.GetFullPath(path);
@@ -64,6 +69,8 @@ namespace Dinext.Project.AddIn
             if (expectedCalendar != null && CalendarFingerprint != expectedCalendar)
                 throw new MppCalendarChangedException();
             calendarVerified = expectedCalendar != null || project.Saved;
+            ProtectedTaskText = expectedTaskText;
+            VerifyProtectedTaskText();
         }
 
         public bool Contains(MSP.Project candidate) =>
@@ -118,6 +125,45 @@ namespace Dinext.Project.AddIn
             return new ManagedTitleDocumentState(Hash(buffer.ToArray()), titles);
         }
 
+        internal Dictionary<int, string> CaptureSavedTaskText()
+        {
+            RequireActive();
+            if (!project.Saved)
+                throw new InvalidDataException("Откройте последнюю сохранённую редакцию MPP для сверки текстовых полей.");
+            return CaptureTaskText(project);
+        }
+
+        internal static Dictionary<int, string> CaptureTaskText(MSP.Project project)
+        {
+            var result = new Dictionary<int, string>();
+            foreach (MSP.Task task in project.Tasks)
+            {
+                if (task == null)
+                    continue;
+                using var buffer = new MemoryStream();
+                using var writer = new BinaryWriter(buffer, new UTF8Encoding(false, true));
+                foreach (var field in ProtectedTextFields)
+                    WriteValue(writer, task.GetField(field));
+                writer.Flush();
+                result.Add(task.UniqueID, Hash(buffer.ToArray()));
+            }
+            return result;
+        }
+
+        internal void VerifyProtectedTaskText()
+        {
+            if (ProtectedTaskText == null)
+                return;
+            RequireActive();
+            var current = CaptureTaskText(project);
+            var changed = ProtectedTaskText.Keys.Union(current.Keys).Where(uid =>
+                !ProtectedTaskText.TryGetValue(uid, out var expected) ||
+                !current.TryGetValue(uid, out var observed) || expected != observed).OrderBy(uid => uid).ToArray();
+            if (changed.Length != 0)
+                throw new InvalidDataException(
+                    $"Текстовые поля задач MPP изменились вне журнала. UID {string.Join(", ", changed)}.");
+        }
+
         public void Rename(string taskId, string title)
         {
             RequireActive();
@@ -141,6 +187,7 @@ namespace Dinext.Project.AddIn
         private PlanCheckpoint ReadCheckpoint(bool requireCalendar)
         {
             RequireActive();
+            VerifyProtectedTaskText();
             var values = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
             if (values.All(value => value == null))
             {
@@ -174,6 +221,7 @@ namespace Dinext.Project.AddIn
         {
             RequireActive();
             VerifyCalendar();
+            VerifyProtectedTaskText();
             if ((bool)Get(project, "RemoveFileProperties"))
                 throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
 

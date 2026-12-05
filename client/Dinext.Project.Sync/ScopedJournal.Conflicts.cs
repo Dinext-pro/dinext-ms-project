@@ -13,7 +13,7 @@ public sealed partial class ScopedJournal
     {
         using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: true);
-        EnsureConflictCheckpoint(connection, transaction, checkpoint);
+        EnsureSavedDocument(connection, transaction, checkpoint);
         ValidateActiveManagedAuthority(connection, transaction, snapshot, serverTime, generation, clock);
         var (rejected, edits) = ReadConflictInputs(connection, transaction, rejectedId);
         return read(rejected, edits);
@@ -25,7 +25,7 @@ public sealed partial class ScopedJournal
         Func<FrozenBatch, IReadOnlyList<JournalEdit>, PendingTitleConflict> prepare) =>
         Write((connection, transaction) =>
         {
-            EnsureConflictCheckpoint(connection, transaction, checkpoint);
+            EnsureSavedDocument(connection, transaction, checkpoint);
             ValidateActiveManagedAuthority(connection, transaction, snapshot, serverTime, generation, clock);
             var (rejected, edits) = ReadConflictInputs(connection, transaction, rejectedId);
             var resolution = prepare(rejected, edits);
@@ -42,16 +42,6 @@ public sealed partial class ScopedJournal
                 ("$checkpoint", Pack(expected)), ("$session", Id(sessionId)));
             return (expected, resolution);
         });
-
-    private void EnsureConflictCheckpoint(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint)
-    {
-        var plan = ReadPlan(connection, transaction);
-        EnsureNoPendingSave(plan);
-        if (!plan.Checkpoint.Matches(checkpoint))
-            throw new JournalException("checkpoint_mismatch");
-        if (LastDraft(connection, transaction) is not null)
-            throw new JournalException("unsaved_edits");
-    }
 
     private (FrozenBatch Rejected, IReadOnlyList<JournalEdit> Edits) ReadConflictInputs(
         SqliteConnection connection, SqliteTransaction transaction, Guid rejectedId)
@@ -86,14 +76,7 @@ public sealed partial class ScopedJournal
             return;
 
         var resolution = Unpack<PendingTitleConflict>(payload);
-        // Recovery may finalize an already persisted save after the clock's lifetime.
-        // A recorded revocation or different accepted snapshot still blocks promotion.
-        var authority = ReadSnapshotAuthority(connection, transaction);
-        if (authority.Generation != resolution.Generation)
-            throw new JournalException("snapshot_invalidated");
-        if (authority.ServerTime != resolution.ServerTime ||
-            ReadSnapshot(connection, transaction)?.Matches(resolution.Snapshot) != true)
-            throw new JournalException("snapshot_changed");
+        VerifyStagedManagedAuthority(connection, transaction, resolution.Snapshot, resolution.Generation, resolution.ServerTime);
 
         var (rejected, edits) = ReadConflictInputs(connection, transaction, resolution.RejectedBatchId);
         if (!edits.Where(edit => edit.State == EditState.Saved).Select(edit => edit.Change.OpId)

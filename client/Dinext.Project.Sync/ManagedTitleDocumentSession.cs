@@ -184,6 +184,34 @@ public sealed class ManagedTitleDocumentSession
         return persisted;
     }
 
+    /// <summary>Reports the latest structurally eligible saved command. Executing it also checks authority and native values.</summary>
+    public SavedTitleHistoryAction AvailableSavedTitleHistoryAction() => _requiresRecovery
+        ? SavedTitleHistoryAction.None
+        : _workflow.AvailableSavedTitleHistoryAction(Checkpoint);
+
+    /// <summary>Restores every title in the latest saved, unfrozen command and saves the native document.</summary>
+    public int UndoSavedTitles() => ApplySavedTitleHistory(SavedTitleHistoryAction.Undo);
+
+    /// <summary>Reapplies the undone command after validating all its titles under the current snapshot.</summary>
+    public int RedoSavedTitles() => ApplySavedTitleHistory(SavedTitleHistoryAction.Redo);
+
+    private int ApplySavedTitleHistory(SavedTitleHistoryAction action)
+    {
+        EnsureActive();
+        var (checkpoint, transition) = _workflow.StageSavedTitleHistory(_sessionId, Checkpoint, action, _document.Capture());
+        _requiresRecovery = true;
+        foreach (var update in transition.Updates)
+        {
+            _workflow.VerifyApplyAuthority();
+            _document.Rename(update.TaskId, update.Title);
+            if (_document.Capture().Fingerprint != update.AfterFingerprint)
+                throw new JournalException("checkpoint_mismatch");
+        }
+        _workflow.VerifyApplyAuthority();
+        PersistCheckpoint(_workflow, checkpoint);
+        return transition.Updates.Length;
+    }
+
     /// <summary>Shows a rejected batch against a newly accepted authenticated snapshot and the saved document.</summary>
     public ManagedTitleConflict PreviewConflict(ManagedTitleWorkflow freshWorkflow, Guid rejectedBatchId)
     {

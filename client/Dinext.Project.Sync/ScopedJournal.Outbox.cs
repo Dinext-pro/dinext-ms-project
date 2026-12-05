@@ -78,6 +78,7 @@ public sealed partial class ScopedJournal
 
             var current = ValidatePolicy(connection, transaction, getVerifiedServerTime(), expectedSnapshot);
             var saved = ReadSavedEdits(connection, transaction, ids);
+            EnsureNoPendingSavedTitleHistory(connection, transaction);
             if (buildRequest is null)
             {
                 CheckBatchRequest(batchId, ids, requestJson!, saved, current);

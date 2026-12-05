@@ -101,6 +101,12 @@ namespace Dinext.Project.AddIn
 
         public string Save() => RequireHost().Save().Id.ToString("D");
 
+        public string SavedHistory() => RequireHost().SavedHistory.ToString();
+
+        public int UndoSavedTitles() => RequireHost().UndoSavedTitles();
+
+        public int RedoSavedTitles() => RequireHost().RedoSavedTitles();
+
         public void SimulateInterruptedSave() => RequireHost().SaveWithInterruption();
 
         public string States() => string.Join(",", RequireHost().Edits.Select(edit => edit.State.ToString()));

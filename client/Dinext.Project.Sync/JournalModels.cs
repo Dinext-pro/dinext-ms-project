@@ -151,7 +151,7 @@ public sealed class PlanCheckpoint
     internal bool Matches(PlanCheckpoint other) => Id == other.Id && Fingerprint == other.Fingerprint;
 }
 
-public enum EditState { Prepared, Applied, Saved, Queued, Acknowledged, Discarded, Retired }
+public enum EditState { Prepared, Applied, Saved, Queued, Acknowledged, Discarded, Retired, Undone }
 public enum BatchState { Pending, ReceiptStored, Acknowledged, Conflict }
 public enum RecoveryResult { Unchanged, SaveCompleted, UnsavedDiscarded, ReconciliationRequired }
 
@@ -164,15 +164,17 @@ public sealed class JournalEdit
     public BatchState? FrozenBatchState { get; }
     public string BeforeFingerprint { get; }
     public string ExpectedAfterFingerprint { get; }
+    internal Guid? TitleCommandId { get; }
 
     internal JournalEdit(LocalChange change, OfflineSnapshot snapshot, EditState state, Guid? batchId,
-        string beforeFingerprint, string expectedAfterFingerprint, BatchState? batchState)
+        string beforeFingerprint, string expectedAfterFingerprint, BatchState? batchState, Guid? titleCommandId)
     {
         Change = change;
         Snapshot = snapshot;
         State = state;
         BatchId = batchId;
         FrozenBatchState = batchState;
+        TitleCommandId = titleCommandId;
         BeforeFingerprint = beforeFingerprint;
         ExpectedAfterFingerprint = expectedAfterFingerprint;
     }

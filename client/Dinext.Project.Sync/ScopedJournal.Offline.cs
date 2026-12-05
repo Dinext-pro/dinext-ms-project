@@ -21,6 +21,17 @@ public sealed partial class ScopedJournal
         return ValidateActiveManagedAuthority(connection, transaction, expectedSnapshot, serverTime, expectedGeneration, clock);
     }
 
+    private void VerifyStagedManagedAuthority(SqliteConnection connection, SqliteTransaction transaction,
+        OfflineSnapshot snapshot, Guid generation, DateTimeOffset serverTime)
+    {
+        // Recovery may confirm an already persisted save after the snapshot's lifetime.
+        var authority = ReadSnapshotAuthority(connection, transaction);
+        if (authority.Generation != generation)
+            throw new JournalException("snapshot_invalidated");
+        if (authority.ServerTime != serverTime || ReadSnapshot(connection, transaction)?.Matches(snapshot) != true)
+            throw new JournalException("snapshot_changed");
+    }
+
     private Guid ValidateActiveManagedAuthority(SqliteConnection connection, SqliteTransaction transaction,
         OfflineSnapshot expectedSnapshot, DateTimeOffset serverTime, Guid? expectedGeneration, VerifiedServerClock clock)
     {

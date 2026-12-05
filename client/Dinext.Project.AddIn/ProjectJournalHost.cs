@@ -33,6 +33,8 @@ namespace Dinext.Project.AddIn
         public RecoveryResult? Recovery => session?.Recovery;
         public FrozenBatch Batch => journal?.ReadOpenBatch();
         public IReadOnlyList<JournalEdit> Edits => journal?.ReadEdits() ?? Array.Empty<JournalEdit>();
+        public SavedTitleHistoryAction SavedHistory =>
+            session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
         public bool Contains(MSP.Project project) => document?.Contains(project) == true;
         public bool OwnsOpenProject => application.Projects.Cast<MSP.Project>().Any(Contains);
 
@@ -65,10 +67,10 @@ namespace Dinext.Project.AddIn
         public bool Open(bool offline)
         {
             OpenLocal();
-            if (session != null)
-                VerifySavedDocument();
             try
             {
+                if (session != null)
+                    VerifySavedDocument();
                 Offline = offline;
                 if (offline)
                     return RestoreOffline();
@@ -93,7 +95,7 @@ namespace Dinext.Project.AddIn
 
                 var opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, persisted);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
-                PinCalendarBinding();
+                PinDocumentBindings();
                 session = opened;
                 workflow = onlineWorkflow;
                 return true;
@@ -142,6 +144,10 @@ namespace Dinext.Project.AddIn
             document?.CancelCommand(action, uid, value) ?? action != "Project.Close";
 
         public PlanCheckpoint Save() => RequireSession().Save();
+
+        public int UndoSavedTitles() => RequireSession().UndoSavedTitles();
+
+        public int RedoSavedTitles() => RequireSession().RedoSavedTitles();
 
         internal void SaveWithInterruption()
         {
@@ -230,21 +236,29 @@ namespace Dinext.Project.AddIn
             if (persisted == null)
                 throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
             var opened = new ManagedTitleDocumentSession(journal, restored, document, persisted);
-            PinCalendarBinding();
+            PinDocumentBindings();
             session = opened;
             workflow = restored;
             return true;
         }
 
-        private void PinCalendarBinding()
+        private void PinDocumentBindings()
         {
-            if (files == null || connection.CalendarFingerprint != null)
+            if (files == null || connection.CalendarFingerprint != null && connection.ProtectedTaskText != null)
                 return;
+            var previousCalendar = connection.CalendarFingerprint;
+            var previousTaskText = connection.ProtectedTaskText;
+            connection.ProtectedTaskText = previousTaskText ?? document.CaptureSavedTaskText();
             connection.CalendarFingerprint = document.CalendarFingerprint;
-            try { files.Save(connection, replace: true); }
+            try
+            {
+                files.Save(connection, replace: true);
+                document.ProtectedTaskText = connection.ProtectedTaskText;
+            }
             catch
             {
-                connection.CalendarFingerprint = null;
+                connection.CalendarFingerprint = previousCalendar;
+                connection.ProtectedTaskText = previousTaskText;
                 throw;
             }
         }
@@ -260,12 +274,13 @@ namespace Dinext.Project.AddIn
             ManagedMppDocument attached = null;
             try
             {
+                attached = trace == null
+                    ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
+                        connection.CalendarFingerprint, connection.ProtectedTaskText)
+                    : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
                 VstoSqlite.Initialize();
                 Directory.CreateDirectory(Path.GetDirectoryName(databasePath));
                 journal = new ScopedJournal(databasePath, scope);
-                attached = trace == null
-                    ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds, connection.CalendarFingerprint)
-                    : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
                 document = attached;
                 ownership = lease;
             }
@@ -308,18 +323,20 @@ namespace Dinext.Project.AddIn
             workflow = null;
         }
 
-        private ManagedTitleDocumentSession RequireSession()
+        private ManagedTitleDocumentSession RequireSession(bool verifyTaskText = true)
         {
             if (session == null)
                 throw new InvalidOperationException("Откройте журнал с действующим снимком.");
             if (trace == null)
                 ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
+            if (verifyTaskText)
+                document.VerifyProtectedTaskText();
             return session;
         }
 
         private ManagedTitleDocumentState VerifySavedDocument()
         {
-            var expected = RequireSession().Checkpoint;
+            var expected = RequireSession(verifyTaskText: false).Checkpoint;
             var saved = document.ReadCheckpoint();
             var current = document.Capture();
             if (saved == null || saved.Id != expected.Id || saved.Fingerprint != expected.Fingerprint ||

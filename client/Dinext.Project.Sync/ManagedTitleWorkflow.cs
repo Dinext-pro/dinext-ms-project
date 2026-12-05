@@ -109,18 +109,20 @@ public sealed partial class ManagedTitleWorkflow
             if (proposal.OriginalTitle == proposal.ProposedTitle)
                 throw new JournalException("title_unchanged");
 
-            var operation = new LocalChange(Guid.NewGuid(), "Task", proposal.TaskId, task.Version, new[]
-            {
-                new FieldChange(TitleField, JsonSerializer.Serialize(proposal.OriginalTitle),
-                    JsonSerializer.Serialize(proposal.ProposedTitle)),
-            });
-            return (operation, proposal.BeforeFingerprint, proposal.AfterFingerprint);
+            return (CreateTitleChange(task, proposal.OriginalTitle, proposal.ProposedTitle),
+                proposal.BeforeFingerprint, proposal.AfterFingerprint);
         }
         catch (JournalException error) when (proposal.Row.HasValue)
         {
             throw new JournalException(error.Code, proposal.Row);
         }
     }
+
+    private static LocalChange CreateTitleChange(TaskValue task, string originalTitle, string proposedTitle) =>
+        new(Guid.NewGuid(), "Task", task.TaskId, task.Version, new[]
+        {
+            new FieldChange(TitleField, JsonSerializer.Serialize(originalTitle), JsonSerializer.Serialize(proposedTitle)),
+        });
 
     public void MarkApplied(Guid sessionId, Guid operationId, string observedAfterFingerprint) =>
         _journal.MarkApplied(sessionId, operationId, observedAfterFingerprint);

@@ -28,6 +28,7 @@ namespace Dinext.Project.AddIn
         public Dictionary<int, string> TaskIds { get; set; }
         public string Token { get; set; }
         public string CalendarFingerprint { get; set; }
+        public Dictionary<int, string> ProtectedTaskText { get; set; }
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
@@ -38,6 +39,7 @@ namespace Dinext.Project.AddIn
             var taskIds = ParseMapping(mapping);
             var local = ManagedMppDocument.CaptureDraft(project, taskIds);
             var calendarFingerprint = MppCalendarFingerprint.Capture(project);
+            var protectedTaskText = ManagedMppDocument.CaptureTaskText(project);
             using var server = new ProjectJournalServer(site, token);
             var current = server.Run(() => server.Client.GetSnapshotAsync(projectId));
             ProjectJournalHost.VerifyTitles(local, current);
@@ -50,6 +52,7 @@ namespace Dinext.Project.AddIn
                 Site = new Uri(site).AbsoluteUri, ProjectId = projectId, ProfileId = profile.ProfileId,
                 SiteId = authorization.SiteId, UserId = authorization.UserId, PlanId = plan.PlanId,
                 TaskIds = taskIds, Token = token, CalendarFingerprint = calendarFingerprint,
+                ProtectedTaskText = protectedTaskText,
             };
         }
 
