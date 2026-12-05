@@ -322,7 +322,9 @@ def _start_schedule_export(
                 inputs["sourceWarnings"] = mpp.schedule_source_warnings(project_id, schedule_revision_id, schedule["sourceSha256"])
             build_manifest = contractor_schedule_manifest if contractor else schedule_manifest
             manifest = _freeze(store, project_id, request_id, source_revision, inputs,
-                               lambda edition: build_manifest(edition, schedule["recalculated"]))
+                               lambda edition: build_manifest(
+                                   edition, schedule["recalculated"],
+                                   accept_manual_summary_projection=schedule.get("manualSummaryProjection") is True))
         if enrollment is not None:
             return _managed_schedule_result(export_id, source_revision, schedule_revision_id, policy, manifest)
         result = {**_result(source_revision, policy, manifest), "scheduleRevisionId": schedule_revision_id}

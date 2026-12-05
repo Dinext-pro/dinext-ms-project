@@ -171,14 +171,14 @@ def draft_manifest(revision_id: str, tasks: list[tuple[str, str]]) -> str:
     }, ensure_ascii=False, separators=(",", ":"))
 
 
-def schedule_manifest(revision_id: str, snapshot: dict) -> str:
-    _check_export_schedule(snapshot)
+def schedule_manifest(revision_id: str, snapshot: dict, *, accept_manual_summary_projection: bool = False) -> str:
+    _check_export_schedule(snapshot, accept_manual_summary_projection=accept_manual_summary_projection)
     return _schedule_manifest(revision_id, "schedule", snapshot)
 
 
-def contractor_schedule_manifest(revision_id: str, snapshot: dict) -> str:
+def contractor_schedule_manifest(revision_id: str, snapshot: dict, *, accept_manual_summary_projection: bool = False) -> str:
     """Build a native schedule from explicitly allowed fields and release-local aliases."""
-    model, tasks, positions = _check_export_schedule(snapshot)
+    model, tasks, positions = _check_export_schedule(snapshot, accept_manual_summary_projection=accept_manual_summary_projection)
     if any(not _contractor_actual_dates_reproducible(task) for task in tasks.values()):
         raise ExchangeError("unsupported_export_schedule", 422)
     calendars = _calendar_aliases(snapshot["projectCalendar"], model)
@@ -291,16 +291,44 @@ def _contractor_actual_dates_reproducible(task: dict) -> bool:
             and mpp_import._date(dates["finish"]) == mpp_import._date(finish))
 
 
-def _check_export_schedule(snapshot: dict) -> tuple[dict, dict[int, dict], dict[int, dict]]:
+def _check_export_schedule(snapshot: dict, *, accept_manual_summary_projection: bool = False) -> tuple[dict, dict[int, dict], dict[int, dict]]:
     # The snapshot comes from the validated, permission-checked schedule revision.
     model, tasks, positions = mpp_import._model(snapshot)
-    _, _, issues = mpp_schedule.projection(snapshot, tasks, positions, mpp_import._date)
+    native_tasks, _, issues = mpp_schedule.projection(snapshot, tasks, positions, mpp_import._date,
+                                                     accept_manual_summary_projection=accept_manual_summary_projection)
+    if accept_manual_summary_projection:
+        issues = _unverified_projection_issues(native_tasks, issues)
     start, finish = (mpp_import._date(snapshot[key]) for key in ("projectStart", "projectFinish"))
     if (not tasks or issues or start is None or finish is None or start > finish or not _exportable_graph(model)
             or not all(_whole_minute(value) for value in (snapshot["projectStart"], snapshot["projectFinish"], model["statusDate"]))
             or any(not _exportable_task(task) for task in tasks.values())):
         raise ExchangeError("unsupported_export_schedule", 422)
     return model, tasks, positions
+
+
+def _unverified_projection_issues(native_tasks: dict[int, dict], issues: list[dict]) -> list[dict]:
+    """Allow minute differences within the day boundaries of a confirmed manual branch."""
+    adjusted = {item["object"]["id"] for item in issues if item["code"] == "manual_summary_finish_projected"}
+    if not adjusted:
+        return issues
+    affected = set(adjusted)
+    for uid, task in native_tasks.items():
+        if task["parentUid"] in affected:
+            affected.add(uid)
+
+    unverified = []
+    for item in issues:
+        if item["code"] == "manual_summary_finish_projected":
+            continue
+        if item["code"] == "task_outside_parent_schedule" and item["parentTask"]["manual"]:
+            parent_id = item["parentTask"]["id"]
+            parent = native_tasks[parent_id]
+            task = native_tasks[item["object"]["id"]]
+            if (parent_id in affected and all((parent["start"], parent["finish"], task["start"], task["finish"]))
+                    and parent["start"] <= task["start"] and task["finish"] <= parent["finish"]):
+                continue
+        unverified.append(item)
+    return unverified
 
 
 def _whole_minute(value: str | None) -> bool:

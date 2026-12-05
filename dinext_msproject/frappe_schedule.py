@@ -139,11 +139,12 @@ def insert_projected_tasks(project_id: str, tasks: dict[int, dict], links: list[
 
 
 def save_revision(project_id: str, source_file: str, extraction: dict, profile: dict, worker_bindings: dict,
-                  task_ids: dict[str, str]) -> dict:
+                  task_ids: dict[str, str], *, accept_manual_summary_projection: bool = False) -> dict:
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
     revision_id = str(uuid4())
-    schedule = mpp_import.revision_snapshot(extraction, profile, worker_bindings, task_ids)
+    schedule = mpp_import.revision_snapshot(extraction, profile, worker_bindings, task_ids,
+                                            accept_manual_summary_projection=accept_manual_summary_projection)
     with store.write_scope(project_id):
         source_revision = store.revision(project_id)
         native = _check_scope(store, project, task_ids, lock=True)

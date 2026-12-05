@@ -171,6 +171,8 @@ The source file is outside the supported MPP format.,Формат исходно
 The target project already has tasks.,В выбранном проекте уже есть задачи.
 The target project is outside its initial draft state.,Выбранный проект уже вышел из состояния черновика.
 The task falls outside the summary dates allowed by Dinext.,Даты задачи выходят за допустимые в Dinext границы сводной работы.
+The Dinext summary ends on the latest child finish date. The minute revision keeps the original finish.,В Dinext сводная заканчивается в день финиша последней дочерней работы. В минутной редакции исходный финиш сохраняется.
+Use the latest child finish for the Dinext summary date,Использовать финиш последней дочерней работы как дату сводной в Dinext
 Windows diagnostic report,Отчёт диагностики Windows
 Worker,Работник
 You do not have permission to import this schedule.,У вас нет права на импорт этого графика.

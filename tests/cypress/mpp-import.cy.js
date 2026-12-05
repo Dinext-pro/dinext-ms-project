@@ -62,6 +62,35 @@ describe('Initial MPP import from a Project form', () => {
     cy.get('html').should('have.attr', 'data-theme', 'light');
   });
 
+  it('requires a fresh preview for the confirmed manual summary date', () => {
+    cy.intercept('POST', api('preview_import'), req => {
+      const accepted = req.body.accept_manual_summary_projection === true;
+      req.reply({body: {message: {
+        canCommit: accepted, previewToken: accepted ? 'confirmed-summary-preview' : null,
+        issues: [accepted
+          ? {severity: 'warning', code: 'manual_summary_finish_projected', object: {type: 'task', id: 8},
+            field: 'finish', source: '2019-08-12T09:20:00', expected: '2019-08-13'}
+          : {severity: 'block', code: 'task_outside_native_parent_dates', object: {type: 'task', id: 11},
+            field: 'finish', source: '2019-08-13T09:30:00', expected: '2019-08-12',
+            parentTask: {id: 8, manual: true, finish: '2019-08-12T09:20:00'}}],
+      }}});
+    }).as('preview');
+
+    preview().click();
+    cy.wait('@preview').its('request.body.accept_manual_summary_projection').should('eq', false);
+    modal().should('contain.text', 'Summary task 8, saved finish 2019-08-12T09:20:00');
+    commit().should('not.exist');
+    const consent = () => modal().find('input[data-fieldname="manual_summary_projection"]');
+    consent().check();
+    commit().should('not.exist');
+    preview().click();
+    cy.wait('@preview').its('request.body.accept_manual_summary_projection').should('eq', true);
+    modal().find('td').should('contain.text', '2019-08-12T09:20:00').and('contain.text', '2019-08-13');
+    commit().should('be.enabled');
+    consent().uncheck();
+    commit().should('not.exist');
+  });
+
   it('invalidates edited inputs and repeats an interrupted confirmation with the same request', () => {
     cy.intercept('POST', api('preview_import'), {
       body: {message: {canCommit: true, previewToken: 'verified-preview', issues: []}},

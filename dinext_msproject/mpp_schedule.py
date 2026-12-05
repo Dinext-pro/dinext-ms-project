@@ -152,13 +152,56 @@ def _dependencies(rows: list[dict], tasks: dict[int, dict], date_value) -> tuple
     return zero_lag, issues
 
 
-def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value) -> tuple[dict[int, dict], list[dict]]:
-    projection, issues = {}, []
+def _parent_date_issues(tasks: dict[int, dict], projection: dict[int, dict], dates: dict, parents: dict[int, int],
+                        *, accept_manual_summary_projection: bool) -> list[dict]:
+    issues = []
+    finish_sources = {}
+    edges = reversed(parents.items()) if accept_manual_summary_projection else parents.items()
+    for uid, parent_id in edges:
+        start, end = dates[uid]
+        parent_start, parent_end = dates[parent_id]
+        if start is None or end is None or parent_end is None:
+            continue
+        parent = tasks[parent_id]
+        source_uid = finish_sources.get(uid, uid)
+        effective_end = dates[source_uid][1]
+        if effective_end.date() > parent_end.date():
+            if accept_manual_summary_projection and parent["manual"]:
+                previous_source = finish_sources.get(parent_id, parent_id)
+                if effective_end > dates[previous_source][1]:
+                    projection[parent_id]["finish"] = effective_end.date().isoformat()
+                    finish_sources[parent_id] = source_uid
+                if parent_start is None or start >= parent_start:
+                    continue
+                conflict = issue("task_outside_parent_schedule", "task", uid, field="start",
+                                 source=tasks[uid]["schedule"], expected=parent["schedule"], severity="warning")
+            else:
+                conflict = issue("task_outside_native_parent_dates", "task", uid, field="finish",
+                                 source=tasks[source_uid]["schedule"]["finish"], expected=parent_end.date().isoformat(),
+                                 delta=(effective_end - parent_end).total_seconds() / 60)
+        elif parent_start is not None and (start < parent_start or end > parent_end):
+            conflict = issue("task_outside_parent_schedule", "task", uid, source=tasks[uid]["schedule"],
+                             expected=parent["schedule"], severity="warning")
+        else:
+            continue
+        conflict["parentTask"] = {"id": parent_id, "manual": parent["manual"], "finish": parent["schedule"]["finish"]}
+        issues.append(conflict)
+    for uid, source_uid in finish_sources.items():
+        issues.append(issue("manual_summary_finish_projected", "task", uid, field="finish",
+                            source=tasks[uid]["schedule"]["finish"], expected=projection[uid]["finish"],
+                            delta=(dates[source_uid][1] - dates[uid][1]).total_seconds() / 60, severity="warning"))
+    return issues
+
+
+def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
+           accept_manual_summary_projection: bool) -> tuple[dict[int, dict], list[dict]]:
+    projection, issues, dates, parents = {}, [], {}, {}
     for uid in sorted(tasks, key=lambda key: positions[key]["rowId"]):
         task, position = tasks[uid], positions[uid]
         parent_id = position["parentUniqueId"]
         parent = tasks.get(parent_id)
         start, end = (date_value(task["schedule"][key]) for key in ("start", "finish"))
+        dates[uid] = (start, end)
         if (start is None or end is None or start > end or task["schedule"]["durationMinutes"] is None
                 or task["schedule"]["durationMinutes"] < 0 or (task["milestone"] and (task["summary"] or start != end))):
             issues.append(issue("task_schedule_unverified", "task", uid, source=task["schedule"]))
@@ -167,30 +210,24 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value) -> tu
         else:
             valid_parent = (parent is not None and parent["summary"] and parent_id in projection
                             and parent["outlineLevel"] + 1 == task["outlineLevel"])
-            if valid_parent and start is not None and end is not None:
-                parent_start, parent_end = (date_value(parent["schedule"][key]) for key in ("start", "finish"))
-                if parent_end is not None and end.date() > parent_end.date():
-                    conflict = issue("task_outside_native_parent_dates", "task", uid, field="finish",
-                                     source=task["schedule"]["finish"], expected=parent_end.date().isoformat(),
-                                     delta=(end - parent_end).total_seconds() / 60)
-                    conflict["parentTask"] = {"id": parent_id, "manual": parent["manual"],
-                                              "finish": parent["schedule"]["finish"]}
-                    issues.append(conflict)
-                elif parent_start is not None and parent_end is not None and (start < parent_start or end > parent_end):
-                    issues.append(issue("task_outside_parent_schedule", "task", uid, source=task["schedule"],
-                                        expected=parent["schedule"], severity="warning"))
+            if valid_parent:
+                parents[uid] = parent_id
         if not valid_parent:
             issues.append(issue("invalid_outline_parent", "task", uid, source=parent_id))
         projection[uid] = {"subject": task["name"], "start": start.date().isoformat() if start else None,
                            "finish": end.date().isoformat() if end else None, "isGroup": task["summary"],
                            "isMilestone": task["milestone"], "parentUid": parent_id}
+    issues.extend(_parent_date_issues(tasks, projection, dates, parents,
+                                     accept_manual_summary_projection=accept_manual_summary_projection))
     return projection, issues
 
 
-def projection(snapshot: dict, tasks: dict[int, dict], positions: dict[int, dict], date_value) -> tuple[dict, list, list]:
-    """Check known extractor fields, then prepare only lossless native day-level elements."""
+def projection(snapshot: dict, tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
+               accept_manual_summary_projection: bool = False) -> tuple[dict, list, list]:
+    """Validate the source and prepare the native day-level projection."""
     model = snapshot["model"]
-    native_tasks, issues = _tasks(tasks, positions, date_value)
+    native_tasks, issues = _tasks(tasks, positions, date_value,
+                                  accept_manual_summary_projection=accept_manual_summary_projection)
     issues.extend(_resource_issues(model, tasks))
     issues.extend(_calendar_issues(model, snapshot["projectCalendar"], date_value))
     native_links, link_issues = _dependencies(model["dependencies"], tasks, date_value)

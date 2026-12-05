@@ -124,6 +124,7 @@
       source_task_actual_date_changed: __("Project recalculation changed the saved actual dates."),
       source_task_progress_changed: __("Project recalculation changed the saved progress."),
       task_outside_native_parent_dates: __("The task falls outside the summary dates allowed by Dinext."),
+      manual_summary_finish_projected: __("The Dinext summary ends on the latest child finish date. The minute revision keeps the original finish."),
       target_not_empty: __("The target project already has tasks."),
       target_not_draft: __("The target project is outside its initial draft state."),
       project_already_imported: __("The project already has an initial MPP import."),
@@ -211,6 +212,8 @@
           onchange: () => invalidate()},
         {fieldtype: "Check", fieldname: "additional_baselines", hidden: 1,
           label: __("Keep additional baselines only in the source MPP"), onchange: () => invalidate()},
+        {fieldtype: "Check", fieldname: "manual_summary_projection", hidden: 1,
+          label: __("Use the latest child finish for the Dinext summary date"), onchange: () => invalidate()},
         {fieldtype: "HTML", fieldname: "resources"},
         {fieldtype: "HTML", fieldname: "status"},
         {fieldtype: "HTML", fieldname: "report"},
@@ -239,6 +242,8 @@
         resourceControls.clear();
         dialog.set_value("additional_baselines", 0);
         dialog.set_df_property("additional_baselines", "hidden", 1);
+        dialog.set_value("manual_summary_projection", 0);
+        dialog.set_df_property("manual_summary_projection", "hidden", 1);
         invalidate();
       });
     }
@@ -309,13 +314,17 @@
         if (revision !== version) return;
         const args = {...target, source_name: mpp.name, source_base64, extraction, worker_bindings,
           profile_id: values.profile_id?.trim() || null, compatibility_confirmed: Boolean(values.compatibility),
-          schedule_projection: true, accept_additional_baseline_loss: Boolean(values.additional_baselines)};
+          schedule_projection: true, accept_additional_baseline_loss: Boolean(values.additional_baselines),
+          accept_manual_summary_projection: Boolean(values.manual_summary_projection)};
         const report = await callImport(isNew ? "preview_new_project_import" : "preview_import", args);
         if (revision !== version) return;
         showReport(reportPanel, report);
         addResourceControls(report.resources || []);
         const baseline = report.issues.some(issue => ["additional_baseline", "additional_baseline_in_source_only"].includes(issue.code));
         dialog.set_df_property("additional_baselines", "hidden", baseline ? 0 : 1);
+        const manualSummary = report.issues.some(issue => issue.code === "manual_summary_finish_projected"
+          || (issue.code === "task_outside_native_parent_dates" && issue.parentTask?.manual));
+        dialog.set_df_property("manual_summary_projection", "hidden", manualSummary ? 0 : 1);
         if ([...resourceControls.keys()].some(uid => !(uid in args.worker_bindings))) {
           status.text(__("Select a worker or external resource for each named MPP resource, then preview again."));
         } else if (report.canCommit && report.previewToken) {

@@ -342,11 +342,13 @@ def _profile_task_types(profile: dict, capture: dict | None, edition: int | None
 
 def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibility_confirmed: bool,
            worker_access: Callable[[str], bool] = lambda _id: False,
-           schedule_projection: bool = False, accept_additional_baseline_loss: bool = False) -> tuple[dict, dict[int, dict]]:
+           schedule_projection: bool = False, accept_additional_baseline_loss: bool = False,
+           accept_manual_summary_projection: bool = False) -> tuple[dict, dict[int, dict]]:
     _require(isinstance(extracted, dict) and type(extracted.get("schemaVersion")) is int
              and extracted["schemaVersion"] == 1)
     _require(valid_worker_bindings(worker_bindings), "invalid_worker_bindings")
-    _require(all(type(flag) is bool for flag in (compatibility_confirmed, schedule_projection, accept_additional_baseline_loss)))
+    _require(all(type(flag) is bool for flag in (compatibility_confirmed, schedule_projection,
+                                                 accept_additional_baseline_loss, accept_manual_summary_projection)))
     status = extracted.get("status")
     if status in _REJECTED:
         detail = {key: extracted[key] for key in ("failure", "hResult") if _valid_line(extracted.get(key))}
@@ -407,8 +409,10 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
     if not tasks:
         issues.append(_issue("empty_source_plan", "project"))
     if schedule_projection:
-        _, _, source_issues = mpp_schedule.projection(snap, tasks, positions, _date)
-        native_tasks, native_relations, calculated_issues = mpp_schedule.projection(recalculated, new_tasks, new_positions, _date)
+        _, _, source_issues = mpp_schedule.projection(snap, tasks, positions, _date,
+                                                      accept_manual_summary_projection=accept_manual_summary_projection)
+        native_tasks, native_relations, calculated_issues = mpp_schedule.projection(
+            recalculated, new_tasks, new_positions, _date, accept_manual_summary_projection=accept_manual_summary_projection)
         issues.extend(source_issues)
         issues.extend(item for item in calculated_issues if item not in source_issues)
         issues.append(_issue("native_minute_recalculation_unverified", "project", severity="warning"))
@@ -477,22 +481,27 @@ def profile_pin(profile: dict) -> dict:
             "catalogVersions": {alias: item["version"] for alias, item in profile["catalogs"].items()}}
 
 
-def revision_snapshot(extracted: dict, profile: dict, worker_bindings: dict, task_ids: dict[str, str]) -> dict:
+def revision_snapshot(extracted: dict, profile: dict, worker_bindings: dict, task_ids: dict[str, str], *,
+                      accept_manual_summary_projection: bool = False) -> dict:
     stored, recalculated = extracted["onOpen"], extracted["recalculated"]
     for snapshot in (stored, recalculated):
         _, tasks, positions = _model(snapshot)
         _require(set(task_ids) == {str(uid) for uid in tasks})
-        _, _, issues = mpp_schedule.projection(snapshot, tasks, positions, _date)
+        _, _, issues = mpp_schedule.projection(snapshot, tasks, positions, _date,
+                                               accept_manual_summary_projection=accept_manual_summary_projection)
         if any(item["severity"] == "block" for item in issues):
             raise ExchangeError("mpp_schedule_unverified", 422)
-    return {"schemaVersion": 1, "sourceSha256": extracted["sourceSha256"], "workerBindings": deepcopy(worker_bindings),
-            "profile": profile_pin(profile), "stored": deepcopy(stored), "recalculated": deepcopy(recalculated),
-            "taskIds": dict(task_ids)}
+    revision = {"schemaVersion": 1, "sourceSha256": extracted["sourceSha256"], "workerBindings": deepcopy(worker_bindings),
+                "profile": profile_pin(profile), "stored": deepcopy(stored), "recalculated": deepcopy(recalculated),
+                "taskIds": dict(task_ids)}
+    if accept_manual_summary_projection:
+        revision["manualSummaryProjection"] = True
+    return revision
 
 
 def request_hash(extracted: dict, filename: str, profile_id: str | None, worker_bindings: dict,
                  compatibility_confirmed: bool, *, accept_default_dates: bool = False, schedule_projection: bool = False,
-                 accept_additional_baseline_loss: bool = False) -> str:
+                 accept_additional_baseline_loss: bool = False, accept_manual_summary_projection: bool = False) -> str:
     try:
         data = ["mpp-initial-import", 1, extracted, filename, profile_id, worker_bindings, compatibility_confirmed,
                 accept_default_dates]
@@ -500,6 +509,8 @@ def request_hash(extracted: dict, filename: str, profile_id: str | None, worker_
             data.append("schedule_reference")
         if accept_additional_baseline_loss:
             data.append("accept_additional_baseline_loss")
+        if accept_manual_summary_projection:
+            data.append("accept_manual_summary_projection")
         return _digest(data)
     except (ValueError, TypeError, UnicodeError, RecursionError) as error:
         raise ExchangeError("invalid_mpp_extraction", 422) from error

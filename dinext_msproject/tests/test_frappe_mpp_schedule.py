@@ -78,6 +78,36 @@ class TestFrappeMppSchedule(FrappeTestCase):
         revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"], lock=True)
         self.assertEqual(revision["recalculated"]["model"]["dependencies"][0]["lagUnit"], 7)
 
+    def test_manual_summary_confirmation_is_bound_to_the_existing_project_preview(self):
+        source_finish = "2027-03-10T16:00:00"
+        for phase in ("onOpen", "recalculated"):
+            summary = self.inputs["extraction"][phase]["model"]["tasks"][0]
+            summary["manual"] = True
+            summary["schedule"]["finish"] = source_finish
+
+        blocked = self.api.preview_import(**self.inputs)
+        self.assertFalse(blocked["canCommit"], blocked)
+        self.assertIsNone(blocked["previewToken"])
+        accepted = {**self.inputs, "accept_manual_summary_projection": True}
+        checked = self.api.preview_import(**accepted)
+        self.assertTrue(checked.get("canCommit"), checked)
+        confirmation = {"preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        self.assertEqual(self.api.commit_import(**self.inputs, **confirmation), {"code": "preview_changed"})
+        self.assertFalse(frappe.db.exists("Task", {"project": self.project.name}))
+
+        result = self.api.commit_import(**accepted, **confirmation)
+        self.assertEqual(result.get("projectionMode"), "schedule_reference", result)
+        parent = frappe.get_doc("Task", result["taskIds"]["9"])
+        self.assertEqual(str(parent.exp_end_date), "2027-03-11")
+        self.assertEqual(frappe.db.get_value("Task", result["taskIds"]["11"], "parent_task"), parent.name)
+        revision = self.api.revision_schedule(self.project.name, result["scheduleRevisionId"])
+        self.assertTrue(revision["manualSummaryProjection"])
+        self.assertEqual(revision["stored"]["model"]["tasks"][0]["schedule"]["finish"], source_finish)
+        self.assertEqual(revision["recalculated"]["model"]["dependencies"][0]["lagMinutes"], 120)
+        self.assertEqual(revision["recalculated"]["model"]["exceptions"][0]["shifts"],
+                         [{"startMinute": 480, "finishMinute": 900}])
+        self.assertEqual(self.api.commit_import(**accepted, **confirmation), result)
+
     def test_actual_dates_remain_in_revision_without_posting_native_progress(self):
         actual_dates = {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"}
         progress = {"workMinutes": 480, "actualWorkMinutes": 480, "percentComplete": 100,

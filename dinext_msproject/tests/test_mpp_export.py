@@ -76,6 +76,65 @@ class TestScheduleManifest(unittest.TestCase):
                          {"start": "2027-03-09T09:17:00", "finish": "2027-03-10T10:43:00"})
         self.assertNotIn("actualDates", model["tasks"][2]["progress"])
 
+    def test_manifests_use_the_source_manual_summary_finish_after_confirmed_projection(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest
+
+        snapshot = self.snapshot()
+        section = snapshot["model"]["tasks"][0]
+        section["manual"] = True
+        section["schedule"]["start"] = "2027-03-09T09:30:00"
+        section["schedule"]["finish"] = "2027-03-10T16:00:00"
+        for create_manifest in (schedule_manifest, contractor_schedule_manifest):
+            revision = str(uuid4())
+            with self.subTest(create_manifest=create_manifest):
+                with self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                    create_manifest(revision, snapshot)
+                manifest = json.loads(create_manifest(revision, snapshot, accept_manual_summary_projection=True))
+                self.assertEqual(manifest["snapshot"]["model"]["tasks"][0]["schedule"]["start"], section["schedule"]["start"])
+                self.assertEqual(manifest["snapshot"]["model"]["tasks"][0]["schedule"]["finish"], section["schedule"]["finish"])
+                self.assertEqual(manifest["snapshot"]["model"]["dependencies"][0]["lagMinutes"], 120)
+
+    def test_manual_summary_confirmation_does_not_clear_unrelated_minute_boundary(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest
+
+        snapshot = self.snapshot()
+        tasks = snapshot["model"]["tasks"]
+        tasks[0]["manual"] = True
+        tasks[0]["schedule"]["finish"] = "2027-03-10T16:00:00"
+        other_summary = deepcopy(tasks[0])
+        other_summary.update(uniqueId=19, wbs="3")
+        other_summary["schedule"]["start"] = "2027-03-09T09:30:00"
+        other_child = deepcopy(tasks[1])
+        other_child.update(uniqueId=20, wbs="3.1")
+        tasks.extend((other_summary, other_child))
+        snapshot["positions"].extend((
+            {"taskUniqueId": 19, "parentUniqueId": None, "rowId": 4},
+            {"taskUniqueId": 20, "parentUniqueId": 19, "rowId": 5},
+        ))
+
+        for create_manifest in (schedule_manifest, contractor_schedule_manifest):
+            with self.subTest(create_manifest=create_manifest), self.assertRaisesRegex(
+                ExchangeError, "unsupported_export_schedule",
+            ):
+                create_manifest(str(uuid4()), snapshot, accept_manual_summary_projection=True)
+
+    def test_manual_summary_confirmation_does_not_clear_earlier_calendar_start(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest
+
+        snapshot = self.snapshot()
+        section = snapshot["model"]["tasks"][0]
+        section["manual"] = True
+        section["schedule"].update(start="2027-03-11T09:00:00", finish="2027-03-11T16:00:00")
+        extending_child = snapshot["model"]["tasks"][2]
+        extending_child["schedule"]["finish"] = "2027-03-12T16:00:00"
+        snapshot["projectFinish"] = extending_child["schedule"]["finish"]
+
+        for create_manifest in (schedule_manifest, contractor_schedule_manifest):
+            with self.subTest(create_manifest=create_manifest), self.assertRaisesRegex(
+                ExchangeError, "unsupported_export_schedule",
+            ):
+                create_manifest(str(uuid4()), snapshot, accept_manual_summary_projection=True)
+
     def test_internal_manifest_rejects_actual_dates_outside_minute_precision(self):
         from dinext_msproject.mpp_export import schedule_manifest
 

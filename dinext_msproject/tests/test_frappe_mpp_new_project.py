@@ -102,6 +102,31 @@ class TestFrappeMppNewProjectImport(FrappeTestCase):
             frappe.set_user("Administrator")
         self.assertFalse(any(self.counts(self.name).values()))
 
+    def test_new_project_import_uses_the_confirmed_manual_summary_date(self):
+        source_finish = "2027-03-10T16:00:00"
+        for phase in ("onOpen", "recalculated"):
+            summary = self.inputs["extraction"][phase]["model"]["tasks"][0]
+            summary["manual"] = True
+            summary["schedule"]["finish"] = source_finish
+
+        blocked = self.api.preview_new_project_import(**self.inputs)
+        self.assertFalse(blocked["canCommit"], blocked)
+        self.assertIsNone(blocked["previewToken"])
+        accepted = {**self.inputs, "accept_manual_summary_projection": True}
+        checked = self.api.preview_new_project_import(**accepted)
+        self.assertTrue(checked.get("canCommit"), checked)
+        confirmation = {"preview_token": checked["previewToken"], "request_id": str(uuid4())}
+        self.assertEqual(self.api.commit_new_project_import(**self.inputs, **confirmation), {"code": "preview_changed"})
+        self.assertFalse(any(self.counts(self.name).values()))
+
+        result = self.api.commit_new_project_import(**accepted, **confirmation)
+        self.assertEqual(result.get("status"), "draft", result)
+        self.assertEqual(self.api.commit_new_project_import(**accepted, **confirmation), result)
+        parent = frappe.get_doc("Task", result["taskIds"]["9"])
+        self.assertEqual(str(parent.exp_end_date), "2027-03-11")
+        revision = self.api.revision_schedule(result["projectId"], result["scheduleRevisionId"])
+        self.assertEqual(revision["stored"]["model"]["tasks"][0]["schedule"]["finish"], source_finish)
+
     def test_project_type_select_does_not_bypass_native_project_restrictions(self):
         roles = ("Dinext_Project_Manager", "Projects User")
         allowed_type = self.inputs["project_intent"].get("projectType")

@@ -286,6 +286,82 @@ class TestMppSchedule(TestCase):
         self.assertEqual(tasks[9]["finish"], "2027-03-10")
         self.assertEqual(tasks[11]["finish"], "2027-03-11")
 
+    def test_confirmed_manual_summary_keeps_source_finish_and_projects_child_boundary(self):
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            summary = plan[phase]["model"]["tasks"][0]
+            summary["manual"] = True
+            summary["schedule"]["finish"] = "2027-03-10T16:00:00"
+
+        report, tasks = self.review(plan, accept_manual_summary_projection=True)
+        self.assertFalse(any(issue["severity"] == "block" for issue in report["issues"]), report)
+        adjustment = next(item for item in report["issues"] if item["code"] == "manual_summary_finish_projected")
+        self.assertEqual(adjustment["object"], {"type": "task", "id": 9})
+        self.assertEqual(adjustment["source"], "2027-03-10T16:00:00")
+        self.assertEqual(adjustment["expected"], "2027-03-11")
+        self.assertEqual(tasks[9]["finish"], "2027-03-11")
+        self.assertEqual(tasks[11]["finish"], "2027-03-11")
+        self.assertEqual(tasks[11]["parentUid"], 9)
+
+        task_ids = {"9": "Group", "10": "A", "11": "B"}
+        revision = mpp_import.revision_snapshot(plan, effective_profile(), {}, task_ids,
+                                                accept_manual_summary_projection=True)
+        self.assertTrue(revision["manualSummaryProjection"])
+        self.assertEqual(revision["stored"], plan["onOpen"])
+        self.assertEqual(revision["recalculated"], plan["recalculated"])
+        self.assertEqual(revision["stored"]["model"]["tasks"][0]["schedule"]["finish"], "2027-03-10T16:00:00")
+
+    def test_manual_summary_confirmation_does_not_extend_automatic_summary(self):
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["tasks"][0]["schedule"]["finish"] = "2027-03-10T16:00:00"
+        report, tasks = self.review(plan, accept_manual_summary_projection=True)
+        self.assertIn(("task_outside_native_parent_dates", "block"),
+                      {(issue["code"], issue["severity"]) for issue in report["issues"]})
+        self.assertEqual(tasks[9]["finish"], "2027-03-10")
+
+    def test_manual_summary_reports_latest_minute_when_children_finish_on_the_same_day(self):
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            summary, first, _ = plan[phase]["model"]["tasks"]
+            summary["manual"] = True
+            summary["schedule"]["finish"] = "2027-03-10T16:00:00"
+            first["schedule"]["finish"] = "2027-03-11T18:00:00"
+
+        report, _ = self.review(plan, accept_manual_summary_projection=True)
+        adjustment = next(item for item in report["issues"] if item["code"] == "manual_summary_finish_projected")
+        self.assertEqual(adjustment["expected"], "2027-03-11")
+        self.assertEqual(adjustment["minutesDelta"], 1560)
+
+    def test_projected_finish_reaches_nested_manual_ancestors_and_stops_at_automatic_ones(self):
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            snapshot = plan[phase]
+            tasks = snapshot["model"]["tasks"]
+            tasks[0]["manual"] = True
+            tasks[0]["schedule"]["finish"] = "2027-03-10T16:00:00"
+            for task in tasks:
+                task["outlineLevel"] += 1
+            ancestor = deepcopy(tasks[0])
+            ancestor.update(uniqueId=8, outlineLevel=1, wbs="1")
+            ancestor["schedule"]["finish"] = "2027-03-10T17:00:00"
+            tasks.insert(0, ancestor)
+            for position in snapshot["positions"]:
+                position["rowId"] += 1
+                if position["taskUniqueId"] == 9:
+                    position["parentUniqueId"] = 8
+            snapshot["positions"].insert(0, {"taskUniqueId": 8, "rowId": 1, "parentUniqueId": None})
+
+        accepted, tasks = self.review(plan, accept_manual_summary_projection=True)
+        self.assertFalse(any(issue["severity"] == "block" for issue in accepted["issues"]), accepted)
+        self.assertEqual((tasks[8]["finish"], tasks[9]["finish"]), ("2027-03-11", "2027-03-11"))
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["tasks"][0]["manual"] = False
+        rejected, tasks = self.review(plan, accept_manual_summary_projection=True)
+        conflict = next(issue for issue in rejected["issues"] if issue["severity"] == "block")
+        self.assertEqual(conflict["parentTask"]["id"], 8)
+        self.assertEqual(tasks[8]["finish"], "2027-03-10")
+
     def test_native_manual_text_diagnostic_blocks_a_task_with_fallback_dates(self):
         plan = scheduled_plan()
         for phase in ("onOpen", "recalculated"):
