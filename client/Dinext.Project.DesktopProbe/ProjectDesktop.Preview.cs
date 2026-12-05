@@ -123,6 +123,10 @@ internal sealed partial class ProjectDesktop
 
     private static void InspectTaskFeatures(object task, int uid, List<MppPreviewIssue> issues)
     {
+        if (Get(task, "Manual") is true)
+            issues.AddRange(MppPreview.CheckManualScheduleText(ReadDraftTaskFields(task),
+                GetNullable(task, "IsStartValid") as bool?, GetNullable(task, "IsFinishValid") as bool?,
+                GetNullable(task, "IsDurationValid") as bool?));
         if (Get(task, "ExternalTask") is true)
             issues.Add(new("external_task", TaskUniqueId: uid));
         if (Get(task, "Recurring") is true)

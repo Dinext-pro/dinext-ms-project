@@ -393,6 +393,8 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
             issues.append(_issue(code, "task", uid, field="baseline", source=item,
                                  expected={"retainedIn": "sourceMpp"},
                                  severity="warning" if accept_additional_baseline_loss else "block"))
+        elif code == "unsupported_manual_schedule_text" and uid in tasks and item.get("field") in ("start", "finish", "durationMinutes"):
+            issues.append(_issue(code, "task", uid, field=item["field"]))
         else:
             issues.append(_issue(code, "source", uid, source=item))
     if any(item.get("requiresReview") is not False for item in _rows(extracted["scheduleDifferences"])):

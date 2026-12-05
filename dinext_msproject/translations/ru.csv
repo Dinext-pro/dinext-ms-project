@@ -214,4 +214,6 @@ Work complete (%),"Готовность по трудозатратам, %"
 Not captured,Нет в отчёте
 Project recalculation changed the saved actual dates.,При пересчёте в Project сохранённые фактические даты изменились.
 Project recalculation changed the saved progress.,При пересчёте в Project сохранённый ход работ изменился.
+Microsoft Project could not validate the text in this manually scheduled field.,Microsoft Project не смог проверить текст в этом поле задачи с ручным планированием.
+Duration (minutes),Длительность (минуты)
 Actual dates,Фактические даты

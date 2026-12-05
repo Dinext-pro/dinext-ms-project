@@ -286,6 +286,17 @@ class TestMppSchedule(TestCase):
         self.assertEqual(tasks[9]["finish"], "2027-03-10")
         self.assertEqual(tasks[11]["finish"], "2027-03-11")
 
+    def test_native_manual_text_diagnostic_blocks_a_task_with_fallback_dates(self):
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["tasks"][1]["manual"] = True
+        plan["issues"] = [{"code": "unsupported_manual_schedule_text", "taskUniqueId": 10, "field": "start"}]
+        report, _ = self.review(plan)
+        issue = next(item for item in report["issues"] if item["code"] == "unsupported_manual_schedule_text")
+        self.assertEqual(issue["severity"], "block")
+        self.assertEqual(issue["object"], {"type": "task", "id": 10})
+        self.assertEqual(issue["field"], "start")
+
     def test_additional_baseline_is_classified_as_requiring_confirmation(self):
         report, _ = self.review(plan_with_additional_baseline())
         issue = next(item for item in report["issues"] if item["code"] == "additional_baseline")

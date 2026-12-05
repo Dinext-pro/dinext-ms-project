@@ -7,6 +7,24 @@ namespace Dinext.Project.Tests;
 public sealed class MppPreviewTests
 {
     [Fact]
+    public void ManualTextWithInvalidNativeFlagsIsReportedByFieldAndTask()
+    {
+        var fields = new DraftTaskFields(22, "Pending start", "Pending finish", "Pending effort");
+        var issues = MppPreview.CheckManualScheduleText(fields, startValid: false, finishValid: false, durationValid: false);
+        Assert.Equal(new[] { "start", "finish", "durationMinutes" }, issues.Select(issue => issue.Field));
+        Assert.All(issues, issue => Assert.Equal(new("unsupported_manual_schedule_text", TaskUniqueId: 22, Field: issue.Field), issue));
+    }
+
+    [Fact]
+    public void ManualTextVerificationAllowsEmptyAndNativeValidFieldDisplays()
+    {
+        var fields = new DraftTaskFields(22, "", "09.03.2027 15:00", null);
+        Assert.Empty(MppPreview.CheckManualScheduleText(fields, startValid: false, finishValid: true, durationValid: null));
+        Assert.Equal("finish", Assert.Single(
+            MppPreview.CheckManualScheduleText(fields, startValid: false, finishValid: null, durationValid: null)).Field);
+    }
+
+    [Fact]
     public void OneMinuteChangeIsReportedByTaskUidWithDuplicateNames()
     {
         var saved = Model();

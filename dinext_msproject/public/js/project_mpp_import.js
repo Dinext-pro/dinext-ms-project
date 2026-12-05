@@ -139,6 +139,7 @@
       unsupported_mpp_format: __("This MPP format is unsupported."),
       desktop_open_failed: __("Microsoft Project could not open the MPP."),
       desktop_extraction_failed: __("Microsoft Project did not produce a complete diagnostic report."),
+      unsupported_manual_schedule_text: __("Microsoft Project could not validate the text in this manually scheduled field."),
       corrupt_mpp: __("Microsoft Project could not read the damaged MPP."),
       password_protected: __("The source MPP is password protected."),
     };
@@ -147,7 +148,8 @@
       source: __("Source file"), project: __("Project"), task: __("Task"), calendar: __("Calendar"),
       dependency: __("Dependency"), resource: __("Resource"), assignment: __("Assignment"),
     };
-    const progressFields = {
+    const fieldLabels = {
+      start: __("Start"), finish: __("Finish"), durationMinutes: __("Duration (minutes)"),
       "progress.actualDates": __("Actual dates"), "progress.actualDates.start": __("Actual start"),
       "progress.actualDates.finish": __("Actual finish"), "progress.workMinutes": __("Work (minutes)"),
       "progress.actualWorkMinutes": __("Actual work (minutes)"), "progress.percentComplete": __("Duration complete (%)"),
@@ -163,7 +165,7 @@
       }
       const objectLabel = object.filter(value => value != null).join(" · ");
       const reason = Object.hasOwn(reasons, issue.code) ? reasons[issue.code] : __("Diagnostic {0}", [issue.code]);
-      const field = Object.hasOwn(progressFields, issue.field) ? progressFields[issue.field] : issue.field;
+      const field = Object.hasOwn(fieldLabels, issue.field) ? fieldLabels[issue.field] : issue.field;
       const valueDelta = typeof issue.source === "number" && typeof issue.expected === "number"
         && ["durationMinutes", "totalSlackMinutes", "freeSlackMinutes"].includes(issue.field)
         ? issue.expected - issue.source : null;

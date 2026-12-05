@@ -5,7 +5,8 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed record MppPreviewIssue(string Code, int? TaskUniqueId = null, int? ResourceUniqueId = null,
     int? AssignmentUniqueId = null, string? Calendar = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MppCalendarExceptionEvidence? CalendarException = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MppCalendarExceptionEvidence? CalendarException = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Field = null);
 internal sealed record MppCalendarExceptionEvidence(int Index, int Type, int Occurrences, bool IsSingleDay,
     int WorkingShiftCount, int IncompleteShiftCount, int? Period = null, int? CalendarDayCount = null);
 internal sealed record MppScheduleDifference(int TaskUniqueId, string Field, JsonElement Saved, JsonElement Recalculated,
@@ -31,6 +32,17 @@ internal static class MppPreview
         if (string.IsNullOrEmpty(raw) || (raw is "None" or "Нет" && !baseCalendarNames.Contains(raw)))
             return null;
         return raw;
+    }
+
+    public static IEnumerable<MppPreviewIssue> CheckManualScheduleText(DraftTaskFields fields, bool? startValid,
+        bool? finishValid, bool? durationValid)
+    {
+        // Project exposes fallback dates even when it has not validated the displayed manual text.
+        var values = new[] { (Field: "start", Text: fields.StartText, Valid: startValid),
+            (Field: "finish", Text: fields.FinishText, Valid: finishValid),
+            (Field: "durationMinutes", Text: fields.DurationText, Valid: durationValid) };
+        return values.Where(value => value.Valid is not true && !string.IsNullOrWhiteSpace(value.Text))
+            .Select(value => new MppPreviewIssue("unsupported_manual_schedule_text", TaskUniqueId: fields.UniqueId, Field: value.Field));
     }
 
     public static MppPreviewIssue? CheckCalendarException(DesktopCalendarException exception, int index)
