@@ -1,6 +1,6 @@
 describe('Protected MPP export from a Project form', () => {
   const api = name => '/api/method/dinext_msproject.api.mpp_export.' + name;
-  const dialog = () => cy.get('.modal:visible').filter(':has([data-fieldname="requests"])');
+  const dialog = () => cy.contains('.modal:visible .modal-title', /^Export MPP$/).closest('.modal');
   const revision = {
     id: '6fd80a85-5062-4257-a625-5b77af20fcff',
     sourceRevision: 'saved-schedule-fingerprint',
