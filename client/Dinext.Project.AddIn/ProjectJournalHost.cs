@@ -28,6 +28,8 @@ namespace Dinext.Project.AddIn
         private ManagedTitleDocumentSession session;
 
         public bool CanEdit => session != null;
+        public bool CanEditTaskTypes => CanEdit && document.TaskTypes != null &&
+            (workflow.Policy.EditableTaskTypeIds?.Count ?? 0) > 0;
         public bool Offline { get; private set; }
         public string OfflineFailure { get; private set; }
         public RecoveryResult? Recovery => session?.Recovery;
@@ -191,23 +193,35 @@ namespace Dinext.Project.AddIn
             RequireSession().SetTaskType(taskId, typeId, title);
         }
 
-        public int RenameMany(string text)
+        public int EditTasks(string text)
         {
             var current = RequireSession();
             if (string.IsNullOrWhiteSpace(text))
-                throw new FormatException("Вставьте UID задачи и новое название.");
+                throw new FormatException("Вставьте UID задачи и значения для правки.");
             var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n').Split('\n');
-            var titles = new List<KeyValuePair<string, string>>();
+            var tasks = new List<ManagedTaskEdit>();
+            var typeIds = workflow.TaskTypeOptions.ToDictionary(entry => entry.Code, entry => entry.Id, StringComparer.Ordinal);
             for (var index = 0; index < lines.Length; index++)
             {
+                var row = index + 1;
                 var fields = lines[index].Split('\t');
-                if (fields.Length != 2 || !int.TryParse(fields[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
-                    throw new FormatException($"Строка {index + 1}. Укажите UID задачи и новое название в двух столбцах.");
+                if ((fields.Length != 2 && fields.Length != 3) ||
+                    !int.TryParse(fields[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
+                    throw new FormatException($"Строка {row}. Укажите UID и название. Для изменения типа добавьте третий столбец.");
                 if (!connection.TaskIds.TryGetValue(uid, out var taskId))
-                    throw new FormatException($"Строка {index + 1}. UID {uid} отсутствует в привязке.");
-                titles.Add(new KeyValuePair<string, string>(taskId, fields[1]));
+                    throw new FormatException($"Строка {row}. UID {uid} отсутствует в привязке.");
+                if (fields.Length == 2)
+                {
+                    tasks.Add(new ManagedTaskEdit(taskId, fields[1]));
+                    continue;
+                }
+
+                string typeId = null;
+                if (fields[2].Length != 0 && !typeIds.TryGetValue(fields[2], out typeId))
+                    throw new FormatException($"Строка {row}. Выберите тип задачи из справочника Dinext.");
+                tasks.Add(new ManagedTaskEdit(taskId, typeId, fields[1].Length == 0 ? null : fields[1]));
             }
-            return current.RenameMany(titles);
+            return current.EditTasks(tasks);
         }
 
         public bool CancelCommand(string action, int? uid, object value) =>

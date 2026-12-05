@@ -20,7 +20,7 @@ param(
     [switch] $BaselineRibbon,
     [switch] $LookupBoundary,
     [switch] $TaskTypeContext,
-    [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch')][string] $TaskTypeEdit
+    [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -143,7 +143,8 @@ if (!$resume) {
         if (!$typeFixture.Working -or [string]::IsNullOrWhiteSpace($typeFixture.TaskTypeCode)) {
             throw 'A working synthetic fixture with a published task type code is required.'
         }
-        @('prepare-type', $draft, [string]$typeFixture.TaskTypeCode)
+        $prepareMode = if ($TaskTypeEdit -eq 'Range') { 'prepare-type-range' } else { 'prepare-type' }
+        @($prepareMode, $draft, [string]$typeFixture.TaskTypeCode)
     } elseif ($TitleRange -in 'Apply', 'History' -or $ExternalFileDrift) { @('prepare-range', $draft) }
     else { @('prepare', $draft) }
     & $driver @prepareArguments
@@ -259,6 +260,12 @@ try {
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $offlineExit = Invoke-NativeProbe 'working-type-context-offline' $draft
         if ($offlineExit -ne 0) { throw 'The offline Project edit using the pinned task type failed.' }
+    } elseif ($TaskTypeEdit -eq 'Range') {
+        $managedExit = Invoke-NativeProbe 'working-online' $draft
+        if ($managedExit -ne 0) { throw 'The typed Project range fixture could not be initialized.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-type-range' $draft
+        if ($offlineExit -ne 0) { throw 'The typed Project range did not pass the native checks.' }
     } elseif ($TaskTypeEdit) {
         $onlineMode = if ($resumeTypeActivation) { 'working-type-activate' } else { 'working-online' }
         $managedExit = Invoke-NativeProbe $onlineMode $draft

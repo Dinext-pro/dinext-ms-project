@@ -105,7 +105,7 @@ namespace Dinext.Project.AddIn
         public void SetTaskType(int uniqueId, string typeId, string title) =>
             RequireHost().SetTaskType(uniqueId, string.IsNullOrEmpty(typeId) ? null : typeId, title);
 
-        public int RenameMany(string text) => RequireHost().RenameMany(text);
+        public int RenameMany(string text) => RequireHost().EditTasks(text);
 
         public string Save() => RequireHost().Save().Id.ToString("D");
 

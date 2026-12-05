@@ -6,11 +6,11 @@ namespace Dinext.Project.AddIn
 {
     internal sealed class ProjectJournalTitleRangeWindow : Form
     {
-        public int ChangedTitles { get; private set; }
+        public int ChangedTasks { get; private set; }
 
         public ProjectJournalTitleRangeWindow(ProjectJournalHost host)
         {
-            Text = "Вставить названия задач";
+            Text = "Вставить правки задач";
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(570, 286);
             MinimumSize = new Size(520, 300);
@@ -22,7 +22,10 @@ namespace Dinext.Project.AddIn
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(layout);
-            layout.Controls.Add(new Label { AutoSize = true, Text = "Вставьте два столбца. В первом UID задачи, во втором новое название." });
+            var guidance = "Вставьте UID и название в двух столбцах.";
+            if (host.CanEditTaskTypes)
+                guidance += " В третьем укажите код типа. Пустой третий столбец очищает тип. Пустое название в строке с типом сохраняет название.";
+            layout.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(480, 0), Text = guidance });
             var input = new TextBox { Dock = DockStyle.Fill, Multiline = true, WordWrap = false,
                 ScrollBars = ScrollBars.Both, AcceptsReturn = true, AcceptsTab = true };
             layout.Controls.Add(input);
@@ -38,7 +41,7 @@ namespace Dinext.Project.AddIn
             {
                 try
                 {
-                    ChangedTitles = host.RenameMany(input.Text);
+                    ChangedTasks = host.EditTasks(input.Text);
                     DialogResult = DialogResult.OK;
                 }
                 catch (Exception error)

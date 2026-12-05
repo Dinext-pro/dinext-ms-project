@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -20,10 +21,36 @@ public interface IManagedTaskTypeDocument : IManagedTitleDocument
     void SetTaskType(string taskId, string? typeId);
 }
 
-internal sealed class ManagedTitleProposal
+public sealed class ManagedTaskEdit
 {
-    public ManagedTitleProposal(string taskId, string originalTitle, string proposedTitle, string beforeFingerprint,
-        string afterFingerprint, int? row = null, IReadOnlyDictionary<string, string?>? nativeTaskTypes = null)
+    public string TaskId { get; }
+    public string? Title { get; }
+    public bool IncludesTitle { get; }
+    public string? TypeId { get; }
+    public bool IncludesType { get; }
+
+    public ManagedTaskEdit(string taskId, string title)
+    {
+        TaskId = taskId;
+        Title = title;
+        IncludesTitle = true;
+    }
+
+    public ManagedTaskEdit(string taskId, string? typeId, string? title)
+    {
+        TaskId = taskId;
+        Title = title;
+        IncludesTitle = title is not null;
+        TypeId = typeId;
+        IncludesType = true;
+    }
+}
+
+internal sealed class ManagedTaskProposal
+{
+    public ManagedTaskProposal(string taskId, string originalTitle, string proposedTitle, string beforeFingerprint,
+        string afterFingerprint, int? row = null, IReadOnlyDictionary<string, string?>? nativeTaskTypes = null,
+        bool includesType = false, string? originalType = null, string? proposedType = null)
     {
         TaskId = taskId;
         OriginalTitle = originalTitle;
@@ -32,6 +59,9 @@ internal sealed class ManagedTitleProposal
         AfterFingerprint = afterFingerprint;
         Row = row;
         NativeTaskTypes = nativeTaskTypes;
+        IncludesType = includesType;
+        OriginalType = originalType;
+        ProposedType = proposedType;
     }
 
     public string TaskId { get; }
@@ -41,6 +71,11 @@ internal sealed class ManagedTitleProposal
     public string AfterFingerprint { get; }
     public int? Row { get; }
     public IReadOnlyDictionary<string, string?>? NativeTaskTypes { get; }
+    public bool IncludesType { get; }
+    public bool ChangesType => IncludesType && OriginalType != ProposedType;
+    public bool ChangesTitle => OriginalTitle != ProposedTitle;
+    public string? OriginalType { get; }
+    public string? ProposedType { get; }
 }
 
 public sealed class ManagedTitleDocumentState
@@ -144,33 +179,20 @@ public sealed class ManagedTitleDocumentSession
         var before = _document.Capture();
         var originalTitle = before.TitleOf(taskId);
         var expected = before.WithTitle(taskId, title);
-        ApplyTitles(new[] { new ManagedTitleProposal(taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint,
+        ApplyProposals(new[] { new ManagedTaskProposal(taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint,
             nativeTaskTypes: before.TaskTypes) });
     }
 
     public void SetTaskType(string taskId, string? typeId, string? title = null)
     {
         EnsureActive();
-        if (_document is not IManagedTaskTypeDocument typedDocument)
-            throw new JournalException("task_type_context_unavailable");
-
         var before = _document.Capture();
         var originalType = before.TaskTypeOf(taskId);
         var originalTitle = before.TitleOf(taskId);
         var proposedTitle = title ?? originalTitle;
         var after = before.WithTaskType(taskId, typeId).WithTitle(taskId, proposedTitle);
-        var operationId = _workflow.PrepareTaskType(_sessionId, taskId, originalType, typeId, originalTitle,
-            proposedTitle, before.Fingerprint, after.Fingerprint);
-        _requiresRecovery = true;
-        _workflow.VerifyApplyAuthority();
-        typedDocument.SetTaskType(taskId, typeId);
-        if (originalTitle != proposedTitle)
-        {
-            _workflow.VerifyApplyAuthority();
-            _document.Rename(taskId, proposedTitle);
-        }
-        _workflow.MarkApplied(_sessionId, operationId, _document.Capture().Fingerprint);
-        _requiresRecovery = false;
+        ApplyProposals(new[] { new ManagedTaskProposal(taskId, originalTitle, proposedTitle, before.Fingerprint, after.Fingerprint,
+            includesType: true, originalType: originalType, proposedType: typeId) });
     }
 
     /// <summary>Validates and records the entire ordered set before changing any title in Project.</summary>
@@ -181,45 +203,75 @@ public sealed class ManagedTitleDocumentSession
             throw new ArgumentNullException(nameof(titles));
         if (titles.Count > ManagedTitleWorkflow.MaximumBatchSize)
             throw new JournalException("batch_too_large");
-        if (titles.Count == 0)
+        return EditTasks(titles.Select(item => new ManagedTaskEdit(item.Key, item.Value)).ToArray());
+    }
+
+    /// <summary>Validates and stages the whole ordered range of task edits before changing Project.</summary>
+    public int EditTasks(IReadOnlyList<ManagedTaskEdit> edits)
+    {
+        EnsureActive();
+        if (edits is null)
+            throw new ArgumentNullException(nameof(edits));
+        if (edits.Count > ManagedTitleWorkflow.MaximumBatchSize)
+            throw new JournalException("batch_too_large");
+        if (edits.Count == 0)
             return 0;
 
         var state = _document.Capture();
-        var proposals = new List<ManagedTitleProposal>();
+        var proposals = new List<ManagedTaskProposal>();
         var taskIds = new HashSet<string>(StringComparer.Ordinal);
-        for (var index = 0; index < titles.Count; index++)
+        for (var index = 0; index < edits.Count; index++)
         {
             var row = index + 1;
-            var (taskId, title) = (titles[index].Key, titles[index].Value);
+            var edit = edits[index] ?? throw new JournalException("invalid_task_edit", row);
+            var taskId = edit.TaskId;
             if (!taskIds.Add(taskId))
                 throw new JournalException("duplicate_title_task", row);
             if (string.IsNullOrEmpty(taskId) || !state.Titles.TryGetValue(taskId, out var originalTitle))
                 throw new JournalException("offline_edit_forbidden", row);
-            if (originalTitle == title)
+
+            string? originalType = null;
+            if (edit.IncludesType && (state.TaskTypes is null || !state.TaskTypes.TryGetValue(taskId, out originalType)))
+                throw new JournalException("task_type_context_unavailable", row);
+            var title = edit.IncludesTitle ? edit.Title! : originalTitle;
+            if (originalTitle == title && !edit.IncludesType)
                 continue;
 
             var expected = state.WithTitle(taskId, title);
-            proposals.Add(new ManagedTitleProposal(taskId, originalTitle, title, state.Fingerprint, expected.Fingerprint,
-                row, state.TaskTypes));
+            if (edit.IncludesType && originalType != edit.TypeId)
+                expected = expected.WithTaskType(taskId, edit.TypeId);
+            proposals.Add(new ManagedTaskProposal(taskId, originalTitle, title, state.Fingerprint, expected.Fingerprint,
+                row, state.TaskTypes, edit.IncludesType, originalType, edit.TypeId));
             state = expected;
         }
-        if (proposals.Count != 0)
-            ApplyTitles(proposals);
-        return proposals.Count;
+        return proposals.Count == 0 ? 0 : ApplyProposals(proposals);
     }
 
-    private void ApplyTitles(IReadOnlyList<ManagedTitleProposal> proposals)
+    private int ApplyProposals(IReadOnlyList<ManagedTaskProposal> proposals)
     {
-        var operationIds = _workflow.PrepareTitles(_sessionId, proposals);
+        var typedDocument = _document as IManagedTaskTypeDocument;
+        var writes = proposals.Where(proposal => proposal.ChangesTitle || proposal.ChangesType).ToArray();
+        if (typedDocument is null && writes.Any(proposal => proposal.ChangesType))
+            throw new JournalException("task_type_context_unavailable");
+        var operationIds = _workflow.PrepareTaskEdits(_sessionId, proposals);
         _requiresRecovery = true;
-        for (var index = 0; index < proposals.Count; index++)
+        for (var index = 0; index < writes.Length; index++)
         {
-            var proposal = proposals[index];
-            _workflow.VerifyApplyAuthority();
-            _document.Rename(proposal.TaskId, proposal.ProposedTitle);
+            var proposal = writes[index];
+            if (proposal.ChangesType)
+            {
+                _workflow.VerifyApplyAuthority();
+                typedDocument!.SetTaskType(proposal.TaskId, proposal.ProposedType);
+            }
+            if (proposal.ChangesTitle)
+            {
+                _workflow.VerifyApplyAuthority();
+                _document.Rename(proposal.TaskId, proposal.ProposedTitle);
+            }
             _workflow.MarkApplied(_sessionId, operationIds[index], _document.Capture().Fingerprint);
         }
         _requiresRecovery = false;
+        return writes.Length;
     }
 
     public PlanCheckpoint Save()

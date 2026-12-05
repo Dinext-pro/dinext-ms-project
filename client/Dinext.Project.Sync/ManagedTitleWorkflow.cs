@@ -112,67 +112,54 @@ public sealed partial class ManagedTitleWorkflow
     /// <summary>Persists the authorized intent before the caller allows a native mutation.</summary>
     public Guid Prepare(Guid sessionId, string taskId, string originalTitle, string proposedTitle,
         string beforeFingerprint, string expectedAfterFingerprint) =>
-        PrepareTitles(sessionId, new[] { new ManagedTitleProposal(taskId, originalTitle, proposedTitle,
+        PrepareTaskEdits(sessionId, new[] { new ManagedTaskProposal(taskId, originalTitle, proposedTitle,
             beforeFingerprint, expectedAfterFingerprint) }).Single();
 
-    internal Guid[] PrepareTitles(Guid sessionId, IReadOnlyList<ManagedTitleProposal> proposals)
+    internal Guid[] PrepareTaskEdits(Guid sessionId, IReadOnlyList<ManagedTaskProposal> proposals)
     {
         ScopedJournal.EnsureFresh(Policy, _clock.UtcNow);
         return _journal.PrepareManagedTitles(sessionId, _clock, Policy, _snapshotGeneration, _snapshotServerTime,
-            edits => proposals.Select(proposal => ValidateTitle(proposal, edits)).ToArray());
+            edits => proposals.Select(proposal => ValidateTaskProposal(proposal, edits))
+                .Where(proposal => proposal.HasValue).Select(proposal => proposal.GetValueOrDefault()).ToArray());
     }
 
-    private (LocalChange Change, string Before, string After) ValidateTitle(ManagedTitleProposal proposal,
+    private (LocalChange Change, string Before, string After)? ValidateTaskProposal(ManagedTaskProposal proposal,
         IReadOnlyList<JournalEdit> edits)
     {
         try
         {
-            var task = EditableTask(proposal.TaskId);
-            var typeId = ReadTypeForTitleRules(task, edits, proposal.NativeTaskTypes);
+            var task = EditableTask(proposal.TaskId, proposal.IncludesType ? TypeField : TitleField);
+            if (proposal.IncludesType)
+            {
+                CheckTypeId(proposal.ProposedType);
+                if (ReadCurrentLocalType(task, edits) != proposal.OriginalType)
+                    throw new JournalException("task_type_baseline_mismatch");
+                if (!proposal.ChangesType && !proposal.Row.HasValue)
+                    throw new JournalException("task_type_unchanged");
+                if (!proposal.ChangesType && !proposal.ChangesTitle)
+                    return null;
+                if (proposal.ChangesTitle)
+                    EditableTask(task.TaskId);
+            }
+            var typeId = proposal.IncludesType ? proposal.ProposedType : ReadTypeForTitleRules(task, edits, proposal.NativeTaskTypes);
             CheckRules(task.TaskId, proposal.ProposedTitle, typeId);
             if (proposal.OriginalTitle != ReadCurrentLocalTitle(task, edits))
                 throw new JournalException("title_baseline_mismatch");
-            if (proposal.OriginalTitle == proposal.ProposedTitle)
+            var fields = new List<FieldChange>();
+            if (proposal.ChangesTitle)
+                fields.Add(ChangeField(TitleField, proposal.OriginalTitle, proposal.ProposedTitle));
+            if (proposal.ChangesType)
+                fields.Add(ChangeField(TypeField, proposal.OriginalType, proposal.ProposedType));
+            if (fields.Count == 0)
                 throw new JournalException("title_unchanged");
 
-            return (CreateTitleChange(task, proposal.OriginalTitle, proposal.ProposedTitle),
-                proposal.BeforeFingerprint, proposal.AfterFingerprint);
+            var change = new LocalChange(Guid.NewGuid(), "Task", task.TaskId, task.Version, fields);
+            return (change, proposal.BeforeFingerprint, proposal.AfterFingerprint);
         }
         catch (JournalException error) when (proposal.Row.HasValue)
         {
             throw new JournalException(error.Code, proposal.Row);
         }
-    }
-
-    private static LocalChange CreateTitleChange(TaskValue task, string originalTitle, string proposedTitle) =>
-        new(Guid.NewGuid(), "Task", task.TaskId, task.Version, new[] { ChangeField(TitleField, originalTitle, proposedTitle) });
-
-    internal Guid PrepareTaskType(Guid sessionId, string taskId, string? originalType, string? proposedType,
-        string originalTitle, string proposedTitle, string beforeFingerprint, string afterFingerprint)
-    {
-        ScopedJournal.EnsureFresh(Policy, _clock.UtcNow);
-        return _journal.PrepareManagedTitles(sessionId, _clock, Policy, _snapshotGeneration, _snapshotServerTime, edits =>
-        {
-            var task = EditableTask(taskId, TypeField);
-            CheckTypeId(proposedType);
-            if (ReadCurrentLocalType(task, edits) != originalType)
-                throw new JournalException("task_type_baseline_mismatch");
-            if (originalType == proposedType)
-                throw new JournalException("task_type_unchanged");
-            if (ReadCurrentLocalTitle(task, edits) != originalTitle)
-                throw new JournalException("title_baseline_mismatch");
-
-            var fields = new List<FieldChange>();
-            if (originalTitle != proposedTitle)
-            {
-                EditableTask(taskId);
-                fields.Add(ChangeField(TitleField, originalTitle, proposedTitle));
-            }
-            CheckRules(taskId, proposedTitle, proposedType);
-            fields.Add(ChangeField(TypeField, originalType, proposedType));
-            var change = new LocalChange(Guid.NewGuid(), "Task", task.TaskId, task.Version, fields);
-            return new[] { (change, beforeFingerprint, afterFingerprint) };
-        }).Single();
     }
 
     private static FieldChange ChangeField(string field, string? before, string? after) =>

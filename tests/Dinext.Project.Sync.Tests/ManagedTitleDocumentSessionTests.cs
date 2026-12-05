@@ -407,6 +407,95 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
 
     [Fact]
     [Trait("CaseId", "U02")]
+    public void InvalidTypeInTheMiddlePreventsEveryNativeEdit()
+    {
+        var document = NewTaskTypeRangeDocument();
+        var (session, _) = Open(document);
+        var before = document.Capture().Fingerprint;
+        document.BeforeRename = () => throw new InvalidOperationException("A rejected range reached the native model.");
+        document.BeforeTypeChange = document.BeforeRename;
+
+        var error = Assert.Throws<JournalException>(() => session.EditTasks(
+        [
+            new("T1", "work-restricted", "First"),
+            new("T2", "outside-catalog", null),
+            new("T3", "Third"),
+        ]));
+
+        Assert.Equal("type_id_invalid", error.Code);
+        Assert.Equal(2, error.Row);
+        Assert.Equal(before, document.Capture().Fingerprint);
+        Assert.Empty(Journal.ReadEdits());
+    }
+
+    [Fact]
+    [Trait("CaseId", "U02")]
+    public void MixedRangeStagesAllChangesBeforeWritingAndSavesOneCheckpoint()
+    {
+        var document = NewTaskTypeRangeDocument();
+        var (session, workflow) = Open(document);
+        document.BeforeTypeChange = () =>
+        {
+            var edits = Journal.ReadEdits();
+            Assert.Equal(3, edits.Count);
+            Assert.Equal(EditState.Prepared, edits.Last().State);
+        };
+        Assert.Equal(3, session.EditTasks(
+        [
+            new("T1", "work-restricted", "First"),
+            new("T2", null, null),
+            new("T3", "Third"),
+        ]));
+        var checkpoint = session.Save();
+        var reopened = document.Reopen().Capture();
+        Assert.Equal("work-restricted", reopened.TaskTypes!["T1"]);
+        Assert.Equal("First", reopened.Titles["T1"]);
+        Assert.Null(reopened.TaskTypes["T2"]);
+        Assert.Equal("Another task", reopened.Titles["T2"]);
+        Assert.Equal("Third", reopened.Titles["T3"]);
+        Assert.Equal(checkpoint.Id, document.PersistedCheckpoint.Id);
+
+        var batch = workflow.FreezeNextSaved(Guid.NewGuid())!;
+        using var request = JsonDocument.Parse(batch.RequestJson);
+        var operations = request.RootElement.GetProperty("operations").EnumerateArray()
+            .ToDictionary(item => item.GetProperty("taskId").GetString()!);
+        Assert.Equal("work-restricted", operations["T1"].GetProperty("typeId").GetString());
+        Assert.Equal(JsonValueKind.Null, operations["T2"].GetProperty("typeId").ValueKind);
+        Assert.False(operations["T3"].TryGetProperty("typeId", out _));
+    }
+
+    [Fact]
+    [Trait("CaseId", "U02")]
+    public void AnExplicitClearCannotBeOmittedWhenTheServerTypeDiffers()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.TaskTypes!.Values = new Dictionary<string, string?> { ["T1"] = "work-allowed", ["T2"] = "work-restricted" };
+        _snapshot.TaskTypes.EditableTaskIds = ["T2"];
+        var (session, _) = Open(document);
+
+        var error = Assert.Throws<JournalException>(() => session.EditTasks([new("T2", null, "Revised")]));
+
+        Assert.Equal("task_type_baseline_mismatch", error.Code);
+        Assert.Equal(1, error.Row);
+        Assert.Equal("Another task", document.Capture().Titles["T2"]);
+        Assert.Empty(Journal.ReadEdits());
+    }
+
+    [Fact]
+    [Trait("CaseId", "U02")]
+    public void AConfirmedMatchingTypeIsValidatedWithoutAddingAWriteToTheBatch()
+    {
+        var document = NewTaskTypeDocument();
+        var (session, _) = Open(document);
+
+        Assert.Equal(0, session.EditTasks([new("T1", "work-allowed", null)]));
+        Assert.Empty(Journal.ReadEdits());
+        Assert.Equal(1, session.EditTasks([new("T1", "work-allowed", "Revised")]));
+        Assert.Equal("task.title", Assert.Single(Assert.Single(Journal.ReadEdits()).Change.Fields).FieldKey);
+    }
+
+    [Fact]
+    [Trait("CaseId", "U02")]
     public void RangeStagesEveryIntentBeforeTheFirstWriteAndSavesOneCheckpoint()
     {
         var document = NewRangeDocument();
@@ -971,6 +1060,21 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
         document.TaskTypes = new() { ["T1"] = "work-allowed", ["T2"] = null };
         _snapshot.TaskTypes = new() { Catalog = "catalog.workType", Field = "pjTaskText12",
             Values = new Dictionary<string, string?>(document.TaskTypes), EditableTaskIds = ["T1"] };
+        document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        return document;
+    }
+
+    private TestDocument NewTaskTypeRangeDocument()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.EditableTaskIds = ["T1", "T2", "T3"];
+        _snapshot.Snapshot.Tasks =
+            [.. _snapshot.Snapshot.Tasks, new() { TaskId = "T3", Title = "Third task", Version = "third-task-version" }];
+        document.Rename("T3", "Third task");
+        document.TaskTypes!["T2"] = "work-allowed";
+        document.TaskTypes["T3"] = null;
+        _snapshot.TaskTypes!.Values = new Dictionary<string, string?>(document.TaskTypes);
+        _snapshot.TaskTypes.EditableTaskIds = ["T1", "T2", "T3"];
         document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
         return document;
     }

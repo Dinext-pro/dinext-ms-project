@@ -24,8 +24,8 @@ internal static partial class ManagedJournalSmoke
     {
         if (args.Length == 2 && (args[0] == "prepare" || args[0] == "prepare-range"))
             return Prepare(Path.GetFullPath(args[1]), range: args[0] == "prepare-range");
-        if (args.Length == 3 && args[0] == "prepare-type")
-            return Prepare(Path.GetFullPath(args[1]), range: false, taskTypeCode: args[2]);
+        if (args.Length == 3 && (args[0] == "prepare-type" || args[0] == "prepare-type-range"))
+            return Prepare(Path.GetFullPath(args[1]), range: args[0] == "prepare-type-range", taskTypeCode: args[2]);
         if (args.Length != 4 || !int.TryParse(args[1], out var pid) || !OwnsProject(pid))
             return 2;
         var planPath = Path.GetFullPath(args[2]);
@@ -114,8 +114,13 @@ internal static partial class ManagedJournalSmoke
                 task.Text12 = taskTypeCode;
             if (range)
             {
-                plan.Tasks.Add("Second").Manual = true;
-                plan.Tasks.Add("Third").Manual = true;
+                foreach (var name in new[] { "Second", "Third" })
+                {
+                    var another = plan.Tasks.Add(name);
+                    another.Manual = true;
+                    if (taskTypeCode != null)
+                        another.Text12 = taskTypeCode;
+                }
             }
             if (task.UniqueID != Uid || !app.FileSaveAs(Name: path, FormatID: "MSProject.mpp"))
                 throw new InvalidOperationException("Project did not save the planned synthetic MPP.");
@@ -313,6 +318,11 @@ internal static partial class ManagedJournalSmoke
         if (mode == "working-type-edit-offline" || mode == "working-type-edit-conflict")
         {
             CheckTaskTypeEdit(app, path, service, config, proof, offline: mode == "working-type-edit-offline");
+            return;
+        }
+        if (mode == "working-type-range")
+        {
+            CheckTaskTypeRange(app, path, service, config, proof);
             return;
         }
         if (mode == "working-type-receipt" || mode == "working-type-receipt-mismatch")
@@ -791,6 +801,50 @@ internal static partial class ManagedJournalSmoke
         Call(service, "DetachClosedDocument");
         Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
             (Task(app).Text12 ?? "") == expected, "reopened the resolved type from the native MPP", proof);
+    }
+
+    private static void CheckTaskTypeRange(MSP.Application app, string path, object service, Dictionary<string, object> config,
+        List<string> proof)
+    {
+        var original = (string)config["TaskTypeCode"];
+        var changed = (string)config["OtherTaskTypeCode"];
+        MSP.Task Row(int uid) => app.ActiveProject.Tasks.get_UniqueID(uid);
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+            (string)Call(service, "OpenOffline") == "Unchanged" &&
+            Enumerable.Range(1, 3).All(uid => Row(uid).Text12 == original),
+            "a cold Project process opened the three related tasks from the local snapshot", proof);
+        var before = ReadSavedBytes(path);
+        var originalTitles = Enumerable.Range(1, 3).Select(uid => Row(uid).Name).ToArray();
+        var bad = "1\tFirst amendment\t" + changed + "\r\n2\tRequires type\t\r\n3\tRequires type";
+        Reject("required (row 2)", () => Call(service, "RenameMany", bad));
+        Check((string)Call(service, "States") == "" && ReadSavedBytes(path).SequenceEqual(before) &&
+            Enumerable.Range(1, 3).All(uid => Row(uid).Name == originalTitles[uid - 1] && Row(uid).Text12 == original),
+            "the rule on the middle row rejected the whole range before the first native or journal write", proof);
+
+        var valid = "1\tFirst amendment\t" + changed + "\r\n2\t\t\r\n3\tRequires type";
+        Check((int)Call(service, "RenameMany", valid) == 3 && (string)Call(service, "States") == "Applied,Applied,Applied",
+            "the journal applied three validated rows", proof);
+        Check(Row(1).Name == "First amendment" && Row(1).Text12 == changed &&
+            Row(2).Name == "Second" && string.IsNullOrEmpty(Row(2).Text12) &&
+            Row(3).Name == "Requires type" && Row(3).Text12 == original,
+            "Project kept omitted fields and cleared the explicitly empty type", proof);
+        Call(service, "Save");
+        Check(!ReadSavedBytes(path).SequenceEqual(before) && (string)Call(service, "States") == "Saved,Saved,Saved",
+            "one verified native checkpoint saved the three rows together", proof);
+
+        Check(app.FileCloseEx(Save: Discard), "closed the MPP after the range save", proof);
+        Call(service, "DetachClosedDocument");
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            (string)Call(service, "OpenOffline") == "Unchanged" &&
+            Row(1).Name == "First amendment" && Row(1).Text12 == changed &&
+            Row(2).Name == "Second" && string.IsNullOrEmpty(Row(2).Text12) &&
+            Row(3).Name == "Requires type" && Row(3).Text12 == original,
+            "all title and type values survived reopening the original MPP", proof);
+        Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && DeliverWithRetry(service) == "ReceiptStored",
+            "localhost accepted the mixed three-task batch", proof);
+        Call(service, "Confirm");
+        Check((string)Call(service, "States") == "Acknowledged,Acknowledged,Acknowledged",
+            "the receipt confirmed all three task updates", proof);
     }
 
     private static void CheckLookupBoundary(MSP.Application app, string path, object service, List<string> proof)

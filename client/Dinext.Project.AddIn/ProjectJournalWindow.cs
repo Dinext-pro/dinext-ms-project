@@ -83,7 +83,7 @@ namespace Dinext.Project.AddIn
                 status.Text = "Правка применена. Сохраните MPP через журнал.";
                 LoadTasks(chosen.Key);
             });
-            renameRange = Button("Вставить названия", RenameRange);
+            renameRange = Button("Вставить правки", RenameRange);
             save = Button("Сохранить MPP", () =>
             {
                 host.Save();
@@ -144,9 +144,9 @@ namespace Dinext.Project.AddIn
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
             LoadTasks();
-            status.Text = dialog.ChangedTitles == 0
-                ? "В MPP уже указаны эти названия."
-                : $"Изменено названий — {dialog.ChangedTitles}. Сохраните MPP через журнал.";
+            status.Text = dialog.ChangedTasks == 0
+                ? "В MPP уже указаны эти значения."
+                : $"Изменено задач — {dialog.ChangedTasks}. Сохраните MPP через журнал.";
         }
 
         private void Publish()
