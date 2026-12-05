@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Dinext.Project.Protocol;
 
 namespace Dinext.Project.Sync;
 
@@ -15,12 +16,41 @@ public sealed class ManagedTitleConflictChoice
     public string TaskId { get; }
     public TitleConflictResolution Resolution { get; }
     public string? CorrectedTitle { get; }
+    public ManagedTaskTypeConflictChoice? TaskType { get; }
 
-    public ManagedTitleConflictChoice(string taskId, TitleConflictResolution resolution, string? correctedTitle = null)
+    public ManagedTitleConflictChoice(string taskId, TitleConflictResolution resolution, string? correctedTitle = null,
+        ManagedTaskTypeConflictChoice? taskType = null)
     {
         TaskId = JournalValue.Required(taskId, nameof(taskId));
         Resolution = resolution;
         CorrectedTitle = correctedTitle;
+        TaskType = taskType;
+    }
+}
+
+public sealed class ManagedTaskTypeConflictChoice
+{
+    public TitleConflictResolution Resolution { get; }
+    public string? CorrectedTypeId { get; }
+
+    public ManagedTaskTypeConflictChoice(TitleConflictResolution resolution, string? correctedTypeId = null)
+    {
+        Resolution = resolution;
+        CorrectedTypeId = correctedTypeId;
+    }
+}
+
+public sealed class ManagedTaskTypeConflictValues
+{
+    public string? BaseTypeId { get; }
+    public string? LocalTypeId { get; }
+    public string? ServerTypeId { get; }
+
+    internal ManagedTaskTypeConflictValues(string? baseTypeId, string? localTypeId, string? serverTypeId)
+    {
+        BaseTypeId = baseTypeId;
+        LocalTypeId = localTypeId;
+        ServerTypeId = serverTypeId;
     }
 }
 
@@ -30,13 +60,18 @@ public sealed class ManagedTitleConflictEntry
     public string BaseTitle { get; }
     public string LocalTitle { get; }
     public string ServerTitle { get; }
+    public bool HasTitle { get; }
+    public ManagedTaskTypeConflictValues? TaskType { get; }
 
-    internal ManagedTitleConflictEntry(string taskId, string baseTitle, string localTitle, string serverTitle)
+    internal ManagedTitleConflictEntry(string taskId, string baseTitle, string localTitle, string serverTitle,
+        bool hasTitle, ManagedTaskTypeConflictValues? taskType)
     {
         TaskId = taskId;
         BaseTitle = baseTitle;
         LocalTitle = localTitle;
         ServerTitle = serverTitle;
+        HasTitle = hasTitle;
+        TaskType = taskType;
     }
 }
 
@@ -45,6 +80,7 @@ public sealed class ManagedTitleConflict
     public Guid BatchId { get; }
     public string ServerRevision { get; }
     public IReadOnlyList<ManagedTitleConflictEntry> Entries { get; }
+    public IReadOnlyList<CatalogEntry> TaskTypeOptions => Workflow.TaskTypeOptions;
     internal ManagedTitleWorkflow Workflow { get; }
     internal Guid[] LaterSavedOperationIds { get; }
 
@@ -93,9 +129,11 @@ internal sealed class ResolvedManagedTitle
     public string BeforeFingerprint { get; }
     public string AfterFingerprint { get; }
     public LocalChange? Change { get; }
+    public bool ChangesType { get; }
+    public string? TypeId { get; }
 
     public ResolvedManagedTitle(string taskId, string title, TitleConflictResolution resolution,
-        string beforeFingerprint, string afterFingerprint, LocalChange? change)
+        string beforeFingerprint, string afterFingerprint, LocalChange? change, bool changesType = false, string? typeId = null)
     {
         TaskId = taskId;
         Title = title;
@@ -103,5 +141,7 @@ internal sealed class ResolvedManagedTitle
         BeforeFingerprint = beforeFingerprint;
         AfterFingerprint = afterFingerprint;
         Change = change;
+        ChangesType = changesType;
+        TypeId = typeId;
     }
 }

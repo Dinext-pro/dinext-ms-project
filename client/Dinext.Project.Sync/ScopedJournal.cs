@@ -48,7 +48,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, SavedTitleHistoryMigration);
             storedVersion = 4;
         }
-        if (storedVersion != 4)
+        if (storedVersion == 4)
+        {
+            Execute(connection, transaction, TaskTypeActivationMigration);
+            storedVersion = 5;
+        }
+        if (storedVersion != 5)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -282,11 +287,47 @@ public sealed partial class ScopedJournal
             throw new JournalException("checkpoint_mismatch");
 
         var checkpoint = new PlanCheckpoint(Guid.NewGuid(), observedFingerprint);
+        RecordPendingCheckpoint(connection, transaction, sessionId, checkpoint);
+        return checkpoint;
+    });
+
+    internal PlanCheckpoint? BeginTaskTypeActivation(Guid sessionId, PlanCheckpoint current, string typedFingerprint,
+        OfflineSnapshot authority, OfflineSnapshot typedAuthority, Guid generation, DateTimeOffset serverTime,
+        VerifiedServerClock clock) =>
+        Write<PlanCheckpoint?>((connection, transaction) =>
+        {
+            EnsureSavedDocument(connection, transaction, current);
+            ValidateActiveManagedAuthority(connection, transaction, authority, serverTime, generation, clock);
+            if (ReadEdits(connection, transaction).Any(edit => edit.State is EditState.Saved or EditState.Queued or EditState.Undone))
+                return null;
+            var checkpoint = new PlanCheckpoint(Guid.NewGuid(), typedFingerprint);
+            RecordPendingCheckpoint(connection, transaction, sessionId, checkpoint);
+            var activation = new TaskTypeActivation(authority, typedAuthority, generation, serverTime);
+            Execute(connection, transaction, "UPDATE plans SET pending_type_activation = $activation WHERE scope = $scope",
+                ("$activation", Pack(activation)));
+            return checkpoint;
+        });
+
+    public bool RecoverTaskTypeActivation(PlanCheckpoint persistedCheckpoint) => Write((connection, transaction) =>
+    {
+        var plan = ReadPlan(connection, transaction);
+        if (plan.Pending?.Matches(persistedCheckpoint) != true || ReadTaskTypeActivation(connection, transaction) is null)
+            return false;
+        ConfirmSave(connection, transaction, persistedCheckpoint, plan.PendingSession!.Value);
+        return true;
+    });
+
+    private TaskTypeActivation? ReadTaskTypeActivation(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using var command = Command(connection, transaction, "SELECT pending_type_activation FROM plans WHERE scope = $scope");
+        return command.ExecuteScalar() is string payload ? Unpack<TaskTypeActivation>(payload) : null;
+    }
+
+    private void RecordPendingCheckpoint(SqliteConnection connection, SqliteTransaction transaction, Guid sessionId,
+        PlanCheckpoint checkpoint) =>
         Execute(connection, transaction, """
             UPDATE plans SET pending_checkpoint = $checkpoint, pending_session = $session WHERE scope = $scope
             """, ("$checkpoint", Pack(checkpoint)), ("$session", Id(sessionId)));
-        return checkpoint;
-    });
 
     public void CompleteSave(Guid sessionId, PlanCheckpoint persistedCheckpoint) => Write((connection, transaction) =>
     {
@@ -304,9 +345,11 @@ public sealed partial class ScopedJournal
     // The caller must hold the managed file open exclusively and read the checkpoint from disk.
     public RecoveryResult Recover(PlanCheckpoint persistedCheckpoint) => Recover(persistedCheckpoint, initializeIfMissing: false);
 
-    internal RecoveryResult InitializeOrRecover(PlanCheckpoint persistedCheckpoint) => Recover(persistedCheckpoint, initializeIfMissing: true);
+    internal RecoveryResult InitializeOrRecover(PlanCheckpoint persistedCheckpoint, bool promoteActivationAuthority) =>
+        Recover(persistedCheckpoint, initializeIfMissing: true, promoteActivationAuthority);
 
-    private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing) => Write((connection, transaction) =>
+    private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing, bool promoteActivationAuthority = true) =>
+        Write((connection, transaction) =>
     {
         if (initializeIfMissing && InsertPlanIfMissing(connection, transaction, persistedCheckpoint))
             return RecoveryResult.Unchanged;
@@ -316,7 +359,7 @@ public sealed partial class ScopedJournal
         {
             try
             {
-                ConfirmSave(connection, transaction, pending, plan.PendingSession!.Value);
+                ConfirmSave(connection, transaction, pending, plan.PendingSession!.Value, promoteActivationAuthority);
                 return RecoveryResult.SaveCompleted;
             }
             catch (JournalException error) when (error.Code is "snapshot_invalidated" or "snapshot_changed")
@@ -385,21 +428,30 @@ public sealed partial class ScopedJournal
             throw new JournalException("unsaved_edits");
     }
 
-    private void ConfirmSave(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint, Guid session)
+    private void ConfirmSave(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint, Guid session,
+        bool promoteActivationAuthority = true)
     {
         ConfirmTitleConflictSave(connection, transaction, checkpoint, session);
         ConfirmSavedTitleHistory(connection, transaction, checkpoint, session);
+        if (promoteActivationAuthority && ReadTaskTypeActivation(connection, transaction) is { } activation)
+        {
+            var authority = ReadSnapshotAuthority(connection, transaction);
+            if (authority.Generation == activation.Generation && authority.ServerTime == activation.ServerTime &&
+                ReadSnapshot(connection, transaction)?.Matches(activation.Previous) == true)
+                WriteSnapshot(connection, transaction, activation.Typed);
+        }
         CloseRedoOnSavedTitles(connection, transaction, session);
         Execute(connection, transaction, """
             UPDATE edits SET state = $saved WHERE scope = $scope AND session_id = $session AND state = $applied;
-            UPDATE plans SET checkpoint = $checkpoint, pending_checkpoint = NULL, pending_session = NULL WHERE scope = $scope
+            UPDATE plans SET checkpoint = $checkpoint, pending_checkpoint = NULL, pending_session = NULL,
+                pending_type_activation = NULL WHERE scope = $scope
             """, ("$saved", EditState.Saved), ("$session", Id(session)), ("$applied", EditState.Applied),
             ("$checkpoint", Pack(checkpoint)));
     }
 
     private void ClearPendingSave(SqliteConnection connection, SqliteTransaction transaction) =>
         Execute(connection, transaction,
-            "UPDATE plans SET pending_checkpoint = NULL, pending_session = NULL WHERE scope = $scope");
+            "UPDATE plans SET pending_checkpoint = NULL, pending_session = NULL, pending_type_activation = NULL WHERE scope = $scope");
 
     private int DiscardDraft(SqliteConnection connection, SqliteTransaction transaction, Guid? session) =>
         Execute(connection, transaction, """
@@ -449,10 +501,14 @@ public sealed partial class ScopedJournal
 
     private static void CheckFields(OfflineSnapshot policy, LocalChange change)
     {
-        if (change.Fields.Any(field => !policy.EditableFields.Contains(field.FieldKey, StringComparer.Ordinal)) ||
-            (policy.EditableTaskIds is not null &&
-             (change.EntityType != "Task" || !policy.EditableTaskIds.Contains(change.EntityId, StringComparer.Ordinal))))
-            throw new JournalException("offline_edit_forbidden");
+        foreach (var field in change.Fields)
+        {
+            var taskGrants = policy.TaskGrantsFor(field.FieldKey);
+            if (!policy.EditableFields.Contains(field.FieldKey, StringComparer.Ordinal) ||
+                (taskGrants is not null &&
+                 (change.EntityType != "Task" || !taskGrants.Contains(change.EntityId, StringComparer.Ordinal))))
+                throw new JournalException("offline_edit_forbidden");
+        }
     }
 
     private static JournalEdit ParseEdit(SqliteDataReader reader, BatchState? batchState = null, Guid? titleCommandId = null) =>
@@ -509,6 +565,27 @@ public sealed partial class ScopedJournal
     private static string Id(Guid value) => value.ToString("D");
     private static string Pack<T>(T value) => JsonSerializer.Serialize(value, Json);
     private static T Unpack<T>(string json) => JsonSerializer.Deserialize<T>(json, Json) ?? throw new JournalException("journal_corrupt");
+
+    private sealed class TaskTypeActivation
+    {
+        public OfflineSnapshot Previous { get; }
+        public OfflineSnapshot Typed { get; }
+        public Guid Generation { get; }
+        public DateTimeOffset ServerTime { get; }
+
+        public TaskTypeActivation(OfflineSnapshot previous, OfflineSnapshot typed, Guid generation, DateTimeOffset serverTime)
+        {
+            Previous = previous;
+            Typed = typed;
+            Generation = generation;
+            ServerTime = serverTime;
+        }
+    }
+
+    private const string TaskTypeActivationMigration = """
+        ALTER TABLE plans ADD COLUMN pending_type_activation TEXT;
+        PRAGMA user_version = 5;
+        """;
 
     private const string SnapshotAuthorityMigration = """
         CREATE TABLE snapshot_authorities (

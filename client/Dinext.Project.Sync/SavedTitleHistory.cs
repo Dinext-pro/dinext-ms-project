@@ -16,15 +16,19 @@ internal sealed class SavedTitleHistoryUpdate
     public string BeforeFingerprint { get; }
     public string AfterFingerprint { get; }
     public LocalChange? Replacement { get; }
+    public bool ChangesType { get; }
+    public string? TypeId { get; }
 
     public SavedTitleHistoryUpdate(string taskId, string title, string beforeFingerprint, string afterFingerprint,
-        LocalChange? replacement)
+        LocalChange? replacement, bool changesType = false, string? typeId = null)
     {
         TaskId = taskId;
         Title = title;
         BeforeFingerprint = beforeFingerprint;
         AfterFingerprint = afterFingerprint;
         Replacement = replacement;
+        ChangesType = changesType;
+        TypeId = typeId;
     }
 }
 

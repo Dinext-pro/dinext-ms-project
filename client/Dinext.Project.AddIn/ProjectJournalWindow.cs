@@ -15,6 +15,8 @@ namespace Dinext.Project.AddIn
         private readonly ProjectJournalHost host;
         private readonly ComboBox tasks = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
         private readonly TextBox title = new TextBox { Dock = DockStyle.Fill, MaxLength = 280 };
+        private readonly Label taskTypeLabel = new Label { Text = "Тип задачи", AutoSize = true, Visible = false };
+        private readonly ComboBox taskType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Visible = false };
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(600, 0) };
         private readonly Label queue = new Label { AutoSize = true };
         private readonly Button rename;
@@ -30,7 +32,7 @@ namespace Dinext.Project.AddIn
             this.host = host;
             Text = "Журнал правок Dinext";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(640, 380);
+            ClientSize = new Size(640, 433);
             MinimumSize = new Size(600, 405);
             ShowInTaskbar = false;
 
@@ -47,18 +49,37 @@ namespace Dinext.Project.AddIn
             layout.Controls.Add(tasks);
             layout.Controls.Add(new Label { Text = "Название", AutoSize = true });
             layout.Controls.Add(title);
-            tasks.SelectedIndexChanged += (sender, args) =>
+            layout.Controls.Add(taskTypeLabel);
+            layout.Controls.Add(taskType);
+            tasks.SelectedIndexChanged += (sender, args) => Run(() =>
             {
+                taskType.Items.Clear();
+                taskType.Visible = taskTypeLabel.Visible = false;
                 if (tasks.SelectedItem is KeyValuePair<int, string> chosen)
+                {
                     title.Text = chosen.Value;
-            };
+                    var options = host.EditableTaskTypes(chosen.Key);
+                    if (options.Count == 0)
+                        return;
+                    var selected = host.CurrentTaskType(chosen.Key);
+                    taskType.DisplayMember = nameof(CatalogEntry.Code);
+                    taskType.Items.Add(new CatalogEntry { Id = "", Code = "Без типа" });
+                    taskType.Items.AddRange(options.Cast<object>().ToArray());
+                    taskType.SelectedIndex = selected == null ? 0 : Array.FindIndex(options.ToArray(), entry => entry.Id == selected) + 1;
+                    taskType.Visible = taskTypeLabel.Visible = true;
+                }
+            });
 
             var commands = Buttons();
-            rename = Button("Переименовать", () =>
+            rename = Button("Применить правки", () =>
             {
                 if (!(tasks.SelectedItem is KeyValuePair<int, string> chosen))
                     throw new InvalidOperationException("Выберите задачу.");
-                host.Rename(chosen.Key, title.Text);
+                var proposedType = taskType.SelectedItem is CatalogEntry entry && entry.Id.Length > 0 ? entry.Id : null;
+                if (taskType.Items.Count != 0 && proposedType != host.CurrentTaskType(chosen.Key))
+                    host.SetTaskType(chosen.Key, proposedType, title.Text);
+                else
+                    host.Rename(chosen.Key, title.Text);
                 status.Text = "Правка применена. Сохраните MPP через журнал.";
                 LoadTasks(chosen.Key);
             });
@@ -154,7 +175,7 @@ namespace Dinext.Project.AddIn
         private void Resolve()
         {
             var conflict = host.PreviewConflict();
-            using var dialog = new ProjectJournalConflictWindow(conflict);
+            using var dialog = new ProjectJournalConflictWindow(conflict, conflict.TaskTypeOptions);
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
             var replacement = host.ResolveConflict(conflict, dialog.Choices());
@@ -180,6 +201,7 @@ namespace Dinext.Project.AddIn
                 UseWaitCursor = false;
                 var available = host.CanEdit;
                 tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
+                taskType.Enabled = available;
                 var batch = host.Batch;
                 publish.Enabled = available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = available && batch?.State == BatchState.Conflict;
@@ -209,9 +231,10 @@ namespace Dinext.Project.AddIn
             {
                 JournalException journal when journal.Code == "snapshot_expired" => "Срок действия снимка истёк. Получите новый снимок Dinext.",
                 JournalException journal when journal.Code == "snapshot_invalidated" => "Снимок отозван. Получите новый снимок Dinext.",
-                JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права менять название этой задачи.",
+                JournalException journal when journal.Code == "offline_edit_forbidden" => "Снимок не даёт права на эту правку задачи.",
                 JournalException journal when journal.Code == "invalid_title" => "Введите название задачи длиной до 140 символов в одной строке.",
-                JournalException journal when journal.Code == "value_not_allowed" => "Название запрещено правилами Dinext.",
+                JournalException journal when journal.Code == "value_not_allowed" => "Значение запрещено правилами Dinext.",
+                JournalException journal when journal.Code == "type_id_invalid" => "Выберите тип задачи из справочника Dinext.",
                 JournalException journal when journal.Code == "duplicate_title_task" => "UID задачи повторяется.",
                 JournalException journal when journal.Code == "batch_too_large" => "В одном пакете может быть до 100 строк.",
                 JournalException journal when journal.Code == "title_undo_unavailable" => "В журнале нет сохранённой правки для отмены.",
@@ -219,6 +242,7 @@ namespace Dinext.Project.AddIn
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
+                MppTaskTypeCatalogChangedException _ => "Сопоставление типа задачи или код справочника изменились. Требуется сверка привязки MPP.",
                 ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
                 HttpRequestException _ => "Связь с Dinext недоступна.",
                 TaskCanceledException _ => "Dinext не ответил вовремя.",

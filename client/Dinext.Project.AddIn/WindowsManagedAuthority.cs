@@ -64,7 +64,7 @@ namespace Dinext.Project.AddIn
             TryRestore(journal, expectedScope, out snapshot, out workflow, out _, expectedProfileId);
 
         internal bool TryRestore(ScopedJournal journal, PlanScope expectedScope, out ManagedPlanSnapshot snapshot,
-            out ManagedTitleWorkflow workflow, out string reason, string expectedProfileId = null)
+            out ManagedTitleWorkflow workflow, out string reason, string expectedProfileId = null, bool enableTaskType = false)
         {
             snapshot = null;
             workflow = null;
@@ -101,7 +101,7 @@ namespace Dinext.Project.AddIn
                     return false;
                 }
 
-                var restored = new ManagedTitleWorkflow(journal, cached, clock);
+                var restored = new ManagedTitleWorkflow(journal, cached, clock, enableTaskType);
                 journal.VerifyOfflineManagedAuthority(restored.Policy, cached.ServerTime, record.Generation.Value, clock);
                 snapshot = cached;
                 workflow = restored;

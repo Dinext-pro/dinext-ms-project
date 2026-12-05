@@ -52,6 +52,8 @@ public sealed class ProfileStamp
 
 public sealed class OfflineSnapshot
 {
+    internal const string TaskTypeField = "task.type";
+
     public PlanScope Scope { get; }
     public int SchemaVersion { get; }
     public string Revision { get; }
@@ -63,10 +65,12 @@ public sealed class OfflineSnapshot
     public IReadOnlyList<string> EditableFields { get; }
     public IReadOnlyDictionary<string, string> CatalogVersions { get; }
     public IReadOnlyList<string>? EditableTaskIds { get; }
+    public IReadOnlyList<string>? EditableTaskTypeIds { get; }
 
     public OfflineSnapshot(PlanScope scope, int schemaVersion, string revision, string rulesVersion, ProfileStamp profile,
         DateTimeOffset validFrom, DateTimeOffset validUntil, bool complete, IReadOnlyList<string> editableFields,
-        IReadOnlyDictionary<string, string> catalogVersions, IReadOnlyList<string>? editableTaskIds = null)
+        IReadOnlyDictionary<string, string> catalogVersions, IReadOnlyList<string>? editableTaskIds = null,
+        IReadOnlyList<string>? editableTaskTypeIds = null)
     {
         if (validFrom >= validUntil)
             throw new ArgumentOutOfRangeException(nameof(validUntil));
@@ -83,7 +87,11 @@ public sealed class OfflineSnapshot
         CatalogVersions = new ReadOnlyDictionary<string, string>(
             catalogVersions.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
         EditableTaskIds = editableTaskIds is null ? null : Array.AsReadOnly(editableTaskIds.ToArray());
+        EditableTaskTypeIds = editableTaskTypeIds is null ? null : Array.AsReadOnly(editableTaskTypeIds.ToArray());
     }
+
+    internal IReadOnlyList<string>? TaskGrantsFor(string field) =>
+        field == TaskTypeField ? EditableTaskTypeIds ?? Array.Empty<string>() : EditableTaskIds;
 
     internal bool SamePolicy(OfflineSnapshot other) =>
         Profile.Matches(other.Profile) && RulesVersion == other.RulesVersion &&
@@ -95,7 +103,10 @@ public sealed class OfflineSnapshot
         ValidFrom == other.ValidFrom && ValidUntil == other.ValidUntil && Complete == other.Complete &&
         EditableFields.SequenceEqual(other.EditableFields, StringComparer.Ordinal) &&
         EditableTaskIds is not null && other.EditableTaskIds is not null &&
-        EditableTaskIds.SequenceEqual(other.EditableTaskIds, StringComparer.Ordinal) && SamePolicy(other);
+        EditableTaskIds.SequenceEqual(other.EditableTaskIds, StringComparer.Ordinal) &&
+        (EditableTaskTypeIds ?? Array.Empty<string>()).SequenceEqual(
+            other.EditableTaskTypeIds ?? Array.Empty<string>(), StringComparer.Ordinal) &&
+        SamePolicy(other);
 }
 
 public sealed class FieldChange

@@ -93,9 +93,16 @@ namespace Dinext.Project.AddIn
                         throw new InvalidDataException("Контрольная точка MPP не соответствует его содержимому.");
                 }
 
-                var opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, persisted);
+                var opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, persisted,
+                    promoteActivationAuthority: false);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
                 PinDocumentBindings();
+                if (TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
+                {
+                    onlineWorkflow = new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: true);
+                    opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, typedCheckpoint);
+                    AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
+                }
                 session = opened;
                 workflow = onlineWorkflow;
                 return true;
@@ -103,8 +110,49 @@ namespace Dinext.Project.AddIn
             catch
             {
                 DisableEditing();
+                CloseLocal();
                 throw;
             }
+        }
+
+        private PlanCheckpoint TryEnableTaskTypes(ManagedPlanSnapshot snapshot, ManagedTitleWorkflow active, PlanCheckpoint current)
+        {
+            var project = application.ActiveProject;
+            if (files == null || document.TaskTypes != null || snapshot.TaskTypes == null ||
+                snapshot.TaskTypes.EditableTaskIds.Count == 0 ||
+                !TitlesAgree(document.Capture(), snapshot.Snapshot) || !document.MatchesSavedModel(current))
+                return null;
+
+            ManagedMppTaskTypes binding;
+            try { binding = ManagedMppTaskTypes.Bind(project, connection.TaskIds, snapshot); }
+            catch (MppTaskTypeMismatchException) { return null; }
+            if (binding == null)
+                return null;
+
+            var protectedText = ManagedMppDocument.CaptureTaskText(project, binding);
+            var typed = ManagedMppDocument.CaptureDraft(project, connection.TaskIds, binding);
+            var activation = Guid.NewGuid();
+            var pending = active.BeginTaskTypeActivation(activation, current, typed.Fingerprint);
+            if (pending == null)
+                return null;
+
+            var previousBinding = connection.TaskTypes;
+            var previousText = connection.TypedProtectedTaskText;
+            connection.TaskTypes = binding;
+            connection.TypedProtectedTaskText = protectedText;
+            try { files.Save(connection, replace: true); }
+            catch
+            {
+                connection.TaskTypes = previousBinding;
+                connection.TypedProtectedTaskText = previousText;
+                throw;
+            }
+            document.EnableTaskTypes(binding, protectedText);
+            if (document.Capture().Fingerprint != pending.Fingerprint)
+                throw new InvalidDataException("Содержимое MPP изменилось перед включением типа задачи.");
+            var observed = document.SaveCheckpoint(pending);
+            active.CompleteSave(activation, observed);
+            return observed;
         }
 
         public IReadOnlyList<KeyValuePair<int, string>> Tasks()
@@ -119,6 +167,28 @@ namespace Dinext.Project.AddIn
             if (!connection.TaskIds.TryGetValue(uid, out var taskId))
                 throw new ArgumentOutOfRangeException(nameof(uid));
             RequireSession().Rename(taskId, title);
+        }
+
+        public IReadOnlyList<CatalogEntry> EditableTaskTypes(int uid)
+        {
+            if (!CanEdit || document.TaskTypes?.Contains(uid) != true || !connection.TaskIds.TryGetValue(uid, out var taskId) ||
+                workflow.Policy.EditableTaskTypeIds?.Contains(taskId, StringComparer.Ordinal) != true)
+                return Array.Empty<CatalogEntry>();
+            return workflow.TaskTypeOptions;
+        }
+
+        public string CurrentTaskType(int uid)
+        {
+            var current = document.Capture();
+            return current.TaskTypes != null && current.TaskTypes.TryGetValue(connection.TaskIds[uid], out var typeId)
+                ? typeId : null;
+        }
+
+        public void SetTaskType(int uid, string typeId, string title)
+        {
+            if (!connection.TaskIds.TryGetValue(uid, out var taskId))
+                throw new ArgumentOutOfRangeException(nameof(uid));
+            RequireSession().SetTaskType(taskId, typeId, title);
         }
 
         public int RenameMany(string text)
@@ -172,10 +242,7 @@ namespace Dinext.Project.AddIn
             if (delivery.Status == ManagedTitleDeliveryStatus.AccessDenied ||
                 delivery.Status == ManagedTitleDeliveryStatus.AuthenticationRequired ||
                 delivery.Status == ManagedTitleDeliveryStatus.Conflict && delivery.Code == "policy_changed")
-            {
-                journal.InvalidateSnapshot();
-                DisableEditing();
-            }
+                InvalidateAuthority();
             return delivery;
         }
 
@@ -186,7 +253,12 @@ namespace Dinext.Project.AddIn
             if (batch?.State != BatchState.ReceiptStored)
                 throw new InvalidOperationException("В журнале нет квитанции для сверки.");
             var (snapshot, clock, refreshed) = ReadOnlineWorkflow();
-            VerifyReceiptTitles(current, snapshot.Snapshot, batch);
+            try { VerifyReceiptTasks(current, snapshot, batch, Edits); }
+            catch (InvalidDataException)
+            {
+                InvalidateAuthority();
+                throw;
+            }
             journal.ConfirmReceiptApplied(batch.BatchId);
             AcceptOnlineWorkflow(snapshot, clock, refreshed);
             session = new ManagedTitleDocumentSession(journal, refreshed, document, session.Checkpoint);
@@ -209,9 +281,9 @@ namespace Dinext.Project.AddIn
         {
             VerifySavedDocument();
             var (snapshot, clock, freshWorkflow) = ReadOnlineWorkflow();
+            AcceptOnlineWorkflow(snapshot, clock, freshWorkflow);
             if (preview.ServerRevision != snapshot.Snapshot.Revision)
                 throw new InvalidOperationException("Данные Dinext изменились. Откройте конфликт заново.");
-            AcceptOnlineWorkflow(snapshot, clock, freshWorkflow);
             var verified = RequireSession().PreviewConflict(freshWorkflow, preview.BatchId);
             if (!preview.Entries.Select(ConflictValues).SequenceEqual(verified.Entries.Select(ConflictValues)))
                 throw new InvalidOperationException("Состав конфликта изменился. Откройте конфликт заново.");
@@ -227,8 +299,19 @@ namespace Dinext.Project.AddIn
             OfflineFailure = "offline_cache_missing";
             if (authority == null || !journal.IsInitialized)
                 return false;
+            var enableTaskType = document.TaskTypes != null;
             var available = authority.TryRestore(journal, connection.Scope(), out var snapshot, out var restored,
-                out var reason, connection.ProfileId);
+                out var reason, connection.ProfileId, enableTaskType);
+            if (!available && enableTaskType && reason == "snapshot_changed" &&
+                authority.TryRestore(journal, connection.Scope(), out var legacySnapshot, out _, connection.ProfileId))
+            {
+                document.VerifyTaskTypeContext(legacySnapshot);
+                var checkpoint = document.ReadCheckpoint();
+                if (checkpoint != null && document.Capture().Fingerprint == checkpoint.Fingerprint &&
+                    journal.RecoverTaskTypeActivation(checkpoint))
+                    available = authority.TryRestore(journal, connection.Scope(), out snapshot, out restored,
+                        out reason, connection.ProfileId, enableTaskType);
+            }
             OfflineFailure = reason;
             if (!available)
                 return false;
@@ -282,7 +365,8 @@ namespace Dinext.Project.AddIn
             {
                 attached = trace == null
                     ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
-                        connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint)
+                        connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint,
+                        connection.TaskTypes, connection.TypedProtectedTaskText)
                     : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
                 if (files != null && attached.TaskLookupFingerprint == null)
                     attached.TaskLookupFingerprint = attached.CaptureSavedTaskLookup();
@@ -303,16 +387,29 @@ namespace Dinext.Project.AddIn
         private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()
         {
             var snapshot = GetAuthorizedSnapshot();
-            try { document.VerifyTaskTypeContext(snapshot); }
-            catch (MppTaskTypeMismatchException)
+            try
             {
-                journal.InvalidateSnapshot();
-                DisableEditing();
+                var compatible = document.VerifyTaskTypeContext(snapshot);
+                if (compatible != null && !ReferenceEquals(compatible, document.TaskTypes.Entries))
+                {
+                    var previous = document.TaskTypes.Entries;
+                    document.TaskTypes.Entries = compatible;
+                    try { files.Save(connection, replace: true); }
+                    catch
+                    {
+                        document.TaskTypes.Entries = previous;
+                        throw;
+                    }
+                }
+            }
+            catch (Exception error) when (error is MppTaskTypeMismatchException || error is MppTaskTypeCatalogChangedException)
+            {
+                InvalidateAuthority();
                 throw;
             }
             var clock = authority == null ? new VerifiedServerClock() : WindowsManagedAuthority.CreateClock();
             clock.SetServerTime(snapshot.ServerTime);
-            return (snapshot, clock, new ManagedTitleWorkflow(journal, snapshot, clock));
+            return (snapshot, clock, new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: document.TaskTypes != null));
         }
 
         private void AcceptOnlineWorkflow(ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow accepted)
@@ -326,8 +423,7 @@ namespace Dinext.Project.AddIn
             try { return server.GetSnapshot(connection); }
             catch (ExchangeException error) when (error.StatusCode == 401 || error.StatusCode == 403 || error.StatusCode == 404)
             {
-                journal.InvalidateSnapshot();
-                DisableEditing();
+                InvalidateAuthority();
                 throw;
             }
         }
@@ -336,6 +432,12 @@ namespace Dinext.Project.AddIn
         {
             session = null;
             workflow = null;
+        }
+
+        private void InvalidateAuthority()
+        {
+            try { journal.InvalidateSnapshot(); }
+            finally { DisableEditing(); }
         }
 
         private ManagedTitleDocumentSession RequireSession(bool verifyProtectedFields = true)
@@ -362,38 +464,69 @@ namespace Dinext.Project.AddIn
 
         internal static void VerifyTitles(ManagedTitleDocumentState document, ProjectSnapshot snapshot)
         {
-            if (document.Titles.Count != snapshot.Tasks.Count ||
-                snapshot.Tasks.Any(task => !document.Titles.TryGetValue(task.TaskId, out var title) || title != task.Title))
+            if (!TitlesAgree(document, snapshot))
                 throw new InvalidDataException("Задачи и названия в MPP расходятся со снимком Dinext.");
         }
 
-        private static (string, string, string, string) ConflictValues(ManagedTitleConflictEntry item) =>
-            (item.TaskId, item.BaseTitle, item.LocalTitle, item.ServerTitle);
+        private static bool TitlesAgree(ManagedTitleDocumentState document, ProjectSnapshot snapshot) =>
+            document.Titles.Count == snapshot.Tasks.Count &&
+            snapshot.Tasks.All(task => document.Titles.TryGetValue(task.TaskId, out var title) && title == task.Title);
 
-        private static void VerifyReceiptTitles(ManagedTitleDocumentState document, ProjectSnapshot snapshot, FrozenBatch batch)
+        private static (string, bool, string, string, string, bool, string, string, string) ConflictValues(ManagedTitleConflictEntry item) =>
+            (item.TaskId, item.HasTitle, item.BaseTitle, item.LocalTitle, item.ServerTitle, item.TaskType != null,
+                item.TaskType?.BaseTypeId, item.TaskType?.LocalTypeId, item.TaskType?.ServerTypeId);
+
+        private static void VerifyReceiptTasks(ManagedTitleDocumentState document, ManagedPlanSnapshot snapshot, FrozenBatch batch,
+            IReadOnlyList<JournalEdit> edits)
         {
             using var request = JsonDocument.Parse(batch.RequestJson);
-            var confirmed = snapshot.Tasks.ToDictionary(task => task.TaskId, task => task.Title, StringComparer.Ordinal);
+            var confirmed = snapshot.Snapshot.Tasks.ToDictionary(task => task.TaskId, task => task.Title, StringComparer.Ordinal);
+            var saved = edits.Where(edit => edit.State == EditState.Saved).ToLookup(edit => edit.Change.EntityId, StringComparer.Ordinal);
             foreach (var operation in request.RootElement.GetProperty("operations").EnumerateArray())
             {
                 var id = operation.GetProperty("taskId").GetString();
-                var expected = operation.GetProperty("title").GetString();
-                if (!document.Titles.TryGetValue(id, out var native) || native != expected ||
-                    !confirmed.TryGetValue(id, out var serverTitle) || serverTitle != expected)
+                if (operation.TryGetProperty("title", out var title) &&
+                    (!confirmed.TryGetValue(id, out var serverTitle) || serverTitle != title.GetString() ||
+                     !document.Titles.TryGetValue(id, out var nativeTitle) ||
+                     nativeTitle != ExpectedAfterLaterEdits(saved[id], "task.title", serverTitle)))
+                    throw new InvalidDataException("Задача из квитанции расходится с MPP или текущим снимком Dinext.");
+                if (operation.TryGetProperty("typeId", out var type) &&
+                    (snapshot.TaskTypes == null || !snapshot.TaskTypes.Values.TryGetValue(id, out var serverType) ||
+                     serverType != type.GetString() || document.TaskTypes == null ||
+                     !document.TaskTypes.TryGetValue(id, out var nativeType) ||
+                     nativeType != ExpectedAfterLaterEdits(saved[id], "task.type", serverType)))
                     throw new InvalidDataException("Задача из квитанции расходится с MPP или текущим снимком Dinext.");
             }
+        }
+
+        private static string ExpectedAfterLaterEdits(IEnumerable<JournalEdit> laterEdits, string field, string confirmed)
+        {
+            foreach (var change in laterEdits.SelectMany(edit => edit.Change.Fields).Where(change => change.FieldKey == field))
+            {
+                using var original = JsonDocument.Parse(change.OriginalJson);
+                using var proposed = JsonDocument.Parse(change.ProposedJson);
+                if (original.RootElement.GetString() != confirmed)
+                    throw new InvalidDataException("Сохранённая последовательность правок расходится с квитанцией.");
+                confirmed = proposed.RootElement.GetString();
+            }
+            return confirmed;
         }
 
         public void Dispose()
         {
             DisableEditing();
+            try { CloseLocal(); }
+            finally { server.Dispose(); }
+        }
+
+        private void CloseLocal()
+        {
             try { document?.Dispose(); }
             finally
             {
                 document = null;
                 ownership?.Dispose();
                 ownership = null;
-                server.Dispose();
             }
         }
     }

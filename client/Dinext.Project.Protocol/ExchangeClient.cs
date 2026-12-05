@@ -236,24 +236,33 @@ public sealed class ExchangeClient
 
     public static string PrepareManagedTitleBatch(ManagedPlanSnapshot plan, TitleBatch batch)
     {
-        if (plan is null)
-            throw new ArgumentNullException(nameof(plan));
         if (batch is null)
             throw new ArgumentNullException(nameof(batch));
+        return PrepareManagedBatch(plan, batch.BatchId, batch.BaseRevision, batch.Operations);
+    }
+
+    public static string PrepareManagedTaskBatch(ManagedPlanSnapshot plan, Guid batchId, string baseRevision,
+        IReadOnlyList<Dictionary<string, object?>> operations) => PrepareManagedBatch(plan, batchId, baseRevision, operations);
+
+    private static string PrepareManagedBatch<TOperation>(ManagedPlanSnapshot plan, Guid batchId, string baseRevision,
+        IReadOnlyList<TOperation> operations)
+    {
+        if (plan is null)
+            throw new ArgumentNullException(nameof(plan));
         var profile = plan.EffectiveProfile;
         if (plan.PlanId == Guid.Empty || string.IsNullOrWhiteSpace(plan.SiteId) || string.IsNullOrWhiteSpace(plan.UserId) ||
             profile is null || !ProfileDigest.IsMatch(profile.RulesVersion) ||
-            batch.BatchId == Guid.Empty || string.IsNullOrWhiteSpace(batch.BaseRevision) ||
-            batch.Operations.Count is < 1 or > 100)
+            batchId == Guid.Empty || string.IsNullOrWhiteSpace(baseRevision) ||
+            operations.Count is < 1 or > 100)
         {
-            throw new ArgumentException("A pinned plan and a non-empty title batch are required.");
+            throw new ArgumentException("A pinned plan and a non-empty batch are required.");
         }
         return JsonSerializer.Serialize(new
         {
-            batch.SchemaVersion,
-            batch.BaseRevision,
-            batch.BatchId,
-            batch.Operations,
+            SchemaVersion,
+            BaseRevision = baseRevision,
+            BatchId = batchId,
+            Operations = operations,
             plan.PlanId,
             plan.SiteId,
             plan.UserId,

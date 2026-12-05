@@ -19,7 +19,8 @@ param(
     [switch] $CompositionBoundary,
     [switch] $BaselineRibbon,
     [switch] $LookupBoundary,
-    [switch] $TaskTypeContext
+    [switch] $TaskTypeContext,
+    [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch')][string] $TaskTypeEdit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +40,10 @@ if ($LookupBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -o
 if ($TaskTypeContext -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary)) {
     throw 'TaskTypeContext requires -Working and its own synthetic fixture.'
+}
+if ($TaskTypeEdit -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
+        $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or $TaskTypeContext)) {
+    throw 'TaskTypeEdit requires -Working and its own synthetic fixture.'
 }
 if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
     throw 'Run -ViewAdmission with -Working against a fresh synthetic project.'
@@ -64,7 +69,8 @@ if ($VerifyProtectedRibbon -and (!$ResumeExternalFileDrift -or $VerifyLegacyText
 $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
 $resumeTitleHistory = $TitleRange -eq 'RevokedRedo'
-$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift
+$resumeTypeActivation = $TaskTypeEdit -eq 'Activate'
+$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -89,6 +95,8 @@ $driver = Join-Path $out 'ManagedJournalSmoke.exe'
 $viewDriver = Join-Path $out 'ProjectJournalViewSmoke.exe'
 $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' } elseif ($resumeLegacy) {
     'legacy-environment.json'
+} elseif ($resumeTypeActivation) {
+    'type-activation-environment.json'
 } elseif ($resumeTitleRange) {
     'title-range-resume-environment.json'
 } elseif ($resumeTitleHistory) {
@@ -97,7 +105,7 @@ $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' }
     'view-admission-environment.json'
 } else { 'native-environment.json' })
 if ($resume) {
-    $requiredReport = if ($resumeLegacy -or $ResumeExternalFileDrift) { 'working-online.report.json' } elseif ($resumeTitleRange) {
+    $requiredReport = if ($resumeLegacy -or $ResumeExternalFileDrift -or $resumeTypeActivation) { 'working-online.report.json' } elseif ($resumeTitleRange) {
         'working-title-range.report.json'
     } elseif ($resumeTitleHistory) {
         'working-title-history.report.json'
@@ -130,7 +138,7 @@ if ($ViewAdmission) {
     if ($LASTEXITCODE -ne 0) { throw 'The view admission driver did not compile.' }
 }
 if (!$resume) {
-    $prepareArguments = if ($TaskTypeContext) {
+    $prepareArguments = if ($TaskTypeContext -or $TaskTypeEdit) {
         $typeFixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
         if (!$typeFixture.Working -or [string]::IsNullOrWhiteSpace($typeFixture.TaskTypeCode)) {
             throw 'A working synthetic fixture with a published task type code is required.'
@@ -251,6 +259,27 @@ try {
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $offlineExit = Invoke-NativeProbe 'working-type-context-offline' $draft
         if ($offlineExit -ne 0) { throw 'The offline Project edit using the pinned task type failed.' }
+    } elseif ($TaskTypeEdit) {
+        $onlineMode = if ($resumeTypeActivation) { 'working-type-activate' } else { 'working-online' }
+        $managedExit = Invoke-NativeProbe $onlineMode $draft
+        if ($managedExit -ne 0) { throw 'The typed Project journal could not be initialized.' }
+        if ($TaskTypeEdit -ne 'Seed') {
+            $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+            $offlineExit = Invoke-NativeProbe 'working-type-edit-offline' $draft
+            if ($offlineExit -ne 0) { throw 'The native task type edit did not save and queue offline.' }
+            if ($TaskTypeEdit -eq 'ReceiptMismatch') {
+                if ((Invoke-NativeProbe 'working-type-receipt' $draft) -ne 0) {
+                    throw 'localhost did not issue the test receipt.'
+                }
+            }
+            $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+            $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'1')
+            $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $token } -ContentType 'application/json' -Body '{"type":null}' -TimeoutSec 15
+            if ($modified.data.type) { throw 'The concurrent task type change did not persist.' }
+            $followup = if ($TaskTypeEdit -eq 'ReceiptMismatch') { 'working-type-receipt-mismatch' } else { 'working-type-edit-conflict' }
+            $conflictExit = Invoke-NativeProbe $followup $draft
+            if ($conflictExit -ne 0) { throw "The native probe failed in $followup." }
+        }
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($ExternalFileDrift) {
@@ -326,6 +355,7 @@ try {
         BaselineRibbon = [bool]$BaselineRibbon
         LookupBoundary = [bool]$LookupBoundary
         TaskTypeContext = [bool]$TaskTypeContext
+        TaskTypeEdit = $TaskTypeEdit
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

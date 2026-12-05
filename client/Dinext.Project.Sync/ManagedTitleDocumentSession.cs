@@ -15,10 +15,15 @@ public interface IManagedTitleDocument
     PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected);
 }
 
+public interface IManagedTaskTypeDocument : IManagedTitleDocument
+{
+    void SetTaskType(string taskId, string? typeId);
+}
+
 internal sealed class ManagedTitleProposal
 {
     public ManagedTitleProposal(string taskId, string originalTitle, string proposedTitle, string beforeFingerprint,
-        string afterFingerprint, int? row = null)
+        string afterFingerprint, int? row = null, IReadOnlyDictionary<string, string?>? nativeTaskTypes = null)
     {
         TaskId = taskId;
         OriginalTitle = originalTitle;
@@ -26,6 +31,7 @@ internal sealed class ManagedTitleProposal
         BeforeFingerprint = beforeFingerprint;
         AfterFingerprint = afterFingerprint;
         Row = row;
+        NativeTaskTypes = nativeTaskTypes;
     }
 
     public string TaskId { get; }
@@ -34,28 +40,38 @@ internal sealed class ManagedTitleProposal
     public string BeforeFingerprint { get; }
     public string AfterFingerprint { get; }
     public int? Row { get; }
+    public IReadOnlyDictionary<string, string?>? NativeTaskTypes { get; }
 }
 
 public sealed class ManagedTitleDocumentState
 {
     private readonly string _nonTitleFingerprint;
     private readonly SortedDictionary<string, string> _titles;
+    private readonly SortedDictionary<string, string?>? _taskTypes;
 
     public string Fingerprint { get; }
     public IReadOnlyDictionary<string, string> Titles { get; }
+    public IReadOnlyDictionary<string, string?>? TaskTypes { get; }
 
-    public ManagedTitleDocumentState(string nonTitleFingerprint, IReadOnlyDictionary<string, string> titles)
-        : this(nonTitleFingerprint, OrderTitles(titles))
+    public ManagedTitleDocumentState(string nonTitleFingerprint, IReadOnlyDictionary<string, string> titles,
+        IReadOnlyDictionary<string, string?>? taskTypes = null)
+        : this(nonTitleFingerprint, Order(titles), taskTypes is null ? null : Order(taskTypes))
     {
     }
 
-    private ManagedTitleDocumentState(string nonTitleFingerprint, SortedDictionary<string, string> titles)
+    private ManagedTitleDocumentState(string nonTitleFingerprint, SortedDictionary<string, string> titles,
+        SortedDictionary<string, string?>? taskTypes)
     {
         _nonTitleFingerprint = JournalValue.Required(nonTitleFingerprint, nameof(nonTitleFingerprint));
         _titles = titles;
+        _taskTypes = taskTypes;
         Titles = new ReadOnlyDictionary<string, string>(_titles);
+        if (taskTypes is not null)
+            TaskTypes = new ReadOnlyDictionary<string, string?>(taskTypes);
 
-        var model = JsonSerializer.SerializeToUtf8Bytes(new { nonTitleFingerprint, titles });
+        var model = taskTypes is null
+            ? JsonSerializer.SerializeToUtf8Bytes(new { nonTitleFingerprint, titles })
+            : JsonSerializer.SerializeToUtf8Bytes(new { nonTitleFingerprint, titles, taskTypes });
         using var sha256 = SHA256.Create();
         Fingerprint = BitConverter.ToString(sha256.ComputeHash(model)).Replace("-", "").ToLowerInvariant();
     }
@@ -70,13 +86,27 @@ public sealed class ManagedTitleDocumentState
     internal ManagedTitleDocumentState WithTitle(string taskId, string title)
     {
         var titles = new SortedDictionary<string, string>(_titles, StringComparer.Ordinal) { [taskId] = title };
-        return new ManagedTitleDocumentState(_nonTitleFingerprint, titles);
+        return new ManagedTitleDocumentState(_nonTitleFingerprint, titles, _taskTypes);
     }
 
-    private static SortedDictionary<string, string> OrderTitles(IReadOnlyDictionary<string, string> titles)
+    internal string? TaskTypeOf(string taskId)
     {
-        var ordered = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (var entry in titles)
+        if (_taskTypes is null || string.IsNullOrEmpty(taskId) || !_taskTypes.TryGetValue(taskId, out var typeId))
+            throw new JournalException("task_type_context_unavailable");
+        return typeId;
+    }
+
+    internal ManagedTitleDocumentState WithTaskType(string taskId, string? typeId)
+    {
+        TaskTypeOf(taskId);
+        var taskTypes = new SortedDictionary<string, string?>(_taskTypes!, StringComparer.Ordinal) { [taskId] = typeId };
+        return new ManagedTitleDocumentState(_nonTitleFingerprint, _titles, taskTypes);
+    }
+
+    private static SortedDictionary<string, TValue> Order<TValue>(IReadOnlyDictionary<string, TValue> values)
+    {
+        var ordered = new SortedDictionary<string, TValue>(StringComparer.Ordinal);
+        foreach (var entry in values)
             ordered.Add(entry.Key, entry.Value);
         return ordered;
     }
@@ -95,7 +125,7 @@ public sealed class ManagedTitleDocumentSession
 
     /// <summary>Open from the native document and its independently read persisted checkpoint.</summary>
     public ManagedTitleDocumentSession(ScopedJournal journal, ManagedTitleWorkflow workflow,
-        IManagedTitleDocument document, PlanCheckpoint persistedCheckpoint)
+        IManagedTitleDocument document, PlanCheckpoint persistedCheckpoint, bool promoteActivationAuthority = true)
     {
         _workflow = workflow ?? throw new ArgumentNullException(nameof(workflow));
         _document = document ?? throw new ArgumentNullException(nameof(document));
@@ -103,7 +133,7 @@ public sealed class ManagedTitleDocumentSession
         if (_document.Capture().Fingerprint != persistedCheckpoint.Fingerprint)
             throw new JournalException("checkpoint_mismatch");
 
-        Recovery = _workflow.OpenDocument(journal, persistedCheckpoint);
+        Recovery = _workflow.OpenDocument(journal, persistedCheckpoint, promoteActivationAuthority);
         if (Recovery == RecoveryResult.ReconciliationRequired)
             throw new JournalException("reconciliation_required");
     }
@@ -114,7 +144,33 @@ public sealed class ManagedTitleDocumentSession
         var before = _document.Capture();
         var originalTitle = before.TitleOf(taskId);
         var expected = before.WithTitle(taskId, title);
-        ApplyTitles(new[] { new ManagedTitleProposal(taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint) });
+        ApplyTitles(new[] { new ManagedTitleProposal(taskId, originalTitle, title, before.Fingerprint, expected.Fingerprint,
+            nativeTaskTypes: before.TaskTypes) });
+    }
+
+    public void SetTaskType(string taskId, string? typeId, string? title = null)
+    {
+        EnsureActive();
+        if (_document is not IManagedTaskTypeDocument typedDocument)
+            throw new JournalException("task_type_context_unavailable");
+
+        var before = _document.Capture();
+        var originalType = before.TaskTypeOf(taskId);
+        var originalTitle = before.TitleOf(taskId);
+        var proposedTitle = title ?? originalTitle;
+        var after = before.WithTaskType(taskId, typeId).WithTitle(taskId, proposedTitle);
+        var operationId = _workflow.PrepareTaskType(_sessionId, taskId, originalType, typeId, originalTitle,
+            proposedTitle, before.Fingerprint, after.Fingerprint);
+        _requiresRecovery = true;
+        _workflow.VerifyApplyAuthority();
+        typedDocument.SetTaskType(taskId, typeId);
+        if (originalTitle != proposedTitle)
+        {
+            _workflow.VerifyApplyAuthority();
+            _document.Rename(taskId, proposedTitle);
+        }
+        _workflow.MarkApplied(_sessionId, operationId, _document.Capture().Fingerprint);
+        _requiresRecovery = false;
     }
 
     /// <summary>Validates and records the entire ordered set before changing any title in Project.</summary>
@@ -143,7 +199,8 @@ public sealed class ManagedTitleDocumentSession
                 continue;
 
             var expected = state.WithTitle(taskId, title);
-            proposals.Add(new ManagedTitleProposal(taskId, originalTitle, title, state.Fingerprint, expected.Fingerprint, row));
+            proposals.Add(new ManagedTitleProposal(taskId, originalTitle, title, state.Fingerprint, expected.Fingerprint,
+                row, state.TaskTypes));
             state = expected;
         }
         if (proposals.Count != 0)
@@ -201,12 +258,7 @@ public sealed class ManagedTitleDocumentSession
         var (checkpoint, transition) = _workflow.StageSavedTitleHistory(_sessionId, Checkpoint, action, _document.Capture());
         _requiresRecovery = true;
         foreach (var update in transition.Updates)
-        {
-            _workflow.VerifyApplyAuthority();
-            _document.Rename(update.TaskId, update.Title);
-            if (_document.Capture().Fingerprint != update.AfterFingerprint)
-                throw new JournalException("checkpoint_mismatch");
-        }
+            ApplySavedTask(_workflow, update.TaskId, update.Title, update.ChangesType, update.TypeId, update.AfterFingerprint);
         _workflow.VerifyApplyAuthority();
         PersistCheckpoint(_workflow, checkpoint);
         return transition.Updates.Length;
@@ -219,8 +271,10 @@ public sealed class ManagedTitleDocumentSession
         var preview = freshWorkflow.ReadConflict(rejectedBatchId, Checkpoint);
         foreach (var entry in preview.Entries)
         {
-            if (document.TitleOf(entry.TaskId) != entry.LocalTitle)
+            if (entry.HasTitle && document.TitleOf(entry.TaskId) != entry.LocalTitle)
                 throw new JournalException("title_baseline_mismatch");
+            if (entry.TaskType is { } taskType && document.TaskTypeOf(entry.TaskId) != taskType.LocalTypeId)
+                throw new JournalException("task_type_baseline_mismatch");
         }
         return preview;
     }
@@ -241,10 +295,7 @@ public sealed class ManagedTitleDocumentSession
         {
             if (update.BeforeFingerprint == update.AfterFingerprint)
                 continue;
-            freshWorkflow.VerifyApplyAuthority();
-            _document.Rename(update.TaskId, update.Title);
-            if (_document.Capture().Fingerprint != update.AfterFingerprint)
-                throw new JournalException("checkpoint_mismatch");
+            ApplySavedTask(freshWorkflow, update.TaskId, update.Title, update.ChangesType, update.TypeId, update.AfterFingerprint);
         }
         freshWorkflow.VerifyApplyAuthority();
         if (_document.Capture().Fingerprint != checkpoint.Fingerprint)
@@ -252,6 +303,26 @@ public sealed class ManagedTitleDocumentSession
         PersistCheckpoint(freshWorkflow, checkpoint);
         _workflow = freshWorkflow;
         return resolution.ReplacementBatchId is { } id ? freshWorkflow.ReadReplacement(id) : null;
+    }
+
+    private void ApplySavedTask(ManagedTitleWorkflow workflow, string taskId, string title,
+        bool changesType, string? typeId, string expectedFingerprint)
+    {
+        var state = _document.Capture();
+        if (changesType && state.TaskTypeOf(taskId) != typeId)
+        {
+            if (_document is not IManagedTaskTypeDocument typedDocument)
+                throw new JournalException("task_type_context_unavailable");
+            workflow.VerifyApplyAuthority();
+            typedDocument.SetTaskType(taskId, typeId);
+        }
+        if (state.TitleOf(taskId) != title)
+        {
+            workflow.VerifyApplyAuthority();
+            _document.Rename(taskId, title);
+        }
+        if (_document.Capture().Fingerprint != expectedFingerprint)
+            throw new JournalException("checkpoint_mismatch");
     }
 
     private ManagedTitleDocumentState CaptureConflictDocument(ManagedTitleWorkflow freshWorkflow)

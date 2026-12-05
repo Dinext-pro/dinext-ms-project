@@ -171,8 +171,7 @@ namespace Dinext.Project.AddIn
 
         private void BeforeTaskChange(MSP.Task task, MSP.PjField field, object value, MSP.EventInfo info)
         {
-            var action = field == MSP.PjField.pjTaskName ? "Task.Name"
-                : field == MSP.PjField.pjTaskText8 ? "Task.Text8" : "Task.Change";
+            var action = ManagedMppDocument.TaskFieldAction(field);
             if (Read(() => task?.UniqueID) is int uniqueId)
                 Before(TaskPlan(task, uniqueId), action, info, (int)field, uniqueId, value);
         }

@@ -30,6 +30,8 @@ namespace Dinext.Project.AddIn
         public string CalendarFingerprint { get; set; }
         public Dictionary<int, string> ProtectedTaskText { get; set; }
         public string TaskLookupFingerprint { get; set; }
+        public ManagedMppTaskTypes TaskTypes { get; set; }
+        public Dictionary<int, string> TypedProtectedTaskText { get; set; }
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
@@ -39,24 +41,31 @@ namespace Dinext.Project.AddIn
             RequireNewBinding(project, path);
             var taskIds = ParseMapping(mapping);
             var local = ManagedMppDocument.CaptureDraft(project, taskIds);
-            var calendarFingerprint = MppCalendarFingerprint.Capture(project);
-            var protectedTaskText = ManagedMppDocument.CaptureTaskText(project);
-            var taskLookupFingerprint = ManagedMppDocument.CaptureTaskLookup(project);
             using var server = new ProjectJournalServer(site, token);
             var current = server.Run(() => server.Client.GetSnapshotAsync(projectId));
             ProjectJournalHost.VerifyTitles(local, current);
             var profile = server.Run(() => server.Client.GetEffectiveProfileAsync(projectId, "managed-plan", profileId));
             var plan = server.Run(() => server.Client.BindPlanAsync(projectId));
             var authorization = server.Run(() => server.Client.GetManagedSnapshotAsync(projectId, plan.PlanId, profile.ProfileId));
-            ProjectJournalHost.VerifyTitles(local, authorization.Snapshot);
-            ManagedMppDocument.VerifyTaskTypeContext(project, taskIds, authorization);
-            return new ProjectJournalConnection
+            var connection = new ProjectJournalConnection
             {
                 Site = new Uri(site).AbsoluteUri, ProjectId = projectId, ProfileId = profile.ProfileId,
                 SiteId = authorization.SiteId, UserId = authorization.UserId, PlanId = plan.PlanId,
-                TaskIds = taskIds, Token = token, CalendarFingerprint = calendarFingerprint,
-                ProtectedTaskText = protectedTaskText, TaskLookupFingerprint = taskLookupFingerprint,
+                TaskIds = taskIds, Token = token,
             };
+            connection.PinNewDocument(project, authorization);
+            return connection;
+        }
+
+        internal void PinNewDocument(MSP.Project project, ManagedPlanSnapshot snapshot)
+        {
+            ProjectJournalHost.VerifyTitles(ManagedMppDocument.CaptureDraft(project, TaskIds), snapshot.Snapshot);
+            ManagedMppDocument.VerifyTaskTypeContext(project, TaskIds, snapshot);
+            TaskTypes = ManagedMppTaskTypes.Bind(project, TaskIds, snapshot);
+            CalendarFingerprint = MppCalendarFingerprint.Capture(project);
+            ProtectedTaskText = ManagedMppDocument.CaptureTaskText(project);
+            TypedProtectedTaskText = TaskTypes == null ? null : ManagedMppDocument.CaptureTaskText(project, TaskTypes);
+            TaskLookupFingerprint = ManagedMppDocument.CaptureTaskLookup(project);
         }
 
         internal static void RequireNewBinding(MSP.Project project, string path)

@@ -310,6 +310,47 @@ internal static partial class ManagedJournalSmoke
                 offline: mode == "working-type-context-offline");
             return;
         }
+        if (mode == "working-type-edit-offline" || mode == "working-type-edit-conflict")
+        {
+            CheckTaskTypeEdit(app, path, service, config, proof, offline: mode == "working-type-edit-offline");
+            return;
+        }
+        if (mode == "working-type-receipt" || mode == "working-type-receipt-mismatch")
+        {
+            Check((string)Call(service, "OpenOffline") == "Unchanged", "the journal initially used its saved snapshot", proof);
+            if (mode == "working-type-receipt")
+            {
+                Check(DeliverWithRetry(service) == "ReceiptStored", "localhost issued a receipt for the saved type", proof);
+                return;
+            }
+            var before = ReadSavedBytes(path);
+            Reject("расходится с MPP", () => Call(service, "Confirm"));
+            Reject("действующим снимком", () => Call(service, "SetTaskType", Uid, (string)config["TaskTypeCode"], null));
+            Check((Task(app).Text12 ?? "") == (string)config["OtherTaskTypeCode"] &&
+                (string)Call(service, "States") == "Retired,Queued", "receipt mismatch preserved the MPP value and queued edit", proof);
+            Check(ReadSavedBytes(path).SequenceEqual(before), "the rejected receipt confirmation left MPP bytes intact", proof);
+            Check(app.FileCloseEx(Save: Discard), "closed the MPP with an invalidated snapshot", proof);
+            Call(service, "DetachClosedDocument");
+            Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+                (string)Call(service, "OpenOffline") == "OfflineSnapshotUnavailable" &&
+                (Task(app).Text12 ?? "") == (string)config["OtherTaskTypeCode"],
+                "the invalidated authority was rejected at offline reopen", proof);
+            return;
+        }
+        if (mode == "working-type-activate")
+        {
+            var before = ReadSavedBytes(path);
+            Check((string)Call(service, "Open") == "Unchanged" && Task(app).Name == "Initial" &&
+                Task(app).Text12 == (string)config["TaskTypeCode"], "the legacy MPP reopened without changing task values", proof);
+            if (ReadSavedBytes(path).SequenceEqual(before))
+            {
+                Call(service, "Save");
+                before = ReadSavedBytes(path);
+                Check((string)Call(service, "RefreshOnline") == "Unchanged", "the saved legacy MPP refreshed its authorization", proof);
+            }
+            Check(!ReadSavedBytes(path).SequenceEqual(before), "the legacy MPP persisted a typed checkpoint", proof);
+            return;
+        }
         if (mode == "working-online")
         {
             if (!app.ActiveProject.Saved)
@@ -672,6 +713,84 @@ internal static partial class ManagedJournalSmoke
         Check(!ReadSavedBytes(path).SequenceEqual(before), "the validated title was saved in the linked MPP", proof);
         if (offline)
             Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "the titles were queued from the local snapshot", proof);
+    }
+
+    private static void CheckTaskTypeEdit(MSP.Application app, string path, object service, Dictionary<string, object> config,
+        List<string> proof, bool offline)
+    {
+        var original = (string)config["TaskTypeCode"];
+        var changed = (string)config["OtherTaskTypeCode"];
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+            (string)Call(service, "OpenOffline") == "Unchanged", "the typed journal reopened from the local snapshot", proof);
+        if (offline)
+        {
+            Check(Task(app).Text12 == original, "the persisted MPP contained the original code", proof);
+            TryNative(() => { Task(app).Text12 = "Outside the journal"; });
+            Check(Task(app).Text12 == original, "a native untracked type write was canceled", proof);
+            Reject("type_id_invalid", () => Call(service, "SetTaskType", Uid, "not-a-visible-task-type", null));
+            Reject("required", () => Call(service, "SetTaskType", Uid, "", "Requires type"));
+            Check(Task(app).Text12 == original && Task(app).Name == "Initial" &&
+                (string)Call(service, "States") == "", "invalid and incomplete changes were rejected before mutation", proof);
+            Call(service, "SetTaskType", Uid, changed, null);
+            Check(Task(app).Text12 == changed && (string)Call(service, "States") == "Applied",
+                "the journal changed the mapped native Text12 value", proof);
+            Call(service, "Save");
+            Check((int)Call(service, "UndoSavedTitles") == 1 && Task(app).Text12 == original,
+                "journal undo restored the persisted type", proof);
+            Check((int)Call(service, "RedoSavedTitles") == 1 && Task(app).Text12 == changed,
+                "journal redo reapplied the persisted type", proof);
+            Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "the saved type was queued from the local snapshot", proof);
+            return;
+        }
+
+        Check(Task(app).Text12 == changed, "a new Project process read the changed type from the MPP", proof);
+        var rejected = DeliverWithRetry(service);
+        Check(rejected == "Conflict/stale_revision" || rejected == "Conflict/stale_task",
+            "localhost rejected the stale type update", proof);
+        var entries = new JavaScriptSerializer().Deserialize<Dictionary<string, object>[]>((string)Call(service, "PreviewConflict"));
+        var task = entries.Single();
+        var types = (Dictionary<string, object>)task["TaskType"];
+        Check(!(bool)task["HasTitle"] && (string)types["BaseTypeId"] == original &&
+            (string)types["LocalTypeId"] == changed && types["ServerTypeId"] == null,
+            "the type conflict showed the base, local and server values", proof);
+
+        var choice = (string)config["Choice"];
+        var expected = choice == "KeepLocal" ? changed : choice == "UseCorrected" ? original : "";
+        var replacement = (string)Call(service, "ResolveTaskTypeConflict", (string)task["TaskId"], choice,
+            choice == "UseCorrected" ? original : "");
+        Check((Task(app).Text12 ?? "") == expected, "the chosen code was written to the native MPP", proof);
+        if (choice == "UseServer")
+        {
+            Check(replacement == "", "adopting the server type did not queue another write", proof);
+        }
+        else
+        {
+            if (choice == "UseCorrected")
+            {
+                Call(service, "SetTaskType", Uid, changed, null);
+                Call(service, "Save");
+                Check(Task(app).Text12 == changed, "a later type edit was saved while the corrected batch was queued", proof);
+            }
+            Check(Guid.TryParse(replacement, out _) && DeliverWithRetry(service) == "ReceiptStored",
+                "the new type update received a localhost receipt", proof);
+            Call(service, "Confirm");
+            var states = (string)Call(service, "States");
+            if (choice == "UseCorrected")
+            {
+                Check(states.EndsWith("Acknowledged,Saved", StringComparison.Ordinal),
+                    "the corrected receipt was confirmed and the later saved type stayed pending", proof);
+                Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && DeliverWithRetry(service) == "ReceiptStored",
+                    "the later type edit used the acknowledged version and received its own receipt", proof);
+                Call(service, "Confirm");
+                expected = changed;
+            }
+            Check(((string)Call(service, "States")).EndsWith("Acknowledged", StringComparison.Ordinal),
+                "the receipts matched the persisted MPP and the authenticated server snapshot", proof);
+        }
+        Check(app.FileCloseEx(Save: Discard), "closed the resolved MPP", proof);
+        Call(service, "DetachClosedDocument");
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            (Task(app).Text12 ?? "") == expected, "reopened the resolved type from the native MPP", proof);
     }
 
     private static void CheckLookupBoundary(MSP.Application app, string path, object service, List<string> proof)

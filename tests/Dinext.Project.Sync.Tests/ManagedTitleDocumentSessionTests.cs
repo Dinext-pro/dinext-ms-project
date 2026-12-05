@@ -95,6 +95,294 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
     }
 
     [Fact]
+    public void ManagedTaskTypeAndTitleUseOneSavedTaskVersion()
+    {
+        var document = NewTaskTypeDocument();
+        var (session, workflow) = Open(document);
+        document.BeforeTypeChange = () =>
+        {
+            var prepared = Assert.Single(Journal.ReadEdits());
+            Assert.Equal(EditState.Prepared, prepared.State);
+            Assert.Equal(new[] { "task.title", "task.type" }, prepared.Change.Fields.Select(field => field.FieldKey));
+        };
+
+        session.SetTaskType("T1", "work-restricted", "Revised");
+        session.Save();
+
+        var reopened = document.Reopen();
+        Assert.Equal("work-restricted", reopened.Capture().TaskTypes!["T1"]);
+        Assert.Equal("Revised", reopened.Title);
+        var batch = workflow.FreezeNextSaved(Guid.NewGuid())!;
+        using var request = JsonDocument.Parse(batch.RequestJson);
+        var operation = Assert.Single(request.RootElement.GetProperty("operations").EnumerateArray());
+        Assert.Equal("task-version", operation.GetProperty("expectedVersion").GetString());
+        Assert.Equal("Revised", operation.GetProperty("title").GetString());
+        Assert.Equal("work-restricted", operation.GetProperty("typeId").GetString());
+    }
+
+    [Fact]
+    public void TypeGrantIsIndependentAndClearIsARealPatch()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.EditableTaskIds = ["T2"];
+        var (session, workflow) = Open(document);
+
+        AssertCode("offline_edit_forbidden", () => session.SetTaskType("T2", "work-restricted"));
+        AssertCode("offline_edit_forbidden", () => session.SetTaskType("T1", null, "Revised"));
+        AssertCode("type_id_invalid", () => session.SetTaskType("T1", "Restricted"));
+        Assert.Empty(Journal.ReadEdits());
+        Assert.Equal("work-allowed", document.Capture().TaskTypes!["T1"]);
+
+        session.SetTaskType("T1", null);
+        session.Save();
+        var batch = workflow.FreezeNextSaved(Guid.NewGuid())!;
+        using var request = JsonDocument.Parse(batch.RequestJson);
+        var operation = Assert.Single(request.RootElement.GetProperty("operations").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, operation.GetProperty("typeId").ValueKind);
+        Assert.False(operation.TryGetProperty("title", out _));
+        Assert.Null(document.Reopen().Capture().TaskTypes!["T1"]);
+    }
+
+    [Fact]
+    public void TypeChangeChecksTheFinalTitleAndLaterTitlesUseTheLocalType()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.EffectiveProfile.Profile.Rules =
+        [
+            new() { Id = "title-domain", Field = "task.caption", Operator = "oneOf", Version = 1,
+                Severity = "block", Parameters = JsonSerializer.SerializeToElement(new { values = new[] { "Original", "Revised" } }) },
+            new() { Id = "type-domain", Field = "task.workType", Operator = "oneOf", Version = 1,
+                Severity = "block", Parameters = JsonSerializer.SerializeToElement(new { values = new[] { "Allowed", "Restricted" } }) },
+        ];
+        var (session, workflow) = Open(document);
+
+        AssertCode("value_not_allowed", () => session.SetTaskType("T1", "work-restricted", "Forbidden"));
+        Assert.Empty(Journal.ReadEdits());
+        session.SetTaskType("T1", "work-restricted");
+        session.Rename("T1", "Revised");
+        session.Save();
+        Assert.NotNull(workflow.FreezeNextSaved(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public void CompoundEditChecksTypeAndTitleTogether()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.EffectiveProfile.Profile.Rules =
+        [
+            new() { Id = "type-required", Field = "task.workType", Operator = "requiredWhen", Version = 1,
+                Severity = "block", Parameters = JsonSerializer.SerializeToElement(new { field = "task.caption", equals = "Revised" }) },
+        ];
+        var (session, _) = Open(document);
+        session.SetTaskType("T1", null);
+
+        AssertCode("required", () => session.Rename("T1", "Revised"));
+        Assert.Equal("Original", document.Title);
+        Assert.Single(Journal.ReadEdits());
+
+        session.SetTaskType("T1", "work-restricted", "Revised");
+        session.Save();
+        Assert.Equal("Revised", document.Reopen().Title);
+        Assert.Equal("work-restricted", document.Reopen().Capture().TaskTypes!["T1"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TypeActivationRecoversFromTheCheckpointFormatThatReachedDisk(bool newCheckpointSaved)
+    {
+        var document = NewTaskTypeDocument();
+        var typeValues = document.TaskTypes;
+        var newFingerprint = document.Capture().Fingerprint;
+        document.TaskTypes = null;
+        var original = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        var journal = Journal;
+        var (_, workflow) = Open(document, journal: journal, enableTaskType: false);
+        var pending = workflow.BeginTaskTypeActivation(Guid.NewGuid(), original, newFingerprint)!;
+        if (newCheckpointSaved)
+        {
+            document.TaskTypes = typeValues;
+            document.SaveCheckpoint(pending);
+        }
+
+        var reopened = document.Reopen();
+        var (session, _) = Open(reopened, journal: journal, enableTaskType: newCheckpointSaved);
+        Assert.Equal(newCheckpointSaved ? RecoveryResult.SaveCompleted : RecoveryResult.Unchanged, session.Recovery);
+        Assert.Equal(newCheckpointSaved ? pending.Id : original.Id, session.Checkpoint.Id);
+        Assert.Empty(journal.ReadEdits());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TypeActivationOnlyPromotesStillAuthorizedOfflineCredentials(bool revokeBeforeRecovery)
+    {
+        var document = NewTaskTypeDocument();
+        var newFingerprint = document.Capture().Fingerprint;
+        document.TaskTypes = null;
+        var original = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        var journal = Journal;
+        var (_, legacy) = Open(document, journal: journal, enableTaskType: false);
+        var pending = legacy.BeginTaskTypeActivation(Guid.NewGuid(), original, newFingerprint)!;
+        var clock = new VerifiedServerClock();
+        clock.SetServerTime(_snapshot.ServerTime);
+        var typed = new ManagedTitleWorkflow(journal, _snapshot, clock, enableTaskType: true);
+        var generation = journal.ReadManagedAuthorityGeneration(legacy.Policy, _snapshot.ServerTime, clock);
+        AssertCode("snapshot_changed", () =>
+            journal.VerifyOfflineManagedAuthority(typed.Policy, _snapshot.ServerTime, generation, clock));
+        Assert.False(journal.RecoverTaskTypeActivation(original));
+        if (revokeBeforeRecovery)
+            journal.InvalidateSnapshot();
+
+        Assert.True(journal.RecoverTaskTypeActivation(pending));
+        Assert.Equal(RecoveryResult.Unchanged, journal.Recover(pending));
+        if (revokeBeforeRecovery)
+            AssertCode("snapshot_invalidated", () =>
+                journal.VerifyOfflineManagedAuthority(typed.Policy, _snapshot.ServerTime, generation, clock));
+        else
+            journal.VerifyOfflineManagedAuthority(typed.Policy, _snapshot.ServerTime, generation, clock);
+    }
+
+    [Fact]
+    public void OnlineRecoveryCompletesTheCheckpointWithoutPromotingSupersededAuthority()
+    {
+        var document = NewTaskTypeDocument();
+        var typed = document.TaskTypes;
+        var fingerprint = document.Capture().Fingerprint;
+        document.TaskTypes = null;
+        var original = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        var journal = Journal;
+        var (_, legacy) = Open(document, journal: journal, enableTaskType: false);
+        var staged = legacy.BeginTaskTypeActivation(Guid.NewGuid(), original, fingerprint)!;
+        document.TaskTypes = typed;
+        document.SaveCheckpoint(staged);
+        _snapshot.ServerTime = Now.AddMinutes(1);
+        _snapshot.ValidFrom = _snapshot.ServerTime;
+        _snapshot.TaskTypes!.EditableTaskIds = [];
+        var clock = new VerifiedServerClock();
+        clock.SetServerTime(_snapshot.ServerTime);
+        var fresh = new ManagedTitleWorkflow(journal, _snapshot, clock, enableTaskType: true);
+
+        var reopened = new ManagedTitleDocumentSession(journal, fresh, document.Reopen(), staged,
+            promoteActivationAuthority: false);
+
+        Assert.Equal(RecoveryResult.SaveCompleted, reopened.Recovery);
+        Assert.DoesNotContain("task.type", journal.ReadSnapshot()!.EditableFields);
+        fresh.AcceptSnapshot();
+        AssertCode("offline_edit_forbidden", () => reopened.SetTaskType("T1", null));
+    }
+
+    [Fact]
+    public void TypeActivationPreservesAQueuedLegacyEdit()
+    {
+        var document = NewTaskTypeDocument();
+        var newFingerprint = document.Capture().Fingerprint;
+        document.TaskTypes = null;
+        document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        var (session, workflow) = Open(document, enableTaskType: false);
+        session.Rename("T1", "Already queued");
+        var saved = session.Save();
+        var batch = workflow.FreezeNextSaved(Guid.NewGuid());
+
+        Assert.Null(workflow.BeginTaskTypeActivation(Guid.NewGuid(), saved, newFingerprint));
+        Assert.Equal(batch!.BatchId, Journal.ReadOpenBatch()?.BatchId);
+    }
+
+    [Fact]
+    public void CompoundTypeEditCanBeUndoneAndRedoneAsOneSavedMutation()
+    {
+        var document = NewTaskTypeDocument();
+        var (session, workflow) = Open(document);
+        session.SetTaskType("T1", "work-restricted", "Revised");
+        session.Save();
+
+        Assert.Equal(1, session.UndoSavedTitles());
+        Assert.Equal("work-allowed", document.Reopen().Capture().TaskTypes!["T1"]);
+        Assert.Equal("Original", document.Reopen().Title);
+        Assert.Null(workflow.FreezeNextSaved(Guid.NewGuid()));
+        Assert.Equal(1, session.RedoSavedTitles());
+        Assert.Equal("work-restricted", document.Reopen().Capture().TaskTypes!["T1"]);
+        Assert.Equal("Revised", document.Reopen().Title);
+        Assert.NotNull(workflow.FreezeNextSaved(Guid.NewGuid()));
+    }
+
+    [Theory]
+    [InlineData(TitleConflictResolution.KeepLocal, null, "work-restricted")]
+    [InlineData(TitleConflictResolution.UseServer, null, null)]
+    [InlineData(TitleConflictResolution.UseCorrected, "work-allowed", "work-allowed")]
+    public void ResolvesLocalTypeAgainstNewServerValue(TitleConflictResolution resolution, string? corrected, string? expected)
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.EditableTaskIds = ["T2"];
+        var journal = Journal;
+        var (session, workflow) = Open(document, journal: journal);
+        session.SetTaskType("T1", "work-restricted");
+        session.Save();
+        var rejected = workflow.FreezeNextSaved(Guid.NewGuid())!;
+        journal.RecordConflict(rejected.BatchId, "stale_revision");
+        _snapshot.TaskTypes!.Values = new Dictionary<string, string?> { ["T1"] = null, ["T2"] = null };
+        var fresh = Refresh(journal);
+        var preview = session.PreviewConflict(fresh, rejected.BatchId);
+        var entry = Assert.Single(preview.Entries);
+        Assert.False(entry.HasTitle);
+        var types = Assert.IsType<ManagedTaskTypeConflictValues>(entry.TaskType);
+        Assert.Equal(("work-allowed", "work-restricted", null), (types.BaseTypeId, types.LocalTypeId, types.ServerTypeId));
+
+        var replacement = session.ResolveConflict(fresh, preview, [new("T1", TitleConflictResolution.UseServer,
+            taskType: new ManagedTaskTypeConflictChoice(resolution, corrected))]);
+
+        Assert.Equal(expected, document.Reopen().Capture().TaskTypes!["T1"]);
+        Assert.Equal("Original", document.Reopen().Title);
+        Assert.Equal(EditState.Retired, journal.ReadEdits()[0].State);
+        if (resolution == TitleConflictResolution.UseServer)
+        {
+            Assert.Null(replacement);
+        }
+        else
+        {
+            using var request = JsonDocument.Parse(Assert.IsType<FrozenBatch>(replacement).RequestJson);
+            var operation = Assert.Single(request.RootElement.GetProperty("operations").EnumerateArray());
+            Assert.Equal(expected, operation.GetProperty("typeId").GetString());
+            Assert.False(operation.TryGetProperty("title", out _));
+        }
+    }
+
+    [Fact]
+    public void ATitleConflictDoesNotChangeTheTypeWithoutAnAuthorizedTypeChoice()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.TaskTypes!.EditableTaskIds = [];
+        var (journal, session, rejected) = RejectTitle(document);
+        _snapshot.TaskTypes.Values = new Dictionary<string, string?> { ["T1"] = "work-restricted", ["T2"] = null };
+        var fresh = Refresh(journal);
+        var preview = session.PreviewConflict(fresh, rejected.BatchId);
+        Assert.Null(Assert.Single(preview.Entries).TaskType);
+
+        var replacement = session.ResolveConflict(fresh, preview, [new("T1", TitleConflictResolution.KeepLocal)]);
+
+        Assert.Equal("work-allowed", document.Reopen().Capture().TaskTypes!["T1"]);
+        using var request = JsonDocument.Parse(Assert.IsType<FrozenBatch>(replacement).RequestJson);
+        Assert.False(request.RootElement.GetProperty("operations")[0].TryGetProperty("typeId", out _));
+    }
+
+    [Fact]
+    public void ATitleRuleCannotUseAServerTypeThatDiffersFromTheNativeType()
+    {
+        var document = NewTaskTypeDocument();
+        _snapshot.TaskTypes!.Values = new Dictionary<string, string?> { ["T1"] = "work-restricted", ["T2"] = null };
+        _snapshot.EffectiveProfile.Profile.Rules =
+        [
+            new() { Id = "type-domain", Field = "task.workType", Operator = "oneOf", Version = 1,
+                Severity = "block", Parameters = JsonSerializer.SerializeToElement(new { values = new[] { "Restricted" } }) },
+        ];
+        var (session, _) = Open(document);
+
+        AssertCode("task_type_baseline_mismatch", () => session.Rename("T1", "Revised"));
+        Assert.Equal("Original", document.Title);
+        Assert.Empty(Journal.ReadEdits());
+    }
+
+    [Fact]
     [Trait("CaseId", "U02")]
     public void InvalidMiddleRowRejectsTheRangeBeforeAnyNativeOrJournalWrite()
     {
@@ -654,12 +942,38 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
     {
         var clock = new VerifiedServerClock();
         clock.SetServerTime(_snapshot.ServerTime);
-        var workflow = new ManagedTitleWorkflow(journal, _snapshot, clock);
+        var workflow = new ManagedTitleWorkflow(journal, _snapshot, clock, enableTaskType: _snapshot.TaskTypes is not null);
         workflow.AcceptSnapshot();
         return workflow;
     }
 
     private TestDocument NewDocument() => TestDocument.Create(Path.Combine(_directory, "document.json"));
+
+    private TestDocument NewTaskTypeDocument()
+    {
+        var document = NewDocument();
+        _snapshot.EffectiveProfile.Profile.Mappings =
+        [
+            .. _snapshot.EffectiveProfile.Profile.Mappings,
+            new() { Key = "task.workType", Source = new() { Doctype = "Task", Field = "type" },
+                Target = new() { Entity = "Task", Field = "pjTaskText12" }, Direction = "both",
+                Transform = JsonSerializer.SerializeToElement(new { id = "lookupByCode", version = 1, catalog = "catalog.workType" }) },
+        ];
+        const string entries = """[{"code":"Allowed","id":"work-allowed"},{"code":"Restricted","id":"work-restricted"}]""";
+        _snapshot.EffectiveProfile.Catalogs = new Dictionary<string, CatalogSnapshot>
+        {
+            ["catalog.workType"] = new()
+            {
+                Version = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(entries))).ToLowerInvariant(),
+                Entries = [new() { Id = "work-allowed", Code = "Allowed" }, new() { Id = "work-restricted", Code = "Restricted" }],
+            },
+        };
+        document.TaskTypes = new() { ["T1"] = "work-allowed", ["T2"] = null };
+        _snapshot.TaskTypes = new() { Catalog = "catalog.workType", Field = "pjTaskText12",
+            Values = new Dictionary<string, string?>(document.TaskTypes), EditableTaskIds = ["T1"] };
+        document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), document.Capture().Fingerprint));
+        return document;
+    }
 
     private TestDocument NewRangeDocument()
     {
@@ -673,12 +987,12 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
     }
 
     private (ManagedTitleDocumentSession Session, ManagedTitleWorkflow Workflow) Open(TestDocument document,
-        PlanCheckpoint? checkpoint = null, ScopedJournal? journal = null)
+        PlanCheckpoint? checkpoint = null, ScopedJournal? journal = null, bool? enableTaskType = null)
     {
         journal ??= Journal;
         var clock = new VerifiedServerClock();
         clock.SetServerTime(_snapshot.ServerTime);
-        var workflow = new ManagedTitleWorkflow(journal, _snapshot, clock);
+        var workflow = new ManagedTitleWorkflow(journal, _snapshot, clock, enableTaskType ?? _snapshot.TaskTypes is not null);
         var session = new ManagedTitleDocumentSession(journal, workflow, document, checkpoint ?? document.PersistedCheckpoint);
         workflow.AcceptSnapshot();
         return (session, workflow);
@@ -689,7 +1003,7 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    private sealed class TestDocument : IManagedTitleDocument
+    private sealed class TestDocument : IManagedTaskTypeDocument
     {
         private readonly string _path;
         private readonly Dictionary<string, string> _titles;
@@ -697,6 +1011,8 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
         public string Structure { get; set; }
         public string Title => _titles["T1"];
         public Action? BeforeRename { get; set; }
+        public Action? BeforeTypeChange { get; set; }
+        public Dictionary<string, string?>? TaskTypes { get; set; }
         public Action? BeforeSave { get; set; }
         public Action? AfterSave { get; set; }
         public bool CancelSave { get; set; }
@@ -716,7 +1032,7 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
             return document;
         }
 
-        public ManagedTitleDocumentState Capture() => new(Structure, _titles);
+        public ManagedTitleDocumentState Capture() => new(Structure, _titles, TaskTypes);
 
         public void Rename(string taskId, string title)
         {
@@ -724,11 +1040,17 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
             _titles[taskId] = title;
         }
 
+        public void SetTaskType(string taskId, string? typeId)
+        {
+            BeforeTypeChange?.Invoke();
+            TaskTypes![taskId] = typeId;
+        }
+
         public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
         {
             BeforeSave?.Invoke();
             if (!CancelSave)
-                File.WriteAllText(_path, JsonSerializer.Serialize(new DocumentFile(expected, Structure, _titles)));
+                File.WriteAllText(_path, JsonSerializer.Serialize(new DocumentFile(expected, Structure, _titles, TaskTypes)));
             AfterSave?.Invoke();
             return PersistedCheckpoint;
         }
@@ -737,11 +1059,12 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
         {
             var saved = ReadFile();
             var reordered = saved.Titles.Reverse().ToDictionary(entry => entry.Key, entry => entry.Value);
-            return new TestDocument(_path, saved.Structure, reordered);
+            return new TestDocument(_path, saved.Structure, reordered) { TaskTypes = saved.TaskTypes };
         }
 
         private DocumentFile ReadFile() => JsonSerializer.Deserialize<DocumentFile>(File.ReadAllText(_path))!;
 
-        private sealed record DocumentFile(PlanCheckpoint Checkpoint, string Structure, Dictionary<string, string> Titles);
+        private sealed record DocumentFile(PlanCheckpoint Checkpoint, string Structure, Dictionary<string, string> Titles,
+            Dictionary<string, string?>? TaskTypes);
     }
 }

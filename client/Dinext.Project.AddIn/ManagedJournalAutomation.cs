@@ -48,6 +48,12 @@ namespace Dinext.Project.AddIn
 
         public string OpenOffline() => OpenCore(offline: true);
 
+        public string RefreshOnline()
+        {
+            var current = RequireHost();
+            return current.Open(offline: false) ? current.Recovery.ToString() : "OnlineSnapshotUnavailable";
+        }
+
         public void ShowGantt() => ShowPrimaryView(MSP.PjViewScreen.pjGantt);
 
         public void ShowTaskSheet() => ShowPrimaryView(MSP.PjViewScreen.pjTaskSheet);
@@ -72,8 +78,7 @@ namespace Dinext.Project.AddIn
                     ProjectJournalConnection.RequireNewBinding(application.ActiveProject, files.PlanPath);
                     using var server = new ProjectJournalServer(connection.Site, connection.Token);
                     var authorized = server.GetSnapshot(connection);
-                    var preview = ManagedMppDocument.CaptureDraft(application.ActiveProject, connection.TaskIds);
-                    ProjectJournalHost.VerifyTitles(preview, authorized.Snapshot);
+                    connection.PinNewDocument(application.ActiveProject, authorized);
                     files.Save(connection, replace: false);
                 }
                 host = ribbon.GetHost(files);
@@ -96,6 +101,9 @@ namespace Dinext.Project.AddIn
         }
 
         public void Rename(int uniqueId, string title) => RequireHost().Rename(uniqueId, title);
+
+        public void SetTaskType(int uniqueId, string typeId, string title) =>
+            RequireHost().SetTaskType(uniqueId, string.IsNullOrEmpty(typeId) ? null : typeId, title);
 
         public int RenameMany(string text) => RequireHost().RenameMany(text);
 
@@ -135,6 +143,19 @@ namespace Dinext.Project.AddIn
             {
                 new ManagedTitleConflictChoice(taskId, choice,
                     choice == TitleConflictResolution.UseCorrected ? correctedTitle : null),
+            });
+            conflict = null;
+            return result?.BatchId.ToString("D") ?? "";
+        }
+
+        public string ResolveTaskTypeConflict(string taskId, string selected, string correctedTypeId)
+        {
+            if (conflict == null || !Enum.TryParse(selected, out TitleConflictResolution choice))
+                throw new InvalidOperationException("Preview the conflict and choose a valid resolution.");
+            var result = RequireHost().ResolveConflict(conflict, new[]
+            {
+                new ManagedTitleConflictChoice(taskId, TitleConflictResolution.UseServer,
+                    taskType: new ManagedTaskTypeConflictChoice(choice, string.IsNullOrEmpty(correctedTypeId) ? null : correctedTypeId)),
             });
             conflict = null;
             return result?.BatchId.ToString("D") ?? "";
