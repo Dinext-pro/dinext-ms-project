@@ -650,6 +650,14 @@ internal static partial class ManagedJournalSmoke
                 $"the {id} ribbon command was canceled before opening its editor", proof);
         }
         var plan = app.ActiveProject;
+        const string projectInformation = "ProjectInformationDialog";
+        var scheduleSettings = new { Calendar = plan.Calendar.Name, plan.ProjectStart, plan.ProjectFinish, plan.StatusDate };
+        app.StatusBar = false;
+        var linkedInformation = ExecuteMsoAndCloseDialog(commands, projectInformation, processId);
+        Check(linkedInformation == null &&
+            (app.StatusBar as string) == "Изменение параметров расписания в связанном с Dinext MPP недоступно." &&
+            scheduleSettings.Equals(new { Calendar = plan.Calendar.Name, plan.ProjectStart, plan.ProjectFinish, plan.StatusDate }),
+            "Project Information was canceled before opening its editor and the linked settings stayed the same", proof);
         var taskCount = plan.Tasks.Count;
         var subprojectCount = plan.Subprojects.Count;
         var resourceCount = plan.Resources.Count;
@@ -688,6 +696,11 @@ internal static partial class ManagedJournalSmoke
             Check(IsActive(app, standalone), "the ordinary MPP was active for the control commands", proof);
             Check(app.SelectRow(1, false), "a task in the ordinary MPP was selected", proof);
             var standaloneCommands = (Office.CommandBars)app.CommandBars;
+            var ordinaryInformation = ExecuteMsoAndCloseDialog(standaloneCommands, projectInformation, processId);
+            Check(ordinaryInformation != null &&
+                (ordinaryInformation.StartsWith("Сведения о проекте", StringComparison.OrdinalIgnoreCase) ||
+                 ordinaryInformation.StartsWith("Project Information", StringComparison.OrdinalIgnoreCase)),
+                "the Project Information editor remained available for the ordinary MPP", proof);
             foreach (var command in compositionCommands)
             {
                 var dialog = ExecuteMsoAndCloseDialog(standaloneCommands, command.Id, processId);

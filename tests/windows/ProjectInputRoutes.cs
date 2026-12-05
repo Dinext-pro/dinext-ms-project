@@ -617,6 +617,8 @@ internal static class ProjectInputRoutes
                 });
                 Observe("CustomFieldValueListAdd", () => RoleLookupValue(app, 1), () =>
                     app.CustomFieldValueListAdd(MSP.PjCustomField.pjCustomTaskText8, forbidden, Index: 1));
+                Observe("ProjectSummaryInfo status date", () => plan.StatusDate, () =>
+                    app.ProjectSummaryInfo(StatusDate: Convert.ToDateTime(leaf.Start).Date.AddYears(1)));
                 break;
             case "U14":
                 var resource = plan.Resources[1];
