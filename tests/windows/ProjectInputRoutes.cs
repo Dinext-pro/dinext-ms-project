@@ -294,7 +294,24 @@ internal static class ProjectInputRoutes
             }
 
             SelectTaskRows(app, Ready(() => donor.ID), sourceIds);
-            var previous = Clipboard.GetDataObject();
+            IDataObject previous;
+            try { previous = Clipboard.GetDataObject(); }
+            catch (ExternalException error)
+            {
+                var titles = Ready(() => Titles(plan));
+                observations.Add(new
+                {
+                    EntryPoint = "Read clipboard before Project row copy",
+                    CommandAccepted = (bool?)null,
+                    HResult = $"0x{error.HResult:X8}",
+                    StateChanged = false,
+                    CancelableEvents = new Dictionary<string, int>(),
+                    Canceled = false,
+                    Before = titles,
+                    After = titles,
+                });
+                return false;
+            }
             var originalSequence = GetClipboardSequenceNumber();
             uint copiedSequence = 0;
             try

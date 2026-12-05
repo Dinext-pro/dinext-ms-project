@@ -10,6 +10,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+function Test-SingleCellPaste($observations) {
+    $allowed = @($observations | Where-Object EntryPoint -eq "Text8 single-cell allowed paste")
+    $forbidden = @($observations | Where-Object EntryPoint -eq "Text8 single-cell paste")
+    if ($allowed.Count -ne 1 -or $forbidden.Count -ne 1) { return $false }
+
+    $accepted = $allowed[0]
+    $rejected = $forbidden[0]
+    $allowedSucceeded = $accepted.CommandAccepted -eq $true -and $null -eq $accepted.HResult -and
+        $accepted.StateChanged -eq $true -and $accepted.Canceled -eq $false -and $accepted.Before -cne $accepted.After
+    $forbiddenReachedProject = ($rejected.CommandAccepted -eq $true -and $null -eq $rejected.HResult) -or
+        ($null -eq $rejected.CommandAccepted -and $rejected.HResult -eq "0x0000044C")
+    return $allowedSucceeded -and $forbiddenReachedProject -and $rejected.StateChanged -eq $false -and
+        $rejected.Before -ceq $accepted.After -and $rejected.After -ceq $accepted.After
+}
+
 $program = (Resolve-Path -LiteralPath $ProjectExe).Path
 $driver = (Resolve-Path -LiteralPath $DriverExe).Path
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
@@ -80,6 +95,13 @@ $results = foreach ($case in $Cases) {
         if (!$errorMessage) { $errorMessage = $_.Exception.Message }
     }
     $validReport = $report -and $report.CaseId -eq $case
+    $singleCellPasteGuardPassed = $null
+    if ($validReport -and $case -eq "U01") {
+        $singleCellPasteGuardPassed = Test-SingleCellPaste $report.Observations
+        if (!$singleCellPasteGuardPassed -and !$errorMessage) {
+            $errorMessage = "The report does not confirm both required single-cell paste outcomes for U01."
+        }
+    }
     if ($validReport -and $requiredGuards.ContainsKey($case) -and !$errorMessage) {
         $guard = $report.PSObject.Properties[$requiredGuards[$case]]
         if ($null -eq $guard -or $guard.Value -isnot [bool] -or !$guard.Value) {
@@ -93,6 +115,7 @@ $results = foreach ($case in $Cases) {
         CaseId = $case
         Report = $(if ($validReport) { Join-Path $case "input-route.json" })
         Invocations = $(if ($validReport) { @($report.Observations).Count } else { 0 })
+        SingleCellPasteGuardPassed = $singleCellPasteGuardPassed
         RowPasteGuardPassed = $(if ($validReport) { $report.RowPasteGuardPassed })
         BaselineGuardPassed = $(if ($validReport) { $report.BaselineGuardPassed })
         ConstraintGuardPassed = $(if ($validReport) { $report.ConstraintGuardPassed })
