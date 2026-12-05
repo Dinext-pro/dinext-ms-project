@@ -367,6 +367,147 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertIn("scheduleRevisionId", revision, revision)
         return project, revision
 
+    def create_dinext_f02(self):
+        from dinext_msproject.frappe_schedule import _relation_fields
+        from dinext_msproject.tests.fixtures import make_project
+        from dinext_msproject.tests.test_frappe_mpp_import import _existing_project_fixture
+
+        frappe.set_user("Administrator")
+        relation_fields = _relation_fields()
+        if not relation_fields:
+            self.skipTest("requires the native Task Relation table")
+        project = _existing_project_fixture(make_project)
+        calendar = frappe.get_doc({
+            "doctype": "Holiday List", "holiday_list_name": f"M15 synthetic holidays {uuid4()}",
+            "from_date": "2027-03-01", "to_date": "2027-03-31",
+            "holidays": [{"holiday_date": "2027-03-08", "description": "Private holiday description"}],
+        }).insert()
+        project.holiday_list = calendar.name
+        project.expected_start_date = "2027-03-05"
+        project.expected_end_date = "2027-03-09"
+        project.save()
+        first = frappe.get_doc({
+            "doctype": "Task", "project": project.name, "subject": "Private first task title",
+            "exp_start_date": "2027-03-05", "exp_end_date": "2027-03-05", "expected_time": 4,
+        }).insert()
+        second = frappe.get_doc({
+            "doctype": "Task", "project": project.name, "subject": "Private second task title",
+            "exp_start_date": "2027-03-09", "exp_end_date": "2027-03-09", "expected_time": 8,
+            relation_fields[0]: [{"predecessor": first.name, "type": "FS (Finish → Start)",
+                                  "buffer_days": 0, "is_active": 1}],
+        }).insert()
+        return project, first, second, calendar
+
+    def test_protected_dinext_f02_freezes_unchanged_native_tasks_and_rechecks_calendar_access(self):
+        import frappe.share
+        from frappe.permissions import add_user_permission
+
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.exchange import _digest
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+        from dinext_msproject.tests.test_mpp_native_export import F02_WEEK
+
+        project, first, second, calendar = self.create_dinext_f02()
+        profile = self.publish_profile("contractor-export")
+        verifier, key, config = self.verifier()
+        config["encryption_key"] = Fernet.generate_key().decode()
+        roles = [{"role": "Projects User"}, {"role": "MS Project Contractor Exporter"}]
+        team_role = None
+        if project.meta.has_field("custom_ts_details") and frappe.db.exists("Role", "Dinext_User"):
+            roles.append({"role": "Dinext_User"})
+            team_role = frappe.get_doc({"doctype": "Project Role", "role_name": f"M15 synthetic role {uuid4()}",
+                                        "enabled": 1}).insert().name
+        issuer = frappe.get_doc({"doctype": "User", "email": f"msp-m15-issuer-{uuid4().hex}@example.invalid",
+                                 "first_name": "Synthetic M15 issuer", "send_welcome_email": 0, "roles": roles}).insert().name
+        if team_role:
+            project.append("custom_ts_details", {"pt_role": team_role, "pt_participant": issuer,
+                                                 "pt_participant_type": "User"}).insert(ignore_permissions=True)
+        frappe.share.add("Project", project.name, user=issuer, read=1)
+        for task in (first, second):
+            frappe.share.add("Task", task.name, user=issuer, read=1)
+            add_user_permission("Task", task.name, issuer, applicable_for="Task", hide_descendants=1)
+
+        def current_native_source():
+            return [FrappeExchangeStore().revision(project.name),
+                    *(frappe.get_doc(doc.doctype, doc.name).as_dict() for doc in (project, first, second, calendar))]
+
+        baseline = current_native_source()
+        request = {"project_id": project.name, "request_id": str(uuid4()), "working_week": F02_WEEK,
+                   "confirmed_draft": True, "profile_id": profile}
+        try:
+            with patch.dict(frappe.conf, config):
+                frappe.set_user(issuer)
+                self.assertEqual(mpp_export.start_dinext_contractor_schedule_export(**{**request, "confirmed_draft": False}),
+                                 {"code": "draft_confirmation_required"})
+                self.assertEqual(mpp_export.start_dinext_contractor_schedule_export(**request),
+                                 {"code": "native_schedule_calendar_forbidden"})
+                frappe.set_user("Administrator")
+                frappe.share.add("Holiday List", calendar.name, user=issuer, read=1)
+                frappe.set_user(issuer)
+                frozen = mpp_export.start_dinext_contractor_schedule_export(**request)
+                self.assertEqual(frozen.get("status"), "draft", frozen)
+                self.assertNotIn("manifest", frozen)
+                export_id = frozen["exportId"]
+                self.assertEqual(mpp_export.start_dinext_contractor_schedule_export(**request), frozen)
+                self.assertEqual(mpp_export.load_contractor_export_manifest(export_id), {"code": "forbidden"})
+                frappe.set_user("Administrator")
+                self.assertEqual(current_native_source(), baseline)
+                stored = frappe.db.get_value("MS Project Export Snapshot", export_id, "manifest_json")
+                self.assertNotIn(calendar.name, stored)
+                self.assertNotIn(first.name, stored)
+                self.assertFalse(frappe.db.exists("MS Project Schedule Revision", {"project": project.name}))
+                first.subject = "Native task edited after freeze"
+                first.save()
+                self.assertNotEqual(FrappeExchangeStore().revision(project.name), baseline[0])
+
+                frappe.set_user(issuer)
+                self.assertEqual(mpp_export.start_dinext_contractor_schedule_export(**request), frozen)
+                changed_week = deepcopy(F02_WEEK)
+                changed_week[4] = [[600, 840]]
+                self.assertEqual(
+                    mpp_export.start_dinext_contractor_schedule_export(**{**request, "working_week": changed_week}),
+                    {"code": "request_id_reused"},
+                )
+
+                frappe.set_user(verifier)
+                worker = mpp_export.load_contractor_export_manifest(export_id)
+                manifest = worker["manifest"]
+                self.assertEqual(frozen["manifestSha256"], worker["manifestSha256"])
+                self.assertNotIn("Private", manifest)
+                snapshot = json.loads(manifest)["snapshot"]
+                self.assertEqual([task["schedule"]["start"] for task in snapshot["model"]["tasks"]],
+                                 ["2027-03-05T09:00:00", "2027-03-09T09:00:00"])
+                signed = signed_output(manifest, key)
+                completed = mpp_export.finish_contractor_export(export_id, **signed)
+                self.assertEqual(completed.get("source"), {"origin": "dinext", "revision": frozen["sourceRevision"],
+                    "calendarSha256": _digest([snapshot["projectCalendar"], snapshot["model"]["weekdays"],
+                                               snapshot["model"]["exceptions"]])}, completed)
+                frappe.set_user(issuer)
+                self.assertEqual(mpp_export.download_contractor_export(export_id).data,
+                                 base64.b64decode(signed["artifact_base64"]))
+                self.assertEqual(json.loads(mpp_export.download_contractor_export(export_id, "report").data), completed)
+
+                queued = mpp_export.start_dinext_contractor_schedule_export(**{**request, "request_id": str(uuid4())})
+                queued_id = queued["exportId"]
+                frappe.set_user(verifier)
+                queued_manifest = mpp_export.load_contractor_export_manifest(queued_id)["manifest"]
+                queued_output = signed_output(queued_manifest, key)
+
+                frappe.set_user("Administrator")
+                frappe.share.remove("Holiday List", calendar.name, issuer)
+                frappe.set_user(verifier)
+                self.assertEqual(mpp_export.load_contractor_export_manifest(queued_id),
+                                 {"code": "native_schedule_calendar_forbidden"})
+                self.assertEqual(mpp_export.finish_contractor_export(queued_id, **queued_output),
+                                 {"code": "native_schedule_calendar_forbidden"})
+                frappe.set_user(issuer)
+                self.assertEqual(mpp_export.download_contractor_export(export_id),
+                                 {"code": "native_schedule_calendar_forbidden"})
+                self.assertEqual(mpp_export.start_dinext_contractor_schedule_export(**request),
+                                 {"code": "native_schedule_calendar_forbidden"})
+        finally:
+            frappe.set_user("Administrator")
+
     def test_current_role_and_published_profile_guard_frozen_retry(self):
         from dinext_msproject.api.mpp_export import start_contractor_schedule_export, start_schedule_export
 
