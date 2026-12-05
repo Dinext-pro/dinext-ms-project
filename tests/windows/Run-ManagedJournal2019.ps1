@@ -10,6 +10,7 @@ param(
     [switch] $ExternalFileDrift,
     [switch] $ResumeExternalFileDrift,
     [switch] $VerifyLegacyText,
+    [switch] $VerifyProtectedRibbon,
     [ValidateSet('Apply', 'Resume', 'History', 'RevokedRedo')][string] $TitleRange,
     [ValidateSet('Seed', 'Reopen')][string] $LegacyFixture,
     [string] $Compiler = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe",
@@ -36,6 +37,9 @@ if ($ResumeExternalFileDrift -and !$ExternalFileDrift) {
 }
 if ($VerifyLegacyText -and !$ResumeExternalFileDrift) {
     throw 'VerifyLegacyText requires a prepared legacy binding and -ResumeExternalFileDrift.'
+}
+if ($VerifyProtectedRibbon -and (!$ResumeExternalFileDrift -or $VerifyLegacyText)) {
+    throw 'VerifyProtectedRibbon requires a saved linked fixture and -ResumeExternalFileDrift.'
 }
 $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
@@ -200,7 +204,12 @@ try {
         if ($VerifyLegacyText -and (Invoke-NativeProbe 'working-split-ribbon' $draft) -ne 0) {
             throw 'The task split command remained available on the linked ribbon.'
         }
-        foreach ($change in 'text', 'scope') {
+        $changes = if ($VerifyProtectedRibbon) {
+            if ((Invoke-NativeProbe 'working-project-ribbon' $draft) -ne 0) {
+                throw 'A restricted schedule command remained available on the linked ribbon.'
+            }
+        } else { 'text', 'scope' }
+        foreach ($change in $changes) {
             Remove-Item -LiteralPath $registration
             $registered = $false
             if ((Test-Path $registration) -or (Test-Path $machine) -or (Test-Path $machine32)) {

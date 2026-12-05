@@ -253,6 +253,11 @@ internal static class ManagedJournalSmoke
             CheckSplitRibbon(app, service, proof);
             return;
         }
+        if (mode == "working-project-ribbon")
+        {
+            CheckProjectRibbon(app, service, proof);
+            return;
+        }
         if (mode == "working-title-range" || mode == "working-title-range-resume")
         {
             RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
@@ -535,6 +540,19 @@ internal static class ManagedJournalSmoke
         Check(recovery == "Unchanged", $"an older binding reopened from a saved text baseline ({recovery})", proof);
         Check(ReadSavedBytes(path).SequenceEqual(saved) && Task(app).Name == "Initial",
             "upgrading the earlier binding preserved the MPP bytes and task name", proof);
+    }
+
+    private static void CheckProjectRibbon(MSP.Application app, object service, List<string> proof)
+    {
+        CheckSplitRibbon(app, service, proof);
+        var commands = (Office.CommandBars)app.CommandBars;
+        foreach (var id in new[] { "ChangeWorkingTime", "CustomFieldDialog" })
+        {
+            app.StatusBar = false;
+            commands.ExecuteMso(id);
+            Check((app.StatusBar as string) == "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.",
+                $"the {id} ribbon command was canceled before opening its editor", proof);
+        }
     }
 
     private static object ReadProperty(object instance, string field, params object[] arguments) =>

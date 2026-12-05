@@ -24,6 +24,8 @@ namespace Dinext.Project.AddIn
             @"<customUI xmlns=""http://schemas.microsoft.com/office/2009/07/customui"">
                 <commands>
                   <command idMso=""TaskSplit"" onAction=""CheckSplitCommand""/>
+                  <command idMso=""ChangeWorkingTime"" onAction=""CheckCalendarAndFieldsCommand""/>
+                  <command idMso=""CustomFieldDialog"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelNow"" onAction=""CheckLevelingCommand""/>
@@ -42,24 +44,23 @@ namespace Dinext.Project.AddIn
                 </tab></tabs></ribbon>
               </customUI>";
 
-        public void CheckSplitCommand(Office.IRibbonControl control, ref bool cancelDefault)
+        public void CheckSplitCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Разделение задачи в связанном с Dinext MPP недоступно.");
+
+        public void CheckCalendarAndFieldsCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.");
+
+        public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Выравнивание ресурсов для связанного с Dinext MPP недоступно.");
+
+        private void CancelLinkedCommand(ref bool cancelDefault, string message)
         {
             var application = Application;
             if (!IsLinked(application.ActiveProject))
                 return;
 
             cancelDefault = true;
-            application.StatusBar = "Разделение задачи в связанном с Dinext MPP недоступно.";
-        }
-
-        public void CheckLevelingCommand(Office.IRibbonControl control, ref bool cancelDefault)
-        {
-            var application = Application;
-            if (!IsLinked(application.ActiveProject))
-                return;
-
-            cancelDefault = true;
-            application.StatusBar = "Выравнивание ресурсов для связанного с Dinext MPP недоступно.";
+            application.StatusBar = message;
         }
 
         internal void Start()
