@@ -17,7 +17,8 @@ param(
     [string] $ProjectInterop = "$env:windir\assembly\GAC_MSIL\Microsoft.Office.Interop.MSProject\15.0.0.0__71e9bce111e9429c\Microsoft.Office.Interop.MSProject.dll",
     [string] $OfficeInterop = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\office.dll",
     [switch] $CompositionBoundary,
-    [switch] $BaselineRibbon
+    [switch] $BaselineRibbon,
+    [switch] $LookupBoundary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,10 @@ if ($CompositionBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConfli
 if ($BaselineRibbon -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary)) {
     throw 'BaselineRibbon requires -Working and its own synthetic fixture.'
+}
+if ($LookupBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
+        $ExternalFileDrift -or $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon)) {
+    throw 'LookupBoundary requires -Working and its own synthetic fixture.'
 }
 if ($ViewAdmission -and (!$Working -or $ResumeConflict)) {
     throw 'Run -ViewAdmission with -Working against a fresh synthetic project.'
@@ -168,6 +173,20 @@ function Register-TestAddIn {
     $null = New-ItemProperty -Path $registration -Name FriendlyName -Value 'Dinext Project Journal 2019' -PropertyType String
     $null = New-ItemProperty -Path $registration -Name LoadBehavior -Value 3 -PropertyType DWord
 }
+function Invoke-ExternalFileProbe([string] $change) {
+    Remove-Item -LiteralPath $registration
+    $script:registered = $false
+    if ((Test-Path $registration) -or (Test-Path $machine) -or (Test-Path $machine32)) {
+        throw 'The probe must edit the external file without a registered Dinext add-in.'
+    }
+    if ((Invoke-NativeProbe "external-$change" $draft) -ne 0) {
+        throw "The isolated $change edit did not persist."
+    }
+    Register-TestAddIn
+    if ((Invoke-NativeProbe "working-external-$change" $draft) -ne 0) {
+        throw "The journal admitted an external $change edit."
+    }
+}
 try {
     $env:DINEXT_PROJECT_TRACE_CONFIG = $null
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $null
@@ -204,6 +223,16 @@ try {
         $managedExit = Invoke-NativeProbe 'working-composition-boundary' $draft
     } elseif ($BaselineRibbon) {
         $managedExit = Invoke-NativeProbe 'working-baseline-ribbon' $draft
+    } elseif ($LookupBoundary) {
+        $managedExit = Invoke-NativeProbe 'working-lookup-boundary' $draft
+        if ($managedExit -ne 0) { throw 'The native lookup guard failed.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-lookup-offline' $draft
+        if ($offlineExit -ne 0) { throw 'The original lookup did not reopen without a token.' }
+        $checkpointCopy = Join-Path $out 'original-checkpoint.mpp'
+        Copy-Item -LiteralPath $draft -Destination $checkpointCopy
+        Invoke-ExternalFileProbe 'lookup'
+        Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
     } elseif ($LegacyFixture -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-online' $draft
     } elseif ($ExternalFileDrift) {
@@ -232,18 +261,7 @@ try {
             }
         } else { 'text', 'scope' }
         foreach ($change in $changes) {
-            Remove-Item -LiteralPath $registration
-            $registered = $false
-            if ((Test-Path $registration) -or (Test-Path $machine) -or (Test-Path $machine32)) {
-                throw 'The probe must edit the external file without a registered Dinext add-in.'
-            }
-            if ((Invoke-NativeProbe "external-$change" $draft) -ne 0) {
-                throw "The isolated $change edit did not persist."
-            }
-            Register-TestAddIn
-            if ((Invoke-NativeProbe "working-external-$change" $draft) -ne 0) {
-                throw "The journal admitted an external $change edit."
-            }
+            Invoke-ExternalFileProbe $change
             Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
         }
     } elseif ($Working) {
@@ -288,6 +306,7 @@ try {
         Working = [bool]$Working
         CompositionBoundary = [bool]$CompositionBoundary
         BaselineRibbon = [bool]$BaselineRibbon
+        LookupBoundary = [bool]$LookupBoundary
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

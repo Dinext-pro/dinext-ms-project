@@ -244,21 +244,26 @@ namespace Dinext.Project.AddIn
 
         private void PinDocumentBindings()
         {
-            if (files == null || connection.CalendarFingerprint != null && connection.ProtectedTaskText != null)
+            if (files == null || connection.CalendarFingerprint != null && connection.ProtectedTaskText != null &&
+                connection.TaskLookupFingerprint != null)
                 return;
             var previousCalendar = connection.CalendarFingerprint;
             var previousTaskText = connection.ProtectedTaskText;
-            connection.ProtectedTaskText = previousTaskText ?? document.CaptureSavedTaskText();
+            var previousLookup = connection.TaskLookupFingerprint;
+            var taskText = previousTaskText ?? document.CaptureSavedTaskText();
+            connection.ProtectedTaskText = taskText;
+            connection.TaskLookupFingerprint = document.TaskLookupFingerprint;
             connection.CalendarFingerprint = document.CalendarFingerprint;
             try
             {
                 files.Save(connection, replace: true);
-                document.ProtectedTaskText = connection.ProtectedTaskText;
+                document.ProtectedTaskText = taskText;
             }
             catch
             {
                 connection.CalendarFingerprint = previousCalendar;
                 connection.ProtectedTaskText = previousTaskText;
+                connection.TaskLookupFingerprint = previousLookup;
                 throw;
             }
         }
@@ -276,8 +281,10 @@ namespace Dinext.Project.AddIn
             {
                 attached = trace == null
                     ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
-                        connection.CalendarFingerprint, connection.ProtectedTaskText)
+                        connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint)
                     : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
+                if (files != null && attached.TaskLookupFingerprint == null)
+                    attached.TaskLookupFingerprint = attached.CaptureSavedTaskLookup();
                 VstoSqlite.Initialize();
                 Directory.CreateDirectory(Path.GetDirectoryName(databasePath));
                 journal = new ScopedJournal(databasePath, scope);
@@ -323,20 +330,20 @@ namespace Dinext.Project.AddIn
             workflow = null;
         }
 
-        private ManagedTitleDocumentSession RequireSession(bool verifyTaskText = true)
+        private ManagedTitleDocumentSession RequireSession(bool verifyProtectedFields = true)
         {
             if (session == null)
                 throw new InvalidOperationException("Откройте журнал с действующим снимком.");
             if (trace == null)
                 ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
-            if (verifyTaskText)
-                document.VerifyProtectedTaskText();
+            if (verifyProtectedFields)
+                document.VerifyProtectedFields();
             return session;
         }
 
         private ManagedTitleDocumentState VerifySavedDocument()
         {
-            var expected = RequireSession(verifyTaskText: false).Checkpoint;
+            var expected = RequireSession(verifyProtectedFields: false).Checkpoint;
             var saved = document.ReadCheckpoint();
             var current = document.Capture();
             if (saved == null || saved.Id != expected.Id || saved.Fingerprint != expected.Fingerprint ||

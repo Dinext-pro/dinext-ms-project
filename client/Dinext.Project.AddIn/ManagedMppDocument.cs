@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Dinext.Project.Sync;
@@ -19,6 +20,9 @@ namespace Dinext.Project.AddIn
         private static readonly MSP.PjField[] ProtectedTextFields = Enumerable.Range(1, 30)
             .Select(slot => (MSP.PjField)Enum.Parse(typeof(MSP.PjField),
                 "pjTaskText" + slot.ToString(CultureInfo.InvariantCulture))).ToArray();
+        private static readonly MSP.PjCustomField[] TaskTextLookups = Enumerable.Range(1, 30)
+            .Select(slot => (MSP.PjCustomField)Enum.Parse(typeof(MSP.PjCustomField),
+                "pjCustomTaskText" + slot.ToString(CultureInfo.InvariantCulture))).ToArray();
         private const string CalendarCheckpointVersion = "v2";
 
         private readonly MSP.Application application;
@@ -28,6 +32,7 @@ namespace Dinext.Project.AddIn
         private readonly string scopeFingerprint;
         internal string CalendarFingerprint { get; }
         internal IReadOnlyDictionary<int, string> ProtectedTaskText { private get; set; }
+        internal string TaskLookupFingerprint { get; set; }
         private readonly IReadOnlyDictionary<int, string> taskIds;
         private readonly ProjectEventTrace events;
         private bool calendarVerified;
@@ -45,7 +50,7 @@ namespace Dinext.Project.AddIn
 
         public ManagedMppDocument(MSP.Application application, string path, PlanScope scope,
             IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null,
-            IReadOnlyDictionary<int, string> expectedTaskText = null)
+            IReadOnlyDictionary<int, string> expectedTaskText = null, string expectedTaskLookup = null)
         {
             this.application = application;
             planPath = Path.GetFullPath(path);
@@ -70,7 +75,8 @@ namespace Dinext.Project.AddIn
                 throw new MppCalendarChangedException();
             calendarVerified = expectedCalendar != null || project.Saved;
             ProtectedTaskText = expectedTaskText;
-            VerifyProtectedTaskText();
+            TaskLookupFingerprint = expectedTaskLookup;
+            VerifyProtectedFields();
         }
 
         public bool Contains(MSP.Project candidate) =>
@@ -154,12 +160,55 @@ namespace Dinext.Project.AddIn
             return result;
         }
 
-        internal void VerifyProtectedTaskText()
+        internal static string CaptureTaskLookup(MSP.Project project)
         {
-            if (ProtectedTaskText == null)
-                return;
+            var app = project.Application;
+            using var buffer = new MemoryStream();
+            using var writer = new BinaryWriter(buffer, new UTF8Encoding(false, true));
+            foreach (var field in TaskTextLookups)
+            {
+                writer.Write((int)field);
+                for (var index = 1; ; index++)
+                {
+                    // Project reports a missing row as an empty value or a missing-item COM error.
+                    var value = ReadLookupValue(app, field, index);
+                    writer.Write(value);
+                    if (value.Length == 0)
+                        break;
+                }
+            }
+            writer.Flush();
+            return Hash(buffer.ToArray());
+        }
+
+        private static string ReadLookupValue(MSP.Application app, MSP.PjCustomField field, int index)
+        {
+            const int missingItem = 0x044D;
+            const int automationMissingItem = unchecked((int)0x800A044D);
+            try { return app.CustomFieldValueListGetItem(field, MSP.PjValueListItem.pjValueListValue, index) ?? string.Empty; }
+            catch (COMException error) when (error.HResult == missingItem || error.HResult == automationMissingItem)
+            {
+                return string.Empty;
+            }
+        }
+
+        internal string CaptureSavedTaskLookup()
+        {
             RequireActive();
-            VerifyTaskText(ProtectedTaskText, CaptureTaskText(project));
+            var saved = ReadSavedPlan(CaptureTaskLookup);
+            if (!string.Equals(saved, CaptureTaskLookup(project), StringComparison.Ordinal))
+                throw new MppTaskLookupChangedException();
+            return saved;
+        }
+
+        internal void VerifyProtectedFields()
+        {
+            RequireActive();
+            if (ProtectedTaskText != null)
+                VerifyTaskText(ProtectedTaskText, CaptureTaskText(project));
+            if (TaskLookupFingerprint != null && !string.Equals(TaskLookupFingerprint, CaptureTaskLookup(project),
+                StringComparison.Ordinal))
+                throw new MppTaskLookupChangedException();
         }
 
         private static void VerifyTaskText(IReadOnlyDictionary<int, string> protectedText,
@@ -196,7 +245,7 @@ namespace Dinext.Project.AddIn
         private PlanCheckpoint ReadCheckpoint(bool requireCalendar)
         {
             RequireActive();
-            VerifyProtectedTaskText();
+            VerifyProtectedFields();
             var values = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
             if (values.All(value => value == null))
             {
@@ -231,7 +280,7 @@ namespace Dinext.Project.AddIn
             RequireActive();
             RequireOwnResourcePool(project);
             VerifyCalendar();
-            VerifyProtectedTaskText();
+            VerifyProtectedFields();
             if ((bool)Get(project, "RemoveFileProperties"))
                 throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
 
@@ -375,5 +424,10 @@ namespace Dinext.Project.AddIn
             else
                 writer.Write(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
         }
+    }
+
+    internal sealed class MppTaskLookupChangedException : InvalidOperationException
+    {
+        internal MppTaskLookupChangedException() : base("project_task_lookup_changed") { }
     }
 }

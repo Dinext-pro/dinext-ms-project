@@ -17,6 +17,7 @@ internal static partial class ManagedJournalSmoke
     private const string ProgId = "Dinext.Project.AddIn";
     private const int Uid = 1;
     private const MSP.PjSaveType Discard = MSP.PjSaveType.pjDoNotSave;
+    private const MSP.PjCustomField LookupField = MSP.PjCustomField.pjCustomTaskText8;
 
     [STAThread]
     private static int Main(string[] args)
@@ -54,7 +55,7 @@ internal static partial class ManagedJournalSmoke
             }
             else if (args[0] == "standalone")
                 RunStandalone(app, planPath, proof);
-            else if (args[0] == "external-text" || args[0] == "external-scope")
+            else if (args[0] == "external-text" || args[0] == "external-scope" || args[0] == "external-lookup")
                 ChangeExternalFile(app, args[0], proof);
             else if (args[0].StartsWith("working-", StringComparison.Ordinal))
                 RunWorking(app, planPath, args[0], proof, pid);
@@ -270,6 +271,18 @@ internal static partial class ManagedJournalSmoke
             CheckBaselineRibbon(app, path, service, proof, processId);
             return;
         }
+        if (mode == "working-lookup-boundary")
+        {
+            CheckLookupBoundary(app, path, service, proof);
+            return;
+        }
+        if (mode == "working-lookup-offline")
+        {
+            Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+                (string)Call(service, "OpenOffline") == "Unchanged" && Task(app).Name == "Accepted",
+                "the original lookup and saved title reopened using the offline snapshot", proof);
+            return;
+        }
         if (mode == "working-title-range" || mode == "working-title-range-resume")
         {
             RunTitleRange(app, path, service, proof, resume: mode == "working-title-range-resume");
@@ -280,7 +293,7 @@ internal static partial class ManagedJournalSmoke
             RunTitleHistory(app, path, service, proof, revoked: mode == "working-title-history-revoked");
             return;
         }
-        if (mode == "working-external-text" || mode == "working-external-scope")
+        if (mode == "working-external-text" || mode == "working-external-scope" || mode == "working-external-lookup")
         {
             CheckExternalFileRejection(path, service, mode, proof);
             return;
@@ -519,6 +532,10 @@ internal static partial class ManagedJournalSmoke
             changed.Text12 = "X05 external code";
             Check(changed.Text12 == "X05 external code", "changed Text12 only on native UID 2", proof);
         }
+        else if (mode == "external-lookup")
+        {
+            AppendProbeRole(app, proof);
+        }
         else
         {
             var properties = ReadProperty(project, "CustomDocumentProperties");
@@ -617,6 +634,47 @@ internal static partial class ManagedJournalSmoke
             if (IsActive(app, standalone))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckLookupBoundary(MSP.Application app, string path, object service, List<string> proof)
+    {
+        Check(app.CustomFieldValueListAdd(LookupField, "First approved role") &&
+            app.CustomFieldValueListAdd(LookupField, "Second approved role") &&
+            app.CustomFieldProperties(LookupField, MSP.PjCustomFieldAttribute.pjFieldAttributeValueList,
+                MSP.PjSummaryCalc.pjCalcNone, false, false) &&
+            app.CustomFieldValueList(LookupField, ListDefault: false, RestrictToList: true, AppendNew: false,
+                PromptOnNew: false) && app.FileSave(), "saved two roles in the synthetic lookup before linking", proof);
+        Check((string)Call(service, "Open") == "Unchanged", "linked the MPP with the current localhost snapshot", proof);
+        Check(File.Exists(JournalConnectionPath(path)), "the synthetic MPP used the protected working connection", proof);
+        var original = ReadSavedBytes(path);
+        Call(service, "Rename", Uid, "Accepted");
+        Check(Task(app).Name == "Accepted" && (string)Call(service, "States") == "Applied",
+            "a valid title was pending before the native lookup edit", proof);
+
+        AppendProbeRole(app, proof);
+        Reject("project_task_lookup_changed", () => Call(service, "Save"));
+        Check(ReadSavedBytes(path).SequenceEqual(original) && (string)Call(service, "States") == "Applied",
+            "the changed lookup did not persist or advance the journal state", proof);
+        Check(app.CustomFieldValueListDelete(LookupField, 3), "removed the third role from the synthetic lookup", proof);
+        Call(service, "Save");
+        var saved = ReadSavedBytes(path);
+        Check((string)Call(service, "States") == "Saved" && !saved.SequenceEqual(original),
+            "the validated title saved with the original two roles", proof);
+
+        AppendProbeRole(app, proof);
+        Reject("project_task_lookup_changed", () => Call(service, "Freeze"));
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && (string)Call(service, "States") == "Saved",
+            "the changed lookup did not queue the saved title", proof);
+        Check(app.CustomFieldValueListDelete(LookupField, 3), "restored the original lookup before queueing", proof);
+        Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "the saved title could be queued after restoring the lookup", proof);
+    }
+
+    private static void AppendProbeRole(MSP.Application app, List<string> proof)
+    {
+        const string extra = "Unapproved third role";
+        Check(app.CustomFieldValueListAdd(LookupField, extra, Index: 3) &&
+            app.CustomFieldValueListGetItem(LookupField, MSP.PjValueListItem.pjValueListValue, 3) == extra,
+            "Project added a third role in memory through its object model", proof);
     }
 
     private static void CheckCompositionBoundary(MSP.Application app, string path, object service, List<string> proof)
@@ -858,11 +916,13 @@ internal static partial class ManagedJournalSmoke
         Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
             "no process token supplied at cold start", proof);
         var saved = ReadSavedBytes(path);
-        var reason = mode == "working-external-text" ? "UID 2" : "saved MPP checkpoint does not belong";
+        var (reason, rejected) = mode == "working-external-text"
+            ? ("UID 2", "identified native UID 2 and refused admission")
+            : mode == "working-external-lookup"
+                ? ("project_task_lookup_changed", "refused to open a file with a changed lookup")
+                : ("saved MPP checkpoint does not belong", "refused to open a different checkpoint scope");
         Reject(reason, () => Call(service, "OpenOffline"));
-        proof.Add(mode == "working-external-text"
-            ? "identified native UID 2 and refused admission"
-            : "refused to open a different checkpoint scope");
+        proof.Add(rejected);
         Reject("Open the synthetic MPP journal first.", () => Call(service, "Freeze"));
         Check(ReadSavedBytes(path).SequenceEqual(saved), "refused to queue the modified plan without rewriting the MPP", proof);
     }
