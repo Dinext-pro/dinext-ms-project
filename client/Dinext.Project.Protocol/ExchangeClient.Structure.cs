@@ -11,6 +11,18 @@ namespace Dinext.Project.Protocol;
 
 public sealed partial class ExchangeClient
 {
+    public async Task VerifyManagedIdentityAsync(string projectId, Guid planId, string siteId, string userId,
+        CancellationToken token = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || planId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(siteId) || string.IsNullOrWhiteSpace(userId))
+            throw new ArgumentException("A project, bound plan, site and user are required.");
+        var path = "managed.identity?project_id=" + Encode(projectId) + "&plan_id=" + planId.ToString("D");
+        var identity = await SendAsync<ManagedPlanIdentity>(HttpMethod.Get, path, null, token).ConfigureAwait(false);
+        if (identity.ProjectId != projectId || identity.PlanId != planId || identity.SiteId != siteId || identity.UserId != userId)
+            throw new ExchangeException(409, "plan_identity_mismatch");
+    }
+
     public async Task<string> PrepareManagedTaskDeletionAsync(ManagedPlanSnapshot plan, string taskId, Guid batchId,
         CancellationToken token = default)
     {
@@ -63,7 +75,7 @@ public sealed partial class ExchangeClient
         return receipt is null ? null : ConfirmDeletionReceipt(receipt, command, frozenCommand);
     }
 
-    private static TaskDeletionCommand ReadDeletionCommand(string projectId, Guid planId, Guid batchId, string frozenCommand)
+    internal static TaskDeletionCommand ReadDeletionCommand(string projectId, Guid planId, Guid batchId, string frozenCommand)
     {
         if (string.IsNullOrWhiteSpace(projectId) || planId == Guid.Empty || batchId == Guid.Empty)
             throw new ArgumentException("Project, plan and batch IDs are required.");
@@ -78,7 +90,7 @@ public sealed partial class ExchangeClient
         return command;
     }
 
-    private static BatchReceipt ConfirmDeletionReceipt(BatchReceipt receipt, TaskDeletionCommand command, string frozenCommand)
+    internal static BatchReceipt ConfirmDeletionReceipt(BatchReceipt receipt, TaskDeletionCommand command, string frozenCommand)
     {
         CheckManagedReceipt(receipt, command.Intent.BatchId, frozenCommand);
         if (receipt.Applied != 1 || !ProfileDigest.IsMatch(receipt.Revision) || receipt.Revision == command.Intent.BaseRevision ||
@@ -91,7 +103,7 @@ public sealed partial class ExchangeClient
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    private sealed class TaskDeletionIntent
+    internal sealed class TaskDeletionIntent
     {
         public Guid PlanId { get; set; }
         public string ProfileId { get; set; } = "";
@@ -110,8 +122,16 @@ public sealed partial class ExchangeClient
         public string? PreviewToken { get; set; }
     }
 
+    private sealed class ManagedPlanIdentity
+    {
+        public string? ProjectId { get; set; }
+        public Guid PlanId { get; set; }
+        public string? SiteId { get; set; }
+        public string? UserId { get; set; }
+    }
+
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    private sealed class TaskDeletionCommand
+    internal sealed class TaskDeletionCommand
     {
         public TaskDeletionIntent Intent { get; set; } = null!;
         public string Creation { get; set; } = "";

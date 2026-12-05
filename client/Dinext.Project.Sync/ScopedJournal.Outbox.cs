@@ -67,6 +67,7 @@ public sealed partial class ScopedJournal
 
         return Write((connection, transaction) =>
         {
+            EnsureNoPendingTaskDeletion(connection, transaction);
             if (ReadBatch(connection, transaction, batchId) is { } existing)
             {
                 if ((buildRequest is null && existing.RequestJson != requestJson) || !existing.OperationIds.SequenceEqual(ids))

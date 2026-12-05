@@ -256,6 +256,11 @@ internal static partial class ManagedJournalSmoke
         var addIn = Ready(() => FindAddIn(app));
         Check(addIn?.Connect == true, "working VSTO loaded", proof);
         var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("Working VSTO is absent.");
+        if (mode.StartsWith("working-deletion-", StringComparison.Ordinal))
+        {
+            RunTaskDeletion(app, path, service, mode, proof);
+            return;
+        }
         if (mode == "working-legacy-text")
         {
             CheckLegacyText(app, path, service, proof);

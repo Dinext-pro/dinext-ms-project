@@ -165,6 +165,8 @@ namespace Dinext.Project.AddIn
 
         public bool HasConnection => File.Exists(ConnectionPath);
 
+        internal string TaskDeletionCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".mpp";
+
         public ProjectJournalConnection Load()
         {
             var clear = ProtectedData.Unprotect(File.ReadAllBytes(ConnectionPath), pathBinding, DataProtectionScope.CurrentUser);

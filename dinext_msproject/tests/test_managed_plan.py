@@ -59,23 +59,28 @@ class TestManagedPlan(FrappeTestCase):
         self.assertEqual(frappe.db.get_value("Project", self.project.name, "modified"), modified)
 
     def test_does_not_disclose_binding_to_a_guest(self):
-        from dinext_msproject.api.managed import bind, plan_snapshot
+        from dinext_msproject.api.managed import bind, identity, plan_snapshot
 
         binding = bind(self.project.name)
         frappe.set_user("Guest")
         try:
             self.assertEqual(bind(self.project.name), {"code": "forbidden"})
+            self.assertEqual(identity(self.project.name, binding["planId"]), {"code": "forbidden"})
             self.assertEqual(plan_snapshot(self.project.name, binding["planId"]), {"code": "forbidden"})
         finally:
             frappe.set_user("Administrator")
 
     def test_snapshot_needs_a_current_profile_and_the_bound_plan(self):
-        from dinext_msproject.api.managed import bind, plan_snapshot
+        from dinext_msproject.api.managed import bind, identity, plan_snapshot
 
         binding = bind(self.project.name)
         self.assertEqual(plan_snapshot(self.project.name, str(uuid4())), {"code": "plan_binding_mismatch"})
         self.assertEqual(plan_snapshot(self.project.name, binding["planId"], uuid4().hex),
                          {"code": "profile_not_available"})
+        self.assertEqual(identity(self.project.name, str(uuid4())), {"code": "plan_binding_mismatch"})
+        self.assertEqual(identity(self.project.name, binding["planId"]), {
+            **binding, "siteId": frappe.local.site, "userId": frappe.session.user,
+        })
 
     def publish_title_profile(self, profile_id=None, revision=None, only_title=None, *, allow_deletion=None):
         from dinext_msproject.api import profiles
@@ -284,6 +289,10 @@ class TestManagedPlan(FrappeTestCase):
                          {"code": "task_deletion_protected"})
         self.assertTrue(frappe.db.exists("Task", task.name))
         self.assertTrue(frappe.db.exists("Comment", comment.name))
+        with patch.object(managed_structure, "time", return_value=grant["validUntil"]):
+            self.assertEqual(managed_structure.apply_task_deletion(project_id, json.dumps(deletion_command(intent, grant))),
+                             {"code": "preview_expired"})
+        self.assertTrue(frappe.db.exists("Task", task.name))
 
     def test_task_deletion_preserves_the_project_when_the_initial_read_is_stale(self):
         from dinext_msproject.api import managed_structure

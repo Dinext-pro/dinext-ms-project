@@ -9,7 +9,9 @@ namespace Dinext.Project.AddIn
 {
     internal static class MppCalendarFingerprint
     {
-        public static string Capture(MSP.Project project)
+        public static string Capture(MSP.Project project) => Capture(project, excludedUid: null);
+
+        internal static string Capture(MSP.Project project, int? excludedUid)
         {
             using var stream = new MemoryStream();
             using var writer = new BinaryWriter(stream);
@@ -25,7 +27,7 @@ namespace Dinext.Project.AddIn
             foreach (var calendar in calendars)
                 WriteCalendar(writer, calendar);
 
-            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != excludedUid).ToArray();
             writer.Write(tasks.Length);
             foreach (var task in tasks)
             {

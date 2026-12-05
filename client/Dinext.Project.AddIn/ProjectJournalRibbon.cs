@@ -50,6 +50,7 @@ namespace Dinext.Project.AddIn
                   <group id=""dinextJournalGroup"" label=""Обмен с Dinext"">
                     <button id=""dinextLink"" label=""Привязать MPP"" onAction=""LinkPlan""/>
                     <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
+                    <button id=""dinextDeleteTask"" label=""Удалить выбранную задачу"" onAction=""DeleteSelectedTask""/>
                   </group>
                   <group id=""dinextViews"" label=""Представления"">
                     <button id=""dinextGantt"" label=""Диаграмма Ганта"" onAction=""ShowGantt""/>
@@ -183,6 +184,16 @@ namespace Dinext.Project.AddIn
             var host = GetHost(files);
             using var window = new ProjectJournalWindow(host);
             window.ShowDialog();
+        });
+
+        public void DeleteSelectedTask(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var receipt = GetHost(files).DeleteSelectedTask(title => MessageBox.Show(
+                $"Удалить задачу «{title}» из рабочего MPP и Dinext?", "Dinext",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes);
+            if (receipt != null)
+                Application.StatusBar = "Задача удалена из рабочего MPP и Dinext.";
         });
 
         public void ShowGantt(Office.IRibbonControl control) =>

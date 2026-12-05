@@ -22,15 +22,19 @@ namespace Dinext.Project.AddIn
             .Select(name => (MSP.PjAssignmentTimescaledData)Enum.Parse(typeof(MSP.PjAssignmentTimescaledData),
                 "pjAssignmentTimescaled" + name + "Work")).ToArray();
 
-        internal static void Write(BinaryWriter writer, MSP.Project project, MSP.Task[] tasks)
+        internal static void Write(BinaryWriter writer, MSP.Project project, MSP.Task[] tasks,
+            bool compareAfterDeletion, int? removedRow)
         {
             if (project.Subprojects.Count != 0 || tasks.Any(task => Convert.ToBoolean(task.ExternalTask, CultureInfo.InvariantCulture)))
                 throw new InvalidDataException("Журнал не поддерживает вложенные проекты и внешние задачи в связанном MPP.");
 
-            WriteValues(writer, project.ProjectStart, project.ProjectFinish, project.ScheduleFromStart, project.StatusDate);
+            // Deleting a leaf may move the boundary calculated from the remaining tasks.
+            var fromStart = project.ScheduleFromStart;
+            WriteValues(writer, compareAfterDeletion && !fromStart ? null : (object)project.ProjectStart,
+                compareAfterDeletion && fromStart ? null : (object)project.ProjectFinish, fromStart, project.StatusDate);
             writer.Write(tasks.Length);
             foreach (var task in tasks)
-                WriteTask(writer, task);
+                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS);
 
             var resources = project.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                 .OrderBy(resource => resource.UniqueID).ToArray();
@@ -39,9 +43,20 @@ namespace Dinext.Project.AddIn
                 WriteResource(writer, resource);
         }
 
-        private static void WriteTask(BinaryWriter writer, MSP.Task task)
+        private static string RenumberWbs(MSP.Task task)
         {
-            WriteValues(writer, task.UniqueID, task.OutlineLevel, task.WBS, task.Manual, task.Summary,
+            var wbs = task.WBS;
+            if (wbs != task.OutlineNumber)
+                return wbs;
+            var separator = wbs.IndexOf('.');
+            var root = separator < 0 ? wbs : wbs.Substring(0, separator);
+            var shifted = (int.Parse(root, CultureInfo.InvariantCulture) - 1).ToString(CultureInfo.InvariantCulture);
+            return separator < 0 ? shifted : shifted + wbs.Substring(separator);
+        }
+
+        private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs)
+        {
+            WriteValues(writer, task.UniqueID, task.OutlineLevel, wbs, task.Manual, task.Summary,
                 task.Milestone, task.Active, task.Type, task.EffortDriven, task.StartText, task.FinishText, task.DurationText,
                 task.ScheduledStart, task.ScheduledFinish, task.ScheduledDuration,
                 task.Deadline, task.Stop, task.Resume, task.ActualStart, task.ActualFinish,

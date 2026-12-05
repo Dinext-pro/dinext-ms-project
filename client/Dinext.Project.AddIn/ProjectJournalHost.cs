@@ -10,7 +10,7 @@ using MSP = Microsoft.Office.Interop.MSProject;
 
 namespace Dinext.Project.AddIn
 {
-    internal sealed class ProjectJournalHost : IDisposable
+    internal sealed partial class ProjectJournalHost : IDisposable
     {
         private readonly MSP.Application application;
         private readonly ProjectJournalConnection connection;
@@ -38,7 +38,7 @@ namespace Dinext.Project.AddIn
         public SavedTitleHistoryAction SavedHistory =>
             session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
         public bool Contains(MSP.Project project) => document?.Contains(project) == true;
-        public bool OwnsOpenProject => application.Projects.Cast<MSP.Project>().Any(Contains);
+        public bool OwnsOpenProject => processingTaskDeletion || application.Projects.Cast<MSP.Project>().Any(Contains);
 
         public ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection, ProjectJournalFiles files)
             : this(application, connection, files.PlanPath, files.DatabasePath, files.LockPath,
@@ -66,11 +66,16 @@ namespace Dinext.Project.AddIn
             server = new ProjectJournalServer(connection.Site, connection.Token);
         }
 
-        public bool Open(bool offline)
+        public bool Open(bool offline, Func<bool> confirmDirtySource = null)
         {
-            OpenLocal();
+            if (processingTaskDeletion)
+                throw new InvalidOperationException("В журнале уже выполняется удаление задачи.");
             try
             {
+                OpenLocal();
+                if (files != null)
+                    RecoverTaskDeletion(offline, confirmDirtySource);
+                AttachDocument();
                 if (session != null)
                     VerifySavedDocument();
                 Offline = offline;
@@ -362,32 +367,35 @@ namespace Dinext.Project.AddIn
         {
             if (trace == null)
                 ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
-            if (document != null)
+            if (ownership != null)
                 return;
-            var scope = connection.Scope();
             var lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            ManagedMppDocument attached = null;
             try
             {
-                attached = trace == null
-                    ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
-                        connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint,
-                        connection.TaskTypes, connection.TypedProtectedTaskText, connection.InitialScheduleFingerprint != null)
-                    : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
-                if (files != null && attached.TaskLookupFingerprint == null)
-                    attached.TaskLookupFingerprint = attached.CaptureSavedTaskLookup();
                 VstoSqlite.Initialize();
                 Directory.CreateDirectory(Path.GetDirectoryName(databasePath));
-                journal = new ScopedJournal(databasePath, scope);
-                document = attached;
+                journal = new ScopedJournal(databasePath, connection.Scope());
                 ownership = lease;
             }
             catch
             {
-                attached?.Dispose();
                 lease.Dispose();
                 throw;
             }
+        }
+
+        private void AttachDocument()
+        {
+            if (document != null)
+                return;
+            var scope = connection.Scope();
+            document = trace == null
+                ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
+                    connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint,
+                    connection.TaskTypes, connection.TypedProtectedTaskText, connection.InitialScheduleFingerprint != null)
+                : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
+            if (files != null && document.TaskLookupFingerprint == null)
+                document.TaskLookupFingerprint = document.CaptureSavedTaskLookup();
         }
 
         private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()

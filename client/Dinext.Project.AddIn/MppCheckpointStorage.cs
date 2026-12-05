@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace Dinext.Project.AddIn
 {
-    internal static class MppCheckpointStorage
+    internal static partial class MppCheckpointStorage
     {
         private static readonly Guid UserDefinedProperties = new Guid("D5CDD505-2E9C-101B-9397-08002B2CF9AE");
         private const uint ReadDenyWrite = 0x20;
@@ -21,27 +21,31 @@ namespace Dinext.Project.AddIn
             }
             catch (COMException error) when (error.HResult == ShareViolation)
             {
-                // Project keeps a writer handle. A shared read of the saved bytes
-                // lets OLE open a private copy without changing Project's file lock.
-                var copy = Path.Combine(Path.GetDirectoryName(path), $".dinext-checkpoint-{Guid.NewGuid():N}.tmp");
-                var created = false;
-                try
+                return ReadSharedCopy(path, copy => ReadStorage(copy, names));
+            }
+        }
+
+        // A private copy lets OLE read the saved file while Project holds its writer handle.
+        private static T ReadSharedCopy<T>(string path, Func<string, T> read)
+        {
+            var copy = Path.Combine(Path.GetDirectoryName(path), $".dinext-checkpoint-{Guid.NewGuid():N}.tmp");
+            var created = false;
+            try
+            {
+                using (var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var target = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    using (var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (var target = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        created = true;
-                        source.CopyTo(target);
-                        if (source.Length != target.Length)
-                            throw new IOException("The saved MPP changed while reading its checkpoint.");
-                    }
-                    return ReadStorage(copy, names);
+                    created = true;
+                    source.CopyTo(target);
+                    if (source.Length != target.Length)
+                        throw new IOException("The saved MPP changed while reading its checkpoint.");
                 }
-                finally
-                {
-                    if (created)
-                        File.Delete(copy);
-                }
+                return read(copy);
+            }
+            finally
+            {
+                if (created)
+                    File.Delete(copy);
             }
         }
 

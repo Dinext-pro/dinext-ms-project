@@ -21,7 +21,9 @@ param(
     [switch] $LookupBoundary,
     [switch] $TaskTypeContext,
     [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
-    [string] $OwnedSchedule
+    [string] $OwnedSchedule,
+    [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
+    [string] $TaskDeletion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,6 +79,7 @@ if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAd
         $TaskTypeContext -or $TaskTypeEdit)) {
     throw 'OwnedSchedule requires a separate working journal fixture.'
 }
+if ($TaskDeletion -and !$OwnedSchedule) { throw 'TaskDeletion requires the synthetic F02 MPP as OwnedSchedule.' }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
 $machine = 'HKLM:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -128,6 +131,7 @@ $token = (Get-Content -Raw -LiteralPath $TokenFile).Trim()
 if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe credential is unavailable.' }
 
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
+$deletionSource = Join-Path $PSScriptRoot 'ManagedJournalTaskDeletionSmoke.cs'
 $baselineSearchArguments = @()
 if ($BaselineRibbon) {
     $wpf = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'WPF'
@@ -136,7 +140,7 @@ if ($BaselineRibbon) {
         ForEach-Object { "/reference:$(Join-Path $wpf $_)" }
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -326,6 +330,26 @@ try {
             Invoke-ExternalFileProbe $change
             Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
         }
+    } elseif ($TaskDeletion) {
+        $managedExit = Invoke-NativeProbe "working-deletion-start-$TaskDeletion" $draft
+        if ($managedExit -ne 0) { throw 'The task deletion phase failed.' }
+        if ($TaskDeletion -eq 'ServerRejected') {
+            $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+            $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'3')
+            $change = @{
+                Uri = "http://127.0.0.1:8000/api/resource/Task/$taskId"
+                Method = 'Put'
+                Headers = @{ Authorization = $token }
+                ContentType = 'application/json'
+                Body = '{"subject":"Concurrent U12 server edit"}'
+                TimeoutSec = 15
+            }
+            $changed = Invoke-RestMethod @change
+            if ($changed.data.subject -ne 'Concurrent U12 server edit') { throw 'The server edit was not saved.' }
+        }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $managedExit = Invoke-NativeProbe "working-deletion-resume-$TaskDeletion" $draft
+        if ($managedExit -ne 0) { throw 'Task deletion failed after restarting Project.' }
     } elseif ($OwnedSchedule) {
         $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }
@@ -378,6 +402,7 @@ try {
         TaskTypeContext = [bool]$TaskTypeContext
         TaskTypeEdit = $TaskTypeEdit
         OwnedSchedule = [bool]$OwnedSchedule
+        TaskDeletion = $TaskDeletion
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

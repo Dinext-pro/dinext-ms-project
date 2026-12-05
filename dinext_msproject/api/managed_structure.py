@@ -79,6 +79,9 @@ def apply_task_deletion(project_id: str, command: str):
             revision = store.revision(project_id)
             if previous := exchange._matched_receipt(store, project_id, batch_id, fingerprint):
                 return previous
+            # Once this expires under the write lock, any same request still waiting can no longer apply.
+            if valid_until <= int(time()):
+                raise exchange.ExchangeError("preview_expired", 409)
             if policy_error is not None:
                 raise policy_error
             assert profile is not None
@@ -92,8 +95,6 @@ def apply_task_deletion(project_id: str, command: str):
             series, number, width = _task_counter(task)
             if deletion["creation"] != command["creation"]:
                 raise exchange.ExchangeError("stale_task", 409)
-            if valid_until <= int(time()):
-                raise exchange.ExchangeError("preview_expired", 409)
             if not hmac.compare_digest(preview_token, _sign(project_id, intent, deletion, profile, valid_until)):
                 raise exchange.ExchangeError("preview_changed", 409)
             _check_project_rollup_source(observed_project, project)

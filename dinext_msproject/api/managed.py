@@ -155,6 +155,18 @@ def apply_batch(project_id: str, batch: dict | str):
 
 
 @frappe.whitelist(methods=["GET"])
+def identity(project_id: str, plan_id: str) -> dict[str, str]:
+    """Check the binding and signed-in actor independently of the current managed profile."""
+    try:
+        _bound_store(project_id, plan_id)
+        return {
+            "projectId": project_id, "planId": plan_id, "siteId": frappe.local.site, "userId": frappe.session.user,
+        }
+    except exchange.ExchangeError as error:
+        return _error(error)
+
+
+@frappe.whitelist(methods=["GET"])
 def receipt(project_id: str, plan_id: str, batch_id: str):
     try:
         result = exchange.receipt(_bound_store(project_id, plan_id), project_id, batch_id)

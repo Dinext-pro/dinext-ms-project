@@ -51,7 +51,8 @@ namespace Dinext.Project.AddIn
         public string RefreshOnline()
         {
             var current = RequireHost();
-            return current.Open(offline: false) ? current.Recovery.ToString() : "OnlineSnapshotUnavailable";
+            return current.Open(offline: false, confirmDirtySource: ConfirmSyntheticSource)
+                ? current.Recovery.ToString() : "OnlineSnapshotUnavailable";
         }
 
         public void ShowGantt() => ShowPrimaryView(MSP.PjViewScreen.pjGantt);
@@ -91,7 +92,7 @@ namespace Dinext.Project.AddIn
             }
             try
             {
-                return host.Open(offline) ? host.Recovery.ToString() : "OfflineSnapshotUnavailable";
+                return host.Open(offline, ConfirmSyntheticSource) ? host.Recovery.ToString() : "OfflineSnapshotUnavailable";
             }
             catch
             {
@@ -127,6 +128,21 @@ namespace Dinext.Project.AddIn
         public int RedoSavedTitles() => RequireHost().RedoSavedTitles();
 
         public void SimulateInterruptedSave() => RequireHost().SaveWithInterruption();
+
+        public string DeleteSelectedTask(bool confirm, string interruptAfter)
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to test task deletion.");
+            var receipt = RequireHost().DeleteSelectedTask(_ => confirm, state =>
+            {
+                if (state == interruptAfter)
+                    throw new IOException("Simulated interruption after task deletion stage " + state);
+            }, ConfirmSyntheticSource);
+            return receipt?.BatchId.ToString("D") ?? "";
+        }
+
+        private bool ConfirmSyntheticSource() =>
+            configuration.Working && trace.MatchesPlan(application.ActiveProject?.FullName);
 
         public string States() => string.Join(",", RequireHost().Edits.Select(edit => edit.State.ToString()));
 

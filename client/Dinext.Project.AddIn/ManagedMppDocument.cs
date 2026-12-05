@@ -13,7 +13,7 @@ using MSP = Microsoft.Office.Interop.MSProject;
 
 namespace Dinext.Project.AddIn
 {
-    internal sealed class ManagedMppDocument
+    internal sealed partial class ManagedMppDocument
         : IManagedTaskTypeDocument, IDisposable
     {
         private static readonly string[] PropertyNames =
@@ -87,7 +87,7 @@ namespace Dinext.Project.AddIn
             if (usesTypes && (taskTypes == null || expectedTypedTaskText == null))
                 throw new InvalidDataException("Отсутствует привязка справочника типа задачи для этого MPP.");
             TaskTypes = usesTypes ? taskTypes : null;
-            if (taskIds.Count == 0 || taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
+            if (taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
                 throw new ArgumentException("The journal requires a one-to-one native task mapping.", nameof(taskIds));
             CalendarFingerprint = MppCalendarFingerprint.Capture(project);
             if (expectedCalendar != null && CalendarFingerprint != expectedCalendar)
@@ -130,7 +130,8 @@ namespace Dinext.Project.AddIn
         }
 
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
-            ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false)
+            ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false,
+            bool compareAfterDeletion = false, MSP.Task removedTask = null)
         {
             RequireOwnResourcePool(project);
             if (!protectSchedule && project.Resources.Count != 0)
@@ -138,7 +139,9 @@ namespace Dinext.Project.AddIn
 
             var titles = new Dictionary<string, string>(StringComparer.Ordinal);
             var typeIds = taskTypes == null ? null : new Dictionary<string, string>(StringComparer.Ordinal);
-            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+            var removedUid = removedTask?.UniqueID;
+            var removedRow = removedTask?.ID;
+            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != removedUid).ToArray();
             using var digest = SHA256.Create();
             using var stream = new CryptoStream(Stream.Null, digest, CryptoStreamMode.Write);
             using var writer = new BinaryWriter(stream, new UTF8Encoding(false, true), leaveOpen: true);
@@ -153,7 +156,7 @@ namespace Dinext.Project.AddIn
 
                 titles.Add(id, task.Name);
                 writer.Write(uid);
-                writer.Write(task.ID);
+                writer.Write(task.ID > removedRow ? task.ID - 1 : task.ID);
                 writer.Write(id);
                 WriteValue(writer, task.Start);
                 WriteValue(writer, task.Finish);
@@ -172,7 +175,7 @@ namespace Dinext.Project.AddIn
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
             if (protectSchedule)
-                MppScheduleFingerprint.Write(writer, project, tasks);
+                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow);
             writer.Flush();
             stream.FlushFinalBlock();
             return new ManagedTitleDocumentState(BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant(), titles, typeIds);

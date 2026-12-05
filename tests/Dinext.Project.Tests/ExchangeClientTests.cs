@@ -328,6 +328,26 @@ public sealed class ExchangeClientTests
     }
 
     [Fact]
+    public async Task ChecksTheFrozenPlanIdentityWithoutResolvingItsProfile()
+    {
+        var plan = Guid.Parse("0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9");
+        var handler = new Transport(_ => Reply(HttpStatusCode.OK, """
+            {"message":{"projectId":"P-1","planId":"0d2a54d8-bab5-4d7f-8ba1-58ef78f833f9",
+            "siteId":"localhost","userId":"manager@example.test"}}
+            """));
+        using var http = new HttpClient(handler);
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+
+        await client.VerifyManagedIdentityAsync("P-1", plan, "localhost", "manager@example.test");
+        Assert.Equal(HttpMethod.Get, handler.Method);
+        Assert.Equal("/api/method/dinext_msproject.api.managed.identity", handler.Uri?.AbsolutePath);
+        Assert.Contains("plan_id=" + plan.ToString("D"), handler.Uri!.Query);
+        Assert.DoesNotContain("profile", handler.Uri.Query);
+        Assert.Equal("plan_identity_mismatch", (await Assert.ThrowsAsync<ExchangeException>(() =>
+            client.VerifyManagedIdentityAsync("P-1", plan, "localhost", "other@example.test"))).Code);
+    }
+
+    [Fact]
     public async Task SendsTheFrozenManagedBatchVerbatimAndLooksUpItsScopedReceipt()
     {
         var plan = Guid.NewGuid();

@@ -12,10 +12,12 @@ public sealed partial class ScopedJournal
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string _scope;
     private readonly string _connectionString;
+    internal PlanScope Scope { get; }
 
     public ScopedJournal(string databasePath, PlanScope scope)
     {
-        _scope = (scope ?? throw new ArgumentNullException(nameof(scope))).Key;
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        _scope = Scope.Key;
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = Path.GetFullPath(databasePath),
@@ -53,7 +55,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, TaskTypeActivationMigration);
             storedVersion = 5;
         }
-        if (storedVersion != 5)
+        if (storedVersion == 5)
+        {
+            Execute(connection, transaction, TaskDeletionMigration);
+            storedVersion = 6;
+        }
+        if (storedVersion != 6)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -201,6 +208,7 @@ public sealed partial class ScopedJournal
         {
             var plan = ReadPlan(connection, transaction);
             EnsureNoPendingSave(plan);
+            EnsureNoPendingTaskDeletion(connection, transaction);
             var policy = validateAuthority(connection, transaction);
             var last = LastDraft(connection, transaction);
             if (last is { } draft)
@@ -263,6 +271,7 @@ public sealed partial class ScopedJournal
 
     public PlanCheckpoint BeginSave(Guid sessionId, string observedFingerprint) => Write((connection, transaction) =>
     {
+        EnsureNoPendingTaskDeletion(connection, transaction);
         var plan = ReadPlan(connection, transaction);
         if (plan.Pending is { } pending)
         {
@@ -351,6 +360,7 @@ public sealed partial class ScopedJournal
     private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing, bool promoteActivationAuthority = true) =>
         Write((connection, transaction) =>
     {
+        EnsureNoPendingTaskDeletion(connection, transaction);
         if (initializeIfMissing && InsertPlanIfMissing(connection, transaction, persistedCheckpoint))
             return RecoveryResult.Unchanged;
 
@@ -420,6 +430,7 @@ public sealed partial class ScopedJournal
 
     private void EnsureSavedDocument(SqliteConnection connection, SqliteTransaction transaction, PlanCheckpoint checkpoint)
     {
+        EnsureNoPendingTaskDeletion(connection, transaction);
         var plan = ReadPlan(connection, transaction);
         EnsureNoPendingSave(plan);
         if (!plan.Checkpoint.Matches(checkpoint))

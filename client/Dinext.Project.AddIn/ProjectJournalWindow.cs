@@ -239,10 +239,18 @@ namespace Dinext.Project.AddIn
                 JournalException journal when journal.Code == "batch_too_large" => "В одном пакете может быть до 100 строк.",
                 JournalException journal when journal.Code == "title_undo_unavailable" => "В журнале нет сохранённой правки для отмены.",
                 JournalException journal when journal.Code == "title_redo_unavailable" => "В журнале нет отменённой правки для повтора.",
+                JournalException journal when journal.Code == "task_deletion_edits_pending" =>
+                    "Завершите обмен сохранёнными правками перед удалением задачи.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
                 MppTaskTypeCatalogChangedException _ => "Сопоставление типа задачи или код справочника изменились. Требуется сверка привязки MPP.",
+                ExchangeException exchange when exchange.Code == "task_deletion_disabled" =>
+                    "Опубликованный профиль Dinext запрещает удаление задач.",
+                ExchangeException exchange when exchange.Code == "task_deletion_protected" || exchange.Code == "task_not_deletable" =>
+                    "Dinext защищает эту задачу от удаления. Проверьте права, состояние задачи и связанные записи.",
+                ExchangeException exchange when exchange.Code == "plan_identity_mismatch" =>
+                    "Вход выполнен с другим пользователем или на другом сайте Dinext.",
                 ExchangeException exchange => $"Dinext отклонил запрос. Код — {exchange.Code}.",
                 HttpRequestException _ => "Связь с Dinext недоступна.",
                 TaskCanceledException _ => "Dinext не ответил вовремя.",
