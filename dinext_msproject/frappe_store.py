@@ -21,6 +21,19 @@ def find_plan_binding(project_id: str, *, for_update: bool = False) -> str | Non
     return frappe.db.get_value(PLAN_BINDING, {"project": project_id}, "plan_id", for_update=for_update)
 
 
+def check_project_rollup_source(observed: Document, locked: Document) -> None:
+    # Task updates and deletes write all Project columns through get_cached_doc().
+    # Its nonlocking read must agree with the row that this transaction locked.
+    current = locked.get_valid_dict(ignore_virtual=True)
+    if observed.get_valid_dict(ignore_virtual=True) != current:
+        raise ExchangeError("stale_project", 409)
+    cached = frappe.get_cached_doc("Project", locked.name)
+    if cached.get_valid_dict(ignore_virtual=True) != current:
+        frappe.clear_document_cache("Project", locked.name)
+        if frappe.get_cached_doc("Project", locked.name).get_valid_dict(ignore_virtual=True) != current:
+            raise ExchangeError("stale_project", 409)
+
+
 class FrappeExchangeStore:
     def __init__(self, *, plan_id: str | None = None) -> None:
         self.actor = frappe.session.user

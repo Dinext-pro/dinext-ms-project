@@ -71,6 +71,171 @@ class TestFrappeMppSchedule(FrappeTestCase):
         self.assertEqual(managed_creation.apply_task_creation(project_id, command), result)
         return result
 
+    def test_managed_fields_create_one_revision_and_keep_the_existing_minute_model(self):
+        from copy import deepcopy
+
+        from dinext_msproject.api import managed, profiles
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
+        from dinext_msproject.tests.test_managed_plan import managed_batch
+        from dinext_msproject.tests.test_profiles import draft, mapping
+
+        initial = self.confirm()
+        project_id, old_id = self.project.name, initial["scheduleRevisionId"]
+        before = self.api.revision_schedule(project_id, old_id)
+        plan_id = managed.bind(project_id)["planId"]
+        profile_id = uuid4().hex
+        type_id = frappe.get_doc({"doctype": "Task Type", "name": f"MSP-{profile_id}"}).insert().name
+        type_mapping = mapping("task.workType", "type", "pjTaskText12")
+        type_mapping["transform"] = {"id": "lookupByCode", "version": 1, "catalog": "catalog.workType"}
+        profiles.save_draft(profile_id, {
+            "label": "Synthetic minute revision edits", "projectType": None, "isDefault": False,
+            "profile": draft(mapping("task.title", "subject"), type_mapping),
+            "catalogBindings": {"catalog.workType": {"doctype": "Task Type", "codeField": "name"}},
+        })
+        preview = profiles.preview(profile_id)
+        published = profiles.publish(profile_id, str(uuid4()), preview["previewToken"], preview["activeRevision"])
+        self.assertIn("profileVersion", published, published)
+
+        names = {"10": "Updated first scheduled task", "11": "Updated second scheduled task"}
+        updates = {
+            before["taskIds"]["10"]: {"title": names["10"], "typeId": type_id},
+            before["taskIds"]["11"]: {"title": names["11"]},
+        }
+        plan = managed.plan_snapshot(project_id, plan_id, profile_id)
+        batch = managed_batch(plan, updates)
+        receipt = managed.apply_batch(project_id, batch)
+        self.assertEqual(receipt.get("applied"), 2, receipt)
+        self.assertEqual(managed.apply_batch(project_id, batch), receipt)
+        revision_id = current_schedule_revision_id(project_id, receipt["revision"])
+        self.assertIsNotNone(revision_id, receipt)
+        current = self.api.revision_schedule(project_id, revision_id, lock=True)
+        self.assertNotEqual(revision_id, old_id)
+        self.assertEqual(current["derivedFromScheduleRevisionId"], old_id)
+        self.assertEqual(current["importScheduleRevisionId"], old_id)
+        self.assertEqual(current["sourceSha256"], before["sourceSha256"])
+        self.assertEqual(current["taskIds"], before["taskIds"])
+        for phase in ("stored", "recalculated"):
+            expected = deepcopy(before[phase])
+            for row in expected["model"]["tasks"]:
+                uid = str(row["uniqueId"])
+                if uid in names:
+                    row["name"] = names[uid]
+            self.assertEqual(current[phase], expected)
+        self.assertEqual(current["nativeProjection"]["tasks"]["10"]["planning"]["type"], type_id)
+        self.assertEqual(self.api.revision_schedule(project_id, old_id, frozen_export=True), before)
+
+        latest = managed.plan_snapshot(project_id, plan_id, profile_id)
+        repeated_values = managed.apply_batch(project_id, managed_batch(latest, updates))
+        self.assertEqual(repeated_values["revision"], receipt["revision"])
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": project_id}), 2)
+
+        reset = managed.apply_batch(project_id, managed_batch(latest, {before["taskIds"]["10"]: {"typeId": None}}))
+        self.assertEqual(reset.get("applied"), 1, reset)
+        cleared_id = current_schedule_revision_id(project_id, reset["revision"])
+        self.assertIsNotNone(cleared_id, reset)
+        cleared = self.api.revision_schedule(project_id, cleared_id)
+        self.assertEqual(cleared["derivedFromScheduleRevisionId"], revision_id)
+        self.assertEqual(cleared["importScheduleRevisionId"], old_id)
+        self.assertFalse(cleared["nativeProjection"]["tasks"]["10"]["planning"]["type"])
+        self.assertEqual(cleared["recalculated"], current["recalculated"])
+
+    def test_managed_rename_does_not_renew_a_schedule_after_an_unexpected_date_change(self):
+        from dinext_msproject.api import managed
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        initial = self.confirm()
+        project_id = self.project.name
+        renamed = initial["taskIds"]["10"]
+        changed_date = initial["taskIds"]["11"]
+        save_task = FrappeExchangeStore.save_task
+
+        def save_with_schedule_change(store, task, changes):
+            save_task(store, task, changes)
+            frappe.db.set_value("Task", changed_date, "exp_start_date", "2027-03-11")
+
+        batch = self._managed_rename(renamed)
+        with patch.object(FrappeExchangeStore, "save_task", save_with_schedule_change):
+            receipt = managed.apply_batch(project_id, batch)
+        self.assertEqual(receipt.get("applied"), 1, receipt)
+        self.assertEqual(frappe.db.get_value("Task", renamed, "subject"), "Confirmed journal rename")
+        self.assertIsNone(current_schedule_revision_id(project_id, receipt["revision"]))
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": project_id}), 1)
+        with self.assertRaisesRegex(ExchangeError, "schedule_projection_changed"):
+            self.api.revision_schedule(project_id, initial["scheduleRevisionId"])
+
+    def test_managed_rename_does_not_renew_a_schedule_after_a_project_date_change(self):
+        from dinext_msproject.api import managed
+        from dinext_msproject.frappe_schedule import current_schedule_revision_id
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        initial = self.confirm()
+        project_id = self.project.name
+        batch = self._managed_rename(initial["taskIds"]["10"])
+        save_task = FrappeExchangeStore.save_task
+
+        def save_with_project_change(store, task, changes):
+            save_task(store, task, changes)
+            frappe.db.set_value("Project", project_id, "expected_end_date", "2027-04-03", update_modified=False)
+
+        with patch.object(FrappeExchangeStore, "save_task", save_with_project_change):
+            receipt = managed.apply_batch(project_id, batch)
+        self.assertEqual(receipt.get("applied"), 1, receipt)
+        self.assertIsNone(current_schedule_revision_id(project_id, receipt["revision"]))
+
+    def test_managed_rename_preserves_a_concurrently_edited_project(self):
+        from dinext_msproject.api import managed
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        initial = self.confirm()
+        project_id = self.project.name
+        task_id = initial["taskIds"]["10"]
+        batch = self._managed_rename(task_id)
+        before = frappe.db.get_value("Task", task_id, "subject")
+        earlier_project = frappe.get_doc("Project", project_id)
+        frappe.db.set_value("Project", project_id, "project_name", "Concurrent schedule project name", update_modified=False)
+        read_project = FrappeExchangeStore.read_project
+
+        def read_project_with_prior_snapshot(store, name, *, for_update=False):
+            return read_project(store, name, for_update=True) if for_update else earlier_project
+
+        with patch.object(FrappeExchangeStore, "read_project", read_project_with_prior_snapshot):
+            result = managed.apply_batch(project_id, batch)
+        self.assertEqual(result, {"code": "stale_project"})
+        self.assertEqual(frappe.db.get_value("Project", project_id, "project_name"), "Concurrent schedule project name")
+        self.assertEqual(frappe.db.get_value("Task", task_id, "subject"), before)
+
+    def test_managed_rename_still_applies_when_the_source_contains_text(self):
+        from dinext_msproject.api import managed
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
+
+        initial = self.confirm()
+        project_id = self.project.name
+        task_id = initial["taskIds"]["10"]
+        batch = self._managed_rename(task_id)
+        source_id = frappe.db.get_value(SCHEDULE_REVISION, initial["scheduleRevisionId"], "source_file")
+        file_class = type(frappe.get_doc("File", source_id))
+        get_content = file_class.get_content
+
+        def get_replaced_content(source):
+            return "damaged source" if source.name == source_id else get_content(source)
+
+        with patch.object(file_class, "get_content", get_replaced_content):
+            receipt = managed.apply_batch(project_id, batch)
+        self.assertEqual(receipt.get("applied"), 1, receipt)
+        self.assertEqual(frappe.db.get_value("Task", task_id, "subject"), "Confirmed journal rename")
+        self.assertIsNone(current_schedule_revision_id(project_id, receipt["revision"]))
+
+    def _managed_rename(self, task_id):
+        from dinext_msproject.api import managed
+        from dinext_msproject.tests.test_managed_plan import TestManagedPlan, managed_batch
+
+        project_id = self.project.name
+        plan_id = managed.bind(project_id)["planId"]
+        profile_id, _ = TestManagedPlan().publish_title_profile()
+        snapshot = managed.plan_snapshot(project_id, plan_id, profile_id)
+        return managed_batch(snapshot, {task_id: {"title": "Confirmed journal rename"}})
+
     def test_managed_creation_retains_the_old_schedule_and_publishes_a_new_revision(self):
         from dinext_msproject.frappe_schedule import SCHEDULE_REVISION
         from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest

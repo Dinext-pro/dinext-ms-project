@@ -14,7 +14,7 @@ from frappe.model.naming import getseries, parse_naming_series
 from dinext_msproject import exchange, profile_service
 from dinext_msproject.api.managed import _bound_store, _is_digest, _unique_fields
 from dinext_msproject.api.v1 import _error
-from dinext_msproject.frappe_store import FrappeExchangeStore, find_plan_binding
+from dinext_msproject.frappe_store import FrappeExchangeStore, check_project_rollup_source, find_plan_binding
 
 _PREVIEW_SECONDS = 600
 _INTENT_FIELDS = {
@@ -97,7 +97,7 @@ def apply_task_deletion(project_id: str, command: str):
                 raise exchange.ExchangeError("stale_task", 409)
             if not hmac.compare_digest(preview_token, _sign(project_id, intent, deletion, profile, valid_until)):
                 raise exchange.ExchangeError("preview_changed", 409)
-            _check_project_rollup_source(observed_project, project)
+            check_project_rollup_source(observed_project, project)
 
             writing = True
             frappe.delete_doc("Task", deletion["taskId"], ignore_permissions=False, ignore_missing=False)
@@ -181,19 +181,6 @@ def _writable_project(store: FrappeExchangeStore, project_id: str, intent: dict,
     if find_plan_binding(project.name, for_update=lock) != intent["planId"]:
         raise exchange.ExchangeError("plan_binding_mismatch", 409)
     return project
-
-
-def _check_project_rollup_source(observed: Document, locked: Document) -> None:
-    # Task.after_delete saves all Project columns through get_cached_doc().
-    # Its nonlocking read must agree with the row that this transaction locked.
-    current = locked.get_valid_dict(ignore_virtual=True)
-    if observed.get_valid_dict(ignore_virtual=True) != current:
-        raise exchange.ExchangeError("stale_project", 409)
-    cached = frappe.get_cached_doc("Project", locked.name)
-    if cached.get_valid_dict(ignore_virtual=True) != current:
-        frappe.clear_document_cache("Project", locked.name)
-        if frappe.get_cached_doc("Project", locked.name).get_valid_dict(ignore_virtual=True) != current:
-            raise exchange.ExchangeError("stale_project", 409)
 
 
 def _deletable_task(project_id: str, intent: dict, *, lock: bool) -> Document:

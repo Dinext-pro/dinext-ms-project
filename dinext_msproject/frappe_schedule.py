@@ -9,10 +9,11 @@ from uuid import uuid4
 
 import frappe
 from frappe.model import get_permitted_fields
+from frappe.model.document import Document
 from frappe.utils import cint, flt, getdate
 
 from dinext_msproject import mpp_import
-from dinext_msproject.exchange import ExchangeError, _digest, _uuid
+from dinext_msproject.exchange import ExchangeError, TaskChanges, _digest, _uuid
 from dinext_msproject.frappe_store import FrappeExchangeStore
 
 SCHEDULE_REVISION = "MS Project Schedule Revision"
@@ -20,6 +21,7 @@ RELATION_TYPES = {0: "FF", 1: "FS", 2: "SF", 3: "SS"}
 TASK_FIELDS = ("subject", "status", "parent_task", "is_group", "is_milestone", "exp_start_date", "exp_end_date")
 _TASK_SCHEDULE_FIELDS = ("expected_time", "actual_time", "act_start_date", "act_end_date", "progress", "type")
 _RELATION_FIELDS = ("predecessor", "type", "buffer_days", "is_active")
+_PROJECT_SCHEDULE_FIELDS = ("expected_start_date", "expected_end_date", "actual_start_date", "actual_end_date", "holiday_list")
 
 
 def worker_access(worker_id: str) -> bool:
@@ -167,19 +169,19 @@ def current_schedule_revision_id(project_id: str, source_revision: str, *, lock:
                                "name", order_by="creation desc, name desc", for_update=lock)
 
 
-def read_creation_base(project_id: str, source_revision: str) -> tuple[dict, str] | None:
-    """Read the still-current reference before the authorized Task insert."""
+def read_derivation_base(project_id: str, source_revision: str) -> tuple[dict, str] | None:
+    """Read the still-current minute revision before an authorized native write."""
     revision_id = current_schedule_revision_id(project_id, source_revision, lock=True)
     if revision_id is None:
         return None
     try:
         return _read_revision(project_id, revision_id, lock=True)
     except ExchangeError:
-        # The revision requires a readable source and full scope. Native Task creation has its own permissions.
+        # Minute revisions require a readable source and full scope. Native Task writes have separate permissions.
         return None
 
 
-def save_creation_revision(store: FrappeExchangeStore, project_id: str, base: tuple[dict, str],
+def save_creation_revision(store: FrappeExchangeStore, project: Document, base: tuple[dict, str],
                            task_id: str, native_uid: int, source_revision: str) -> None:
     schedule, source_file = base
     prior_ids = schedule["taskIds"]
@@ -189,10 +191,8 @@ def save_creation_revision(store: FrappeExchangeStore, project_id: str, base: tu
     if not all(mpp_import._positive_id(value) for value in (uid, *row_ids)) or len(prior_ids) >= mpp_import._MAX_ROWS:
         return
     task_ids = {**prior_ids, str(uid): task_id}
-    project = store.read_project(project_id, for_update=True)
-    try:
-        native = _check_scope(store, project, task_ids, lock=True)
-    except ExchangeError:
+    native = _read_derived_projection(store, project, task_ids)
+    if native is None:
         return
     created = native["tasks"][str(uid)]
     existing_tasks = {key: value for key, value in native["tasks"].items() if key != str(uid)}
@@ -202,9 +202,56 @@ def save_creation_revision(store: FrappeExchangeStore, project_id: str, base: tu
 
     for snapshot, row_id in zip(snapshots, row_ids, strict=True):
         _append_unscheduled_root(snapshot, uid, row_id, created["subject"])
+    schedule["taskIds"] = task_ids
+    _save_derived_revision(project.name, source_file, source_revision, native, schedule)
+
+
+def save_field_revision(store: FrappeExchangeStore, project: Document, base: tuple[dict, str],
+                        changes: dict[str, TaskChanges], source_revision: str) -> None:
+    schedule, source_file = base
+    task_ids = schedule["taskIds"]
+    uid_by_task = {task_id: uid for uid, task_id in task_ids.items()}
+    if not changes.keys() <= uid_by_task.keys():
+        return
+    native = _read_derived_projection(store, project, task_ids)
+    if native is None:
+        return
+
+    expected = schedule["nativeProjection"]["tasks"]
+    titles = {}
+    for task_id, fields in changes.items():
+        uid = uid_by_task[task_id]
+        if "title" in fields:
+            expected[uid]["subject"] = titles[uid] = fields["title"]
+        if "typeId" in fields:
+            actual_type = native["tasks"][uid]["planning"]["type"]
+            if (actual_type or None) != fields["typeId"]:
+                return
+            expected[uid]["planning"]["type"] = actual_type
+    if native["tasks"] != expected:
+        return
+
+    # The business type belongs to the native projection. Project's model type controls scheduling.
+    for snapshot in (schedule["stored"], schedule["recalculated"]):
+        for row in snapshot["model"]["tasks"]:
+            if (uid := str(row["uniqueId"])) in titles:
+                row["name"] = titles[uid]
+    _save_derived_revision(project.name, source_file, source_revision, native, schedule)
+
+
+def _read_derived_projection(store: FrappeExchangeStore, previous: Document, task_ids: dict[str, str]) -> dict | None:
+    try:
+        current = store.read_project(previous.name, for_update=True)
+        if any(previous.get(field) != current.get(field) for field in _PROJECT_SCHEDULE_FIELDS):
+            return None
+        return _check_scope(store, current, task_ids, lock=True)
+    except ExchangeError:
+        return None
+
+
+def _save_derived_revision(project_id: str, source_file: str, source_revision: str, native: dict, schedule: dict) -> None:
     previous_revision_id = schedule["revisionId"]
     schedule.pop("scheduleHash")
-    schedule["taskIds"] = task_ids
     schedule["derivedFromScheduleRevisionId"] = previous_revision_id
     schedule.setdefault("importScheduleRevisionId", previous_revision_id)
     _insert_revision(project_id, source_file, source_revision, native, schedule)
@@ -259,6 +306,8 @@ def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_tas
     with store.write_scope(project_id) if lock else nullcontext():
         if not frozen_export and store.revision(project_id) != record.source_revision:
             raise ExchangeError("schedule_projection_changed", 409)
+        if lock and not frozen_export:
+            project = store.read_project(project_id, for_update=True)
         native = _check_scope(store, project, schedule["taskIds"], lock=lock, require_task_export=require_task_export,
                               frozen_export=frozen_export)
         if not frozen_export and _digest(native) != record.native_fingerprint:
@@ -268,7 +317,8 @@ def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_tas
         if (not source.is_private or source.attached_to_doctype != "Project" or source.attached_to_name != project.name
                 or not source.has_permission("read")):
             raise ExchangeError("schedule_source_forbidden", 403)
-        if sha256(source.get_content()).hexdigest() != schedule["sourceSha256"]:
+        content = source.get_content()
+        if not isinstance(content, bytes) or sha256(content).hexdigest() != schedule["sourceSha256"]:
             raise ExchangeError("schedule_source_changed", 409)
     except (frappe.DoesNotExistError, frappe.PermissionError, OSError) as error:
         frappe.clear_last_message()

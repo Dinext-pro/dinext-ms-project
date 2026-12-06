@@ -13,7 +13,8 @@ from frappe.model.document import Document
 from dinext_msproject import exchange, profile_service, rules
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.frappe_profile_fields import task_fields
-from dinext_msproject.frappe_store import PLAN_BINDING, FrappeExchangeStore, find_plan_binding
+from dinext_msproject.frappe_schedule import read_derivation_base, save_field_revision
+from dinext_msproject.frappe_store import PLAN_BINDING, FrappeExchangeStore, check_project_rollup_source, find_plan_binding
 
 _DEFAULT_SNAPSHOT_TTL = 3600
 _BATCH_FIELDS = ("schemaVersion", "baseRevision", "batchId", "operations")
@@ -128,7 +129,11 @@ def apply_batch(project_id: str, batch: dict | str):
             profile = None
             policy_error = error
 
+        prepared_revision = None
+        edits: dict[str, exchange.TaskChanges] = {}
+
         def validate(pending: list[tuple[exchange.TaskRecord, exchange.TaskChanges]]) -> None:
+            nonlocal prepared_revision
             project = store.read_project(project_id, for_update=True)
             if not project.has_permission("write"):
                 raise exchange.ExchangeError("forbidden", 403)
@@ -138,8 +143,19 @@ def apply_batch(project_id: str, batch: dict | str):
             _validate_policy(context, profile)
             _validate_changes(profile, pending)
             _validate_task_rules(store, profile, pending)
+            for task, requested in pending:
+                if changed := exchange.changed_task_fields(task, requested):
+                    edits[task.task_id] = changed
+            if edits:
+                check_project_rollup_source(store.read_project(project_id), project)
+                if schedule_base := read_derivation_base(project_id, operations["baseRevision"]):
+                    prepared_revision = project, schedule_base
 
-        return exchange.apply_batch(store, project_id, operations, context=context, validate=validate, allow_task_type=True)
+        result = exchange.apply_batch(store, project_id, operations, context=context, validate=validate, allow_task_type=True)
+        if prepared_revision is not None and result["revision"] != operations["baseRevision"]:
+            project, schedule_base = prepared_revision
+            save_field_revision(store, project, schedule_base, edits, result["revision"])
+        return result
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
         frappe.db.rollback()
         return _error(exchange.ExchangeError("exchange_busy", 503))

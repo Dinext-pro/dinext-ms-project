@@ -216,12 +216,7 @@ def apply_batch(
         if validate is not None:
             validate(pending)
         for task, changes in pending:
-            updated: TaskChanges = {}
-            if "title" in changes and changes["title"] != task.title:
-                updated["title"] = changes["title"]
-            if "typeId" in changes and changes["typeId"] != task.type_id:
-                updated["typeId"] = changes["typeId"]
-            if updated:
+            if updated := changed_task_fields(task, changes):
                 store.save_task(task, updated)
         response: Receipt = {
             "batchId": batch.batch_id,
@@ -232,6 +227,15 @@ def apply_batch(
             response["requestSha256"] = context["requestSha256"]
         store.save_receipt(project_id, batch.batch_id, fingerprint, response, op_ids)
         return response
+
+
+def changed_task_fields(task: TaskRecord, requested: TaskChanges) -> TaskChanges:
+    updated: TaskChanges = {}
+    if "title" in requested and requested["title"] != task.title:
+        updated["title"] = requested["title"]
+    if "typeId" in requested and requested["typeId"] != task.type_id:
+        updated["typeId"] = requested["typeId"]
+    return updated
 
 
 def _matched_receipt(store: ExchangeStore, project_id: str, batch_id: str, fingerprint: str) -> Receipt | None:
