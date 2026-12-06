@@ -71,6 +71,151 @@ class TestFrappeMppSchedule(FrappeTestCase):
         self.assertEqual(managed_creation.apply_task_creation(project_id, command), result)
         return result
 
+    def _delete_managed_leaf(self, task_id):
+        from dinext_msproject.api import managed, managed_structure
+        from dinext_msproject.tests.test_managed_plan import TestManagedPlan, deletion_command
+
+        project_id = self.project.name
+        plan_id = managed.bind(project_id)["planId"]
+        profile_id, _ = TestManagedPlan().publish_title_profile(allow_deletion=True)
+        plan = managed.plan_snapshot(project_id, plan_id, profile_id)
+        task = next(task for task in plan["snapshot"]["tasks"] if task["taskId"] == task_id)
+        profile = plan["effectiveProfile"]
+        intent = {
+            "batchId": str(uuid4()), "planId": plan_id, "profileId": profile_id,
+            "profileVersion": profile["profileVersion"], "profileHash": profile["profileHash"],
+            "baseRevision": plan["snapshot"]["revision"], "taskId": task_id, "expectedVersion": task["version"],
+        }
+        preview = managed_structure.preview_task_deletion(project_id, intent)
+        self.assertIn("previewToken", preview, preview)
+        command = json.dumps(deletion_command(intent, preview))
+        receipt = managed_structure.apply_task_deletion(project_id, command)
+        self.assertIn("deletion", receipt, receipt)
+        self.assertEqual(managed_structure.apply_task_deletion(project_id, command), receipt)
+        self.assertFalse(frappe.db.exists("Task", task_id))
+        return receipt
+
+    def _insert_independent_schedule_row(self, *, extends_finish=False):
+        from copy import deepcopy
+
+        for stage in ("onOpen", "recalculated"):
+            snapshot = self.inputs["extraction"][stage]
+            rows = snapshot["model"]["tasks"]
+            rows[0]["wbs"], rows[1]["wbs"], rows[2]["wbs"] = "2", "2.1", "Special-2"
+            target = deepcopy(rows[1])
+            target.update(uniqueId=12, name="Independent task to remove", outlineLevel=1, wbs="1")
+            target["progress"]["actualDates"] = {"start": None, "finish": None}
+            target["schedule"].update(start=snapshot["projectStart"], finish="2027-03-09T11:00:00", durationMinutes=120)
+            if extends_finish:
+                target["schedule"]["finish"] = snapshot["projectFinish"] = "2027-03-12T16:00:00"
+            rows.insert(0, target)
+            for position in snapshot["positions"]:
+                position["rowId"] += 1
+            snapshot["positions"].insert(0, {"taskUniqueId": 12, "rowId": 1, "parentUniqueId": None})
+
+    def test_managed_deletion_keeps_the_remaining_minute_plan_and_renumbers_standard_wbs(self):
+        from copy import deepcopy
+
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
+
+        self._insert_independent_schedule_row()
+        initial = self.confirm()
+        project_id = self.project.name
+        prior_id = initial["scheduleRevisionId"]
+        before = self.api.revision_schedule(project_id, prior_id)
+        deleted = self._delete_managed_leaf(initial["taskIds"]["12"])
+
+        current_id = current_schedule_revision_id(project_id, deleted["revision"])
+        self.assertIsNotNone(current_id, deleted)
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": project_id}), 2)
+        current = self.api.revision_schedule(project_id, current_id)
+        self.assertEqual(current["derivedFromScheduleRevisionId"], prior_id)
+        self.assertEqual(current["importScheduleRevisionId"], prior_id)
+        self.assertEqual(current["sourceSha256"], before["sourceSha256"])
+        self.assertEqual(current["taskIds"], {uid: task_id for uid, task_id in before["taskIds"].items() if uid != "12"})
+        for phase in ("stored", "recalculated"):
+            expected = deepcopy(before[phase])
+            expected["positions"].pop(0)
+            expected["model"]["tasks"].pop(0)
+            for position in expected["positions"]:
+                position["rowId"] -= 1
+            expected["model"]["tasks"][0]["wbs"] = "1"
+            expected["model"]["tasks"][1]["wbs"] = "1.1"
+            self.assertEqual(current[phase], expected)
+
+    def test_managed_deletion_cannot_derive_an_unknown_project_finish(self):
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
+        from dinext_msproject.tests.test_mpp_export import TestFrappeContractorScheduleExport
+
+        self._insert_independent_schedule_row(extends_finish=True)
+        initial = self.confirm()
+        receipt = self._delete_managed_leaf(initial["taskIds"]["12"])
+        self.assertIsNone(current_schedule_revision_id(self.project.name, receipt["revision"]))
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": self.project.name}), 1)
+        profile = TestFrappeContractorScheduleExport().publish_profile("internal-export")
+        request = mpp_export.start_schedule_export(
+            self.project.name, str(uuid4()), initial["scheduleRevisionId"], receipt["revision"], profile,
+        )
+        self.assertEqual(request, {"code": "schedule_projection_changed"})
+
+    def test_managed_deletion_leaves_the_schedule_unavailable_when_actual_dates_were_not_captured(self):
+        from dinext_msproject.frappe_schedule import current_schedule_revision_id
+
+        self._insert_independent_schedule_row()
+        for stage in ("onOpen", "recalculated"):
+            self.inputs["extraction"][stage]["model"]["tasks"][0]["progress"].pop("actualDates")
+        initial = self.confirm()
+        receipt = self._delete_managed_leaf(initial["taskIds"]["12"])
+        self.assertIsNone(current_schedule_revision_id(self.project.name, receipt["revision"]))
+
+    def test_managed_deletion_does_not_publish_a_renumbered_wbs_collision(self):
+        from dinext_msproject.frappe_schedule import current_schedule_revision_id
+
+        self._insert_independent_schedule_row()
+        for stage in ("onOpen", "recalculated"):
+            tasks = self.inputs["extraction"][stage]["model"]["tasks"]
+            tasks[0]["wbs"] = "Initial"
+            tasks[3]["wbs"] = "1"
+        initial = self.confirm()
+        receipt = self._delete_managed_leaf(initial["taskIds"]["12"])
+        self.assertIsNone(current_schedule_revision_id(self.project.name, receipt["revision"]))
+
+    def test_managed_deletion_removes_only_the_calendar_that_loses_its_last_task(self):
+        from dinext_msproject.frappe_schedule import current_schedule_revision_id
+
+        self._insert_independent_schedule_row()
+        for stage in ("onOpen", "recalculated"):
+            model = self.inputs["extraction"][stage]["model"]
+            model["tasks"][0]["calendar"] = "Isolated task calendar"
+            for group in ("weekdays", "exceptions"):
+                model[group] += [{**row, "calendar": "Isolated task calendar"} for row in model[group]]
+        initial = self.confirm()
+        receipt = self._delete_managed_leaf(initial["taskIds"]["12"])
+        current = self.api.revision_schedule(self.project.name, current_schedule_revision_id(self.project.name, receipt["revision"]))
+        for stage in ("stored", "recalculated"):
+            model = current[stage]["model"]
+            for group in ("weekdays", "exceptions"):
+                self.assertEqual({row["calendar"] for row in model[group]}, {"Standard"})
+
+    def test_managed_deletion_after_creation_writes_a_new_revision_for_the_same_survivors(self):
+        from dinext_msproject.frappe_schedule import current_schedule_revision_id
+
+        initial = self.confirm()
+        project_id = self.project.name
+        before = self.api.revision_schedule(project_id, initial["scheduleRevisionId"])
+        created = self._create_managed_leaf()
+        created_revision_id = current_schedule_revision_id(project_id, created["revision"])
+        deleted = self._delete_managed_leaf(created["createdTask"]["taskId"])
+        current_id = current_schedule_revision_id(project_id, deleted["revision"])
+        self.assertIsNotNone(current_id)
+        self.assertNotIn(current_id, (created_revision_id, initial["scheduleRevisionId"]))
+        current = self.api.revision_schedule(project_id, current_id)
+        self.assertEqual(current["derivedFromScheduleRevisionId"], created_revision_id)
+        self.assertEqual(current["importScheduleRevisionId"], initial["scheduleRevisionId"])
+        for phase in ("stored", "recalculated", "taskIds"):
+            self.assertEqual(current[phase], before[phase])
+
     def test_managed_fields_create_one_revision_and_keep_the_existing_minute_model(self):
         from copy import deepcopy
 

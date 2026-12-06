@@ -14,6 +14,7 @@ from frappe.model.naming import getseries, parse_naming_series
 from dinext_msproject import exchange, profile_service
 from dinext_msproject.api.managed import _bound_store, _is_digest, _unique_fields
 from dinext_msproject.api.v1 import _error
+from dinext_msproject.frappe_schedule import read_derivation_base, save_deletion_revision
 from dinext_msproject.frappe_store import FrappeExchangeStore, check_project_rollup_source, find_plan_binding
 
 _PREVIEW_SECONDS = 600
@@ -98,6 +99,7 @@ def apply_task_deletion(project_id: str, command: str):
             if not hmac.compare_digest(preview_token, _sign(project_id, intent, deletion, profile, valid_until)):
                 raise exchange.ExchangeError("preview_changed", 409)
             check_project_rollup_source(observed_project, project)
+            schedule_base = read_derivation_base(project_id, revision)
 
             writing = True
             frappe.delete_doc("Task", deletion["taskId"], ignore_permissions=False, ignore_missing=False)
@@ -108,9 +110,12 @@ def apply_task_deletion(project_id: str, command: str):
                 raise exchange.ExchangeError("task_name_series_changed", 409)
             if current == number - 1:
                 getseries(series, width)
+            new_revision = store.revision(project_id)
+            if schedule_base is not None:
+                save_deletion_revision(store, project, schedule_base, deletion["taskId"], new_revision)
             response: exchange.Receipt = {
                 "batchId": batch_id, "deletion": deletion, "applied": 1,
-                "revision": store.revision(project_id), "requestSha256": request_digest,
+                "revision": new_revision, "requestSha256": request_digest,
             }
             store.save_receipt(project_id, batch_id, fingerprint, response, [batch_id])
             return response

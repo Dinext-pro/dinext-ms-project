@@ -2,7 +2,7 @@
 
 import hmac
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from hashlib import sha256
 from uuid import uuid4
@@ -204,6 +204,103 @@ def save_creation_revision(store: FrappeExchangeStore, project: Document, base: 
         _append_unscheduled_root(snapshot, uid, row_id, created["subject"])
     schedule["taskIds"] = task_ids
     _save_derived_revision(project.name, source_file, source_revision, native, schedule)
+
+
+def save_deletion_revision(store: FrappeExchangeStore, project: Document, base: tuple[dict, str],
+                           task_id: str, source_revision: str) -> None:
+    schedule, source_file = base
+    removed_uid = next((uid for uid, mapped in schedule["taskIds"].items() if mapped == task_id), None)
+    if removed_uid is None or len(schedule["taskIds"]) < 2:
+        return
+    stored = _without_detached_root(schedule["stored"], int(removed_uid))
+    recalculated = _without_detached_root(schedule["recalculated"], int(removed_uid))
+    if stored is None or recalculated is None:
+        return
+
+    task_ids = {uid: mapped for uid, mapped in schedule["taskIds"].items() if uid != removed_uid}
+    native = _read_derived_projection(store, project, task_ids)
+    expected = {uid: row for uid, row in schedule["nativeProjection"]["tasks"].items() if uid != removed_uid}
+    if native is None or native["tasks"] != expected:
+        return
+
+    schedule.update(stored=stored, recalculated=recalculated, taskIds=task_ids)
+    _save_derived_revision(project.name, source_file, source_revision, native, schedule)
+
+
+def _without_detached_root(snapshot: dict, uid: int) -> dict | None:
+    model, tasks, positions = mpp_import._model(snapshot)
+    task, position = tasks[uid], positions[uid]
+    if (position["parentUniqueId"] is not None or task["summary"] or task["milestone"]
+            or any(row["parentUniqueId"] == uid for row in positions.values())
+            or any(uid in (row["fromUniqueId"], row["toUniqueId"]) for row in model["dependencies"])
+            or any(row["taskUniqueId"] == uid for row in model["assignments"])):
+        return None
+    remaining = [row for row in model["tasks"] if row["uniqueId"] != uid]
+    if not _known_plan_bounds_after_deletion(snapshot, task, remaining):
+        return None
+
+    # Project renumbers rows and default WBS codes after removal, while preserving custom WBS.
+    removed_row = position["rowId"]
+    siblings: dict[int | None, int] = defaultdict(int)
+    outline = {}
+    codes = {}
+    renumbered = set()
+    for position in sorted(positions.values(), key=lambda row: row["rowId"]):
+        task_uid, parent = position["taskUniqueId"], position["parentUniqueId"]
+        siblings[parent] += 1
+        ordinal = str(siblings[parent])
+        outline[task_uid] = ordinal if parent is None else f"{outline[parent]}.{ordinal}"
+        if task_uid == uid:
+            continue
+        wbs = tasks[task_uid]["wbs"]
+        if position["rowId"] > removed_row and wbs == outline[task_uid]:
+            root, dot, remainder = wbs.partition(".")
+            wbs = f"{int(root) - 1}{dot}{remainder}"
+            renumbered.add(wbs)
+        codes[task_uid] = wbs
+    occurrences = Counter(codes.values())
+    if any(occurrences[code] > 1 for code in renumbered):
+        return None
+
+    remaining_positions = [
+        {**row, "rowId": row["rowId"] - int(row["rowId"] > removed_row)}
+        for row in snapshot["positions"] if row["taskUniqueId"] != uid
+    ]
+    remaining_tasks = [
+        {**row, "wbs": codes[row["uniqueId"]]} for row in remaining
+    ]
+    remaining_model = {**model, "tasks": remaining_tasks}
+    if calendar := task["calendar"]:
+        retained_calendars = {snapshot["projectCalendar"], *(row["calendar"] for row in remaining_tasks),
+                              *(row["baseCalendar"] for row in model["resources"])}
+        if calendar.casefold() not in {name.casefold() for name in retained_calendars if name is not None}:
+            for group in ("weekdays", "exceptions"):
+                remaining_model[group] = [row for row in model[group] if row["calendar"].casefold() != calendar.casefold()]
+    return {**snapshot, "positions": remaining_positions, "model": remaining_model}
+
+
+def _known_plan_bounds_after_deletion(snapshot: dict, task: dict, remaining: list[dict]) -> bool:
+    if any(task["progress"].get(field) for field in ("actualWorkMinutes", "percentComplete", "percentWorkComplete")):
+        return False
+    actual_dates = task["progress"].get("actualDates")
+    if actual_dates is None or any(actual_dates.values()):
+        return False
+    schedule = task["schedule"]
+    start, finish = (mpp_import._date(schedule[key]) for key in ("start", "finish"))
+    if start is None and finish is None:
+        return task["manual"] and schedule["durationMinutes"] is None
+
+    plan_start, plan_finish = (mpp_import._date(snapshot[key]) for key in ("projectStart", "projectFinish"))
+    if plan_start is None or plan_finish is None or start is None or finish is None:
+        return False
+    if not plan_start <= start <= finish <= plan_finish:
+        return False
+
+    surviving_schedules = [row["schedule"] for row in remaining if not row["summary"]]
+    return (
+        (start > plan_start or any(mpp_import._date(row["start"]) == plan_start for row in surviving_schedules))
+        and (finish < plan_finish or any(mpp_import._date(row["finish"]) == plan_finish for row in surviving_schedules))
+    )
 
 
 def save_field_revision(store: FrappeExchangeStore, project: Document, base: tuple[dict, str],
