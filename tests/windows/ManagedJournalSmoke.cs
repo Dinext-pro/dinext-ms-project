@@ -281,6 +281,11 @@ internal static partial class ManagedJournalSmoke
             CheckCompositionBoundary(app, path, service, proof);
             return;
         }
+        if (mode == "working-composition-offline")
+        {
+            CheckCompositionOffline(app, path, service, proof);
+            return;
+        }
         if (mode == "working-baseline-ribbon")
         {
             CheckBaselineRibbon(app, path, service, proof, processId);
@@ -1072,6 +1077,16 @@ internal static partial class ManagedJournalSmoke
             Check(!File.Exists(JournalConnectionPath(path)), "binding with an empty pool did not create a connection", proof);
             DetachEmptyPool();
             Check(app.FileSave(), "the unbound MPP saved after detaching the pool", proof);
+
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: true, proof);
+            Check(app.FileSave(), "the ordinary resource pool saved before attempting the binding", proof);
+            var unbound = ReadSavedBytes(path);
+            Reject("общий пул ресурсов", () => Call(service, "Open"));
+            Check(!File.Exists(JournalConnectionPath(path)) && ReadSavedBytes(path).SequenceEqual(unbound),
+                "binding the shared pool did not create a connection or rewrite the MPP", proof);
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: false, proof);
+            Check(app.FileSave(), "the unbound MPP saved after the ordinary plan detached", proof);
+
             Check((string)Call(service, "Open") == "Unchanged", "the linked MPP opened with the current localhost snapshot", proof);
             var original = ReadSavedBytes(path);
             Call(service, "Rename", Uid, "Accepted");
@@ -1084,6 +1099,11 @@ internal static partial class ManagedJournalSmoke
                 "the rejected pool link did not change the MPP bytes or journal state", proof);
 
             DetachEmptyPool();
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: true, proof);
+            Reject("общий пул ресурсов", () => Call(service, "Save"));
+            Check(ReadSavedBytes(path).SequenceEqual(original) && (string)Call(service, "States") == "Applied",
+                "the empty sharer did not advance the journal or rewrite the pool MPP", proof);
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: false, proof);
             Call(service, "Save");
             var saved = ReadSavedBytes(path);
             Check((string)Call(service, "States") == "Saved" && !saved.SequenceEqual(original),
@@ -1094,6 +1114,12 @@ internal static partial class ManagedJournalSmoke
             Check((string)Call(service, "States") == "Saved" && ReadSavedBytes(path).SequenceEqual(saved),
                 "the saved title remained unqueued and the MPP unchanged while the pool was attached", proof);
             DetachEmptyPool();
+
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: true, proof);
+            Reject("общий пул ресурсов", () => Call(service, "Freeze"));
+            Check((string)Call(service, "States") == "Saved" && ReadSavedBytes(path).SequenceEqual(saved),
+                "the saved title remained unqueued and the MPP unchanged while the ordinary plan shared it", proof);
+            SetEmptySharer(app, poolWindow, linkedWindow, poolPath, path, share: false, proof);
             Check(Guid.TryParse((string)Call(service, "Freeze"), out _), "only the saved title was queued", proof);
         }
         finally
@@ -1102,6 +1128,52 @@ internal static partial class ManagedJournalSmoke
             if (IsActive(app, poolPath))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckCompositionOffline(MSP.Application app, string path, object service, List<string> proof)
+    {
+        Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
+            "the cold Project process received no probe token", proof);
+        var linkedWindow = app.ActiveWindow;
+        var sharerPath = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
+        var saved = ReadSavedBytes(path);
+        Check(app.FileOpenEx(Name: sharerPath, NoAuto: true, DoNotLoadFromEnterprise: true) && IsActive(app, sharerPath),
+            "the ordinary MPP opened in the cold Project process", proof);
+        var sharerWindow = app.ActiveWindow;
+        try
+        {
+            SetEmptySharer(app, sharerWindow, linkedWindow, sharerPath, path, share: true, proof);
+            Reject("общий пул ресурсов", () => Call(service, "OpenOffline"));
+            Check(ReadSavedBytes(path).SequenceEqual(saved), "the rejected offline open preserved the saved MPP", proof);
+            SetEmptySharer(app, sharerWindow, linkedWindow, sharerPath, path, share: false, proof);
+            Check((string)Call(service, "OpenOffline") == "Unchanged" && Task(app).Name == "Accepted" &&
+                (string)Call(service, "States") == "Queued", "the saved title and queue reopened offline after detaching the sharer", proof);
+        }
+        finally
+        {
+            sharerWindow.Activate();
+            if (IsActive(app, sharerPath))
+                app.FileCloseEx(Save: Discard);
+        }
+    }
+
+    private static void SetEmptySharer(MSP.Application app, MSP.Window sharerWindow, MSP.Window linkedWindow,
+        string sharerPath, string linkedPath, bool share, List<string> proof)
+    {
+        sharerWindow.Activate();
+        Check(IsActive(app, sharerPath) && app.ActiveProject.Resources.Count == 0,
+            "the ordinary synthetic sharer had no resources", proof);
+        var sharingChanged = share
+            ? app.ResourceSharing(Share: true, Name: Path.GetFileName(linkedPath), Pool: true)
+            : app.ResourceSharing(Share: false);
+        Check(sharingChanged && string.Equals(app.ActiveProject.ResourcePoolName, share ? linkedPath : sharerPath,
+                StringComparison.OrdinalIgnoreCase),
+            share ? "the empty ordinary MPP used the linked plan as its pool" : "the ordinary MPP detached the linked pool",
+            proof);
+        linkedWindow.Activate();
+        Check(IsActive(app, linkedPath) && app.ActiveProject.Resources.Count == 0 &&
+            string.Equals(app.ActiveProject.ResourcePoolName, linkedPath, StringComparison.OrdinalIgnoreCase),
+            "the linked MPP still reported its own path and zero resources", proof);
     }
 
     private static void CheckBaselineRibbon(MSP.Application app, string path, object service, List<string> proof, int processId)

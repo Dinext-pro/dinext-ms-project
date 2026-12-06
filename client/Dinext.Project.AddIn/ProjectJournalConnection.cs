@@ -190,7 +190,7 @@ namespace Dinext.Project.AddIn
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Dinext", "Project", "Journal", BitConverter.ToString(key).Replace("-", ""));
 
-        private static string ResolvePlanPath(string path)
+        internal static string ResolvePlanPath(string path)
         {
             try
             {

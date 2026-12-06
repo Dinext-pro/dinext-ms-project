@@ -274,6 +274,10 @@ try {
         $managedExit = Invoke-NativeProbe 'working-title-range' $draft
     } elseif ($CompositionBoundary) {
         $managedExit = Invoke-NativeProbe 'working-composition-boundary' $draft
+        if ($managedExit -ne 0) { throw 'The online Project composition probe failed.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-composition-offline' $draft
+        if ($offlineExit -ne 0) { throw 'The offline Project composition probe failed.' }
     } elseif ($BaselineRibbon) {
         $managedExit = Invoke-NativeProbe 'working-baseline-ribbon' $draft
     } elseif ($LookupBoundary) {

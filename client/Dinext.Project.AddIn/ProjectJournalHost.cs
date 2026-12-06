@@ -370,8 +370,11 @@ namespace Dinext.Project.AddIn
 
         private void OpenLocal()
         {
+            var project = application.ActiveProject;
             if (trace == null)
-                ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
+                ProjectJournalView.RequireSupportedLayout(project);
+            if (files != null && HasPath(project, planPath))
+                ManagedMppDocument.RequireOwnResourcePool(project);
             if (ownership != null)
                 return;
             var lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);

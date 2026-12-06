@@ -459,10 +459,24 @@ namespace Dinext.Project.AddIn
                 throw new InvalidOperationException("Open the linked writable MPP in Project.");
         }
 
-        private static void RequireOwnResourcePool(MSP.Project project)
+        internal static void RequireOwnResourcePool(MSP.Project project)
         {
-            if (!string.Equals(project.ResourcePoolName, project.FullName, StringComparison.OrdinalIgnoreCase))
+            var path = project.FullName;
+            var paths = StringComparer.OrdinalIgnoreCase;
+            if (!paths.Equals(project.ResourcePoolName, path))
                 throw new InvalidDataException("MPP использует общий пул ресурсов. Отключите его перед продолжением.");
+
+            string physicalPath = null;
+            foreach (MSP.Project open in project.Application.Projects)
+            {
+                var poolPath = open?.ResourcePoolName;
+                if (!ProjectJournalFiles.IsMppPath(poolPath) || paths.Equals(poolPath, open.FullName))
+                    continue;
+
+                if (paths.Equals(poolPath, path) || paths.Equals(ProjectJournalFiles.ResolvePlanPath(poolPath),
+                    physicalPath ??= ProjectJournalFiles.ResolvePlanPath(path)))
+                    throw new InvalidDataException("Другой открытый MPP использует этот план как общий пул ресурсов. Отключите пул в том проекте.");
+            }
         }
 
         private void VerifyCalendar()
