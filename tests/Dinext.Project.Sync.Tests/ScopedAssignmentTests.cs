@@ -33,6 +33,7 @@ public sealed class ScopedAssignmentTests : IDisposable
         schemaVersion = 1, batchId, opId, siteId = "localhost", userId = user, planId,
         profileId = "operations", profileVersion = 1, profileHash = new string('f', 64),
         baseRevision = Revision, scheduleRevisionId = scheduleId, taskId = "TASK-001", roleId = "Engineer",
+        resourceBinding = new string('e', 64),
         start = Start, finish = Finish,
         assignment = new { uniqueId = 23, taskUniqueId = 5, resourceUniqueId = 8, units = 0.25,
             workMinutes = 120, actualWorkMinutes = 0 },
@@ -114,6 +115,100 @@ public sealed class ScopedAssignmentTests : IDisposable
             Journal.RecordAssignmentReceipt(batchId, receipt)).Code);
         Assert.Equal(AssignmentState.Submitted, Journal.ReadPendingAssignment()?.State);
     }
+
+    [Fact]
+    public void ReopenedJournalDistinguishesAnOfflineDraftAndKeepsTheWorkingCheckpoint()
+    {
+        var journal = Journal;
+        journal.Initialize(original);
+        journal.BeginAssignment(batchId, original, OriginalSha, queuedOffline: true);
+        journal.SaveAssignmentCandidate(batchId, candidate, CandidateSha, Command());
+
+        var reopened = Journal;
+        var draft = Assert.IsType<AssignmentEntry>(reopened.ReadPendingAssignment());
+        Assert.True(draft.QueuedOffline);
+        Assert.Equal(AssignmentState.CandidateSaved, draft.State);
+        Assert.Equal(candidate.Id, draft.CandidateCheckpoint?.Id);
+        Assert.Equal(Command(), draft.RequestJson);
+        Assert.Null(draft.Receipt);
+        reopened.Initialize(original);
+        Assert.Equal(RecoveryResult.Unchanged, reopened.Recover(original));
+        Assert.Equal(RecoveryResult.ReconciliationRequired, reopened.Recover(candidate));
+        Assert.Throws<JournalException>(() => reopened.BeginAssignment(Guid.NewGuid(), original, OriginalSha));
+        Assert.Empty(reopened.ReadAssignmentsAwaitingCapacity());
+    }
+
+    [Theory]
+    [InlineData(false, HttpStatusCode.Conflict, "stale_schedule_revision", false)]
+    [InlineData(true, HttpStatusCode.Conflict, "stale_schedule_revision", false)]
+    [InlineData(true, HttpStatusCode.Forbidden, "forbidden", true)]
+    public async Task ADefinitiveConflictKeepsTheOfflineDraftUntilTheUserCancelsIt(
+        bool alreadySubmitted, HttpStatusCode postStatus, string code, bool rejectedWithoutWrite)
+    {
+        var journal = Journal;
+        journal.Initialize(original);
+        journal.BeginAssignment(batchId, original, OriginalSha, queuedOffline: true);
+        journal.SaveAssignmentCandidate(batchId, candidate, CandidateSha, Command());
+        if (alreadySubmitted)
+            journal.MarkAssignmentSubmitted(batchId);
+        var methods = new List<HttpMethod>();
+        using var http = new HttpClient(new Transport(request =>
+        {
+            methods.Add(request.Method);
+            return Task.FromResult(request.Method == HttpMethod.Get
+                ? ServerError(HttpStatusCode.NotFound, "receipt_missing")
+                : ServerError(postStatus, code, rejectedWithoutWrite));
+        }));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        Assert.Equal(code, (await Assert.ThrowsAsync<ExchangeException>(() =>
+            new ManagedAssignmentOutbox(journal, client).SendAsync())).Code);
+        var reopened = Journal;
+        var rejected = Assert.IsType<AssignmentEntry>(reopened.ReadPendingAssignment());
+        Assert.Equal(code, rejected.ConflictCode);
+        Assert.Equal(Command(), rejected.RequestJson);
+        Assert.Null(rejected.Receipt);
+        Assert.Equal(candidate.Id, rejected.CandidateCheckpoint?.Id);
+        reopened.Initialize(original);
+        Assert.Equal(RecoveryResult.Unchanged, reopened.Recover(original));
+        Assert.Equal("assignment_conflict_pending", (await Assert.ThrowsAsync<JournalException>(() =>
+            new ManagedAssignmentOutbox(reopened, client).SendAsync())).Code);
+        Assert.Equal(alreadySubmitted ? new[] { HttpMethod.Get, HttpMethod.Post } : new[] { HttpMethod.Post }, methods);
+        reopened.DiscardAssignment(batchId);
+        Assert.Null(Journal.ReadPendingAssignment());
+        Assert.Equal(AssignmentState.Discarded, Journal.ReadAssignment(batchId)?.State);
+        Assert.Empty(Journal.ReadAssignmentsAwaitingCapacity());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReceiptDeniedOrUnknownPostDoesNotDiscardADeferredAssignment(bool deniesReceipt)
+    {
+        var journal = Journal;
+        journal.Initialize(original);
+        journal.BeginAssignment(batchId, original, OriginalSha, queuedOffline: true);
+        journal.SaveAssignmentCandidate(batchId, candidate, CandidateSha, Command());
+        journal.MarkAssignmentSubmitted(batchId);
+        using var http = new HttpClient(new Transport(request =>
+        {
+            var isReceipt = request.Method == HttpMethod.Get;
+            return Task.FromResult(isReceipt && !deniesReceipt
+                ? ServerError(HttpStatusCode.NotFound, "receipt_missing")
+                : ServerError(HttpStatusCode.Forbidden, "forbidden", rejectedWithoutWrite: isReceipt));
+        }));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        await Assert.ThrowsAsync<ExchangeException>(() => new ManagedAssignmentOutbox(journal, client).SendAsync());
+        Assert.Equal(AssignmentState.Submitted, Journal.ReadPendingAssignment()?.State);
+        Assert.Null(Journal.ReadPendingAssignment()?.ConflictCode);
+        Assert.Throws<JournalException>(() => Journal.DiscardAssignment(batchId));
+    }
+
+    private static HttpResponseMessage ServerError(HttpStatusCode status, string code, bool rejectedWithoutWrite = false) => new(status)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new { message = new { code, rejectedWithoutWrite } }),
+            Encoding.UTF8, "application/json"),
+    };
 
     private sealed class Transport(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

@@ -312,6 +312,48 @@ public sealed class ExchangeClientTests
         Assert.Equal(2d, Assert.Single(capacity.Days).ExcessHours);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task AssignmentChoicesBelongToTheManagedSnapshot(bool stale, bool missingResourceBinding)
+    {
+        const string projectId = "P / 001";
+        var revision = new string('b', 64);
+        var scheduleId = Guid.NewGuid();
+        var published = PublishedProfile.Replace("\"mappings\":[", "\"allowAssignments\":true,\"mappings\":[")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        var payload = ManagedSnapshotResponse(published).Replace("\"r17\"", $"\"{revision}\"");
+        using var profileJson = JsonDocument.Parse(published);
+        var profileHash = profileJson.RootElement.GetProperty("message").GetProperty("profileHash").GetString();
+        payload = payload.Replace("\"canWriteProject\":true", $$"""
+            "canWriteProject":true,"assignmentOptions":[
+              {"taskId":"T-1","taskUid":17,"start":"2030-06-10T09:00:00","finish":"2030-06-10T17:00:00",
+               "scheduleRevisionId":"{{scheduleId}}","baseRevision":"{{(stale ? new string('c', 64) : revision)}}",
+               "profileHash":"{{profileHash}}","choices":[{"resourceUid":3,"resourceName":"Engineer","roleId":"Role",
+                 "resourceBinding":"{{(missingResourceBinding ? "" : new string('e', 64))}}"}]}
+            ]
+            """);
+        var transport = new Transport(_ => Reply(HttpStatusCode.OK, payload));
+        using var http = new HttpClient(transport);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+
+        if (stale || missingResourceBinding)
+        {
+            var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.GetManagedSnapshotAsync(projectId, ManagedPlanId, includeAssignmentOptions: true));
+            Assert.Equal("invalid_managed_snapshot", error.Code);
+            return;
+        }
+        var snapshot = await client.GetManagedSnapshotAsync(projectId, ManagedPlanId, includeAssignmentOptions: true);
+        Assert.Contains("include_assignment_options=true", transport.Uri!.Query);
+        var options = Assert.Single(snapshot.AssignmentOptions!);
+        Assert.Equal(scheduleId, options.ScheduleRevisionId);
+        var choice = Assert.Single(options.Choices);
+        Assert.Equal(3, choice.ResourceUid);
+        Assert.Equal(new string('e', 64), choice.ResourceBinding);
+    }
+
     [Fact]
     public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
     {

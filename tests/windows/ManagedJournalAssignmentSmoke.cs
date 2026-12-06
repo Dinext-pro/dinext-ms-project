@@ -12,10 +12,12 @@ internal static partial class ManagedJournalSmoke
     private static void RunTaskAssignment(MSP.Application app, string path, object service, string mode,
         Dictionary<string, object> config, List<string> proof)
     {
-        const int minutes = 120;
+        var minutes = config.TryGetValue("AssignmentWorkMinutes", out var configuredMinutes) ? (int)configuredMinutes : 120;
         var phases = mode.Split('-');
-        var restarting = phases[2] == "resume";
+        var phase = phases[2];
+        var restarting = phase == "resume";
         var stage = phases[3];
+        var offlineDraft = stage == "OfflineDraft" || stage == "OfflineConflict";
         var taskUid = (int)config["AssignmentTaskUid"];
         var resourceUid = (int)config["AssignmentResourceUid"];
         var directory = Path.GetDirectoryName(path);
@@ -60,6 +62,18 @@ internal static partial class ManagedJournalSmoke
             File.WriteAllText(proofPath, result);
         }
 
+        if (phase == "draft")
+        {
+            Check((string)Call(service, "OpenOfflineWithoutTransport") == "Unchanged" && Count() == 0,
+                "started a new Project process with the protected snapshot and blocked HTTP transport", proof);
+            Select();
+            Check((string)Call(service, "AssignSelectedTask", resourceUid, minutes, true, "") == "" &&
+                (string)Call(service, "PendingAssignmentState") == "CandidateSaved" &&
+                Count() == 0 && Shape() == File.ReadAllText(shapePath),
+                "saved the offline draft while the working MPP held the original schedule", proof);
+            return;
+        }
+
         if (!restarting)
         {
             Check(app.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: MSP.PjViewType.pjViewGantt),
@@ -70,6 +84,8 @@ internal static partial class ManagedJournalSmoke
             Check(app.FileSave() && (string)Call(service, "Open") == "Unchanged" && Count() == 0,
                 "bound the original synthetic schedule to localhost", proof);
             File.WriteAllText(shapePath, Shape());
+            if (offlineDraft)
+                return;
             Select();
             Check((string)Call(service, "AssignSelectedTask", resourceUid, minutes, false, "") == "" && Count() == 0 &&
                 Shape() == File.ReadAllText(shapePath), "canceling the choice leaves the MPP unchanged", proof);
@@ -87,6 +103,15 @@ internal static partial class ManagedJournalSmoke
         }
         else
         {
+            if (offlineDraft)
+            {
+                Check((string)Call(service, "OpenOfflineWithoutTransport") == "Unchanged" &&
+                    (string)Call(service, "PendingAssignmentState") == "CandidateSaved" &&
+                    (string)Call(service, "CheckRecoveredAssignmentCapacity") == "" &&
+                    Count() == 0 && Shape() == File.ReadAllText(shapePath),
+                    "the offline draft survived closing Project with the original MPP intact", proof);
+                Call(service, "RestoreTransport");
+            }
             if (stage == "CandidateSaved")
             {
                 Reject("Назначение ждёт подтверждения", () => Call(service, "OpenOffline"));
@@ -96,8 +121,22 @@ internal static partial class ManagedJournalSmoke
             if (recoverOffline)
                 Check((string)Call(service, "OpenOffline") == "OfflineSnapshotUnavailable" && Count() == 1,
                     "Project installed the matching candidate using its stored receipt offline", proof);
-            Check((string)Call(service, recoverOffline ? "RefreshOnline" : "Open") == "Unchanged",
+            Check((string)Call(service, recoverOffline || offlineDraft ? "RefreshOnline" : "Open") == "Unchanged",
                 "reopened the working MPP in a new Project process", proof);
+            if (stage == "OfflineConflict")
+            {
+                Check((string)Call(service, "PendingAssignmentConflict") == "stale_schedule_revision" && Count() == 0 &&
+                    Shape() == File.ReadAllText(shapePath),
+                    "Dinext rejected the stale draft and Project preserved the confirmed MPP", proof);
+                Check((string)Call(service, "RefreshOnline") == "Unchanged" &&
+                    (string)Call(service, "PendingAssignmentConflict") == "stale_schedule_revision",
+                    "refresh kept the conflict pending for an explicit decision", proof);
+                Call(service, "DiscardAssignmentConflict");
+                Check((string)Call(service, "PendingAssignmentState") == "" && Count() == 0 &&
+                    Shape() == File.ReadAllText(shapePath) && (string)Call(service, "CheckRecoveredAssignmentCapacity") == "",
+                    "explicit cancellation retired the draft without saving a duplicate assignment", proof);
+                return;
+            }
             if (stage == "Prepared")
             {
                 Check(Count() == 0, "the incomplete candidate was discarded", proof);
@@ -107,6 +146,8 @@ internal static partial class ManagedJournalSmoke
                 CheckCapacity((string)Call(service, "CheckRecoveredAssignmentCapacity"));
             Check((string)Call(service, "CheckRecoveredAssignmentCapacity") == "",
                 "the completed capacity check does not repeat on reopening", proof);
+            Check((string)Call(service, "PendingAssignmentState") == "",
+                "the journal retired the assignment draft after receiving the confirmation", proof);
         }
 
         var native = Task().Assignments.Cast<MSP.Assignment>().Single();
@@ -114,7 +155,7 @@ internal static partial class ManagedJournalSmoke
             Convert.ToInt32(native.Work, CultureInfo.InvariantCulture) == minutes &&
             Convert.ToInt32(native.ActualWork, CultureInfo.InvariantCulture) == 0 &&
             Equals(native.Start, Task().Start) && Equals(native.Finish, Task().Finish) && Shape() == File.ReadAllText(shapePath),
-            "Project preserved task dates, actuals and links and saved exactly one 120-minute assignment", proof);
+            $"Project preserved task dates, actuals and links and saved exactly one {minutes}-minute assignment", proof);
         Check(!Directory.EnumerateFiles(directory, ".dinext-assign-*").Any(), "retired the temporary MPP backup", proof);
     }
 }

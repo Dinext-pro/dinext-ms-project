@@ -29,11 +29,12 @@ class TaskTypeSnapshot(TypedDict):
     editableTaskIds: list[str]
 
 
-class _ManagedTaskTypes(TypedDict, total=False):
+class _ManagedSnapshotOptions(TypedDict, total=False):
     taskTypes: TaskTypeSnapshot
+    assignmentOptions: list[dict]
 
 
-class ManagedPlanSnapshot(_ManagedTaskTypes):
+class ManagedPlanSnapshot(_ManagedSnapshotOptions):
     snapshot: exchange.Snapshot
     planId: str
     siteId: str
@@ -71,7 +72,7 @@ def bind(project_id: str, plan_id: str | None = None):
 
 @frappe.whitelist(methods=["GET"])
 def plan_snapshot(
-    project_id: str, plan_id: str, profile_id: str | None = None,
+    project_id: str, plan_id: str, profile_id: str | None = None, include_assignment_options: bool = False,
 ) -> ManagedPlanSnapshot | dict[str, str]:
     """Pin the effective profile, catalogs and plan revision for an authorized client."""
     try:
@@ -108,6 +109,12 @@ def plan_snapshot(
             }
             if store.revision(project.name) != snapshot["revision"]:
                 raise exchange.ExchangeError("stale_snapshot", 409)
+        if include_assignment_options and can_write and profile["profile"].get("allowAssignments") is True:
+            from dinext_msproject.api.managed_assignment import assignment_snapshot_options
+
+            options = assignment_snapshot_options(project.name, snapshot["revision"], profile["profileHash"])
+            if options is not None:
+                result["assignmentOptions"] = options
         return result
     except exchange.ExchangeError as error:
         return _error(error)

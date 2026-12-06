@@ -48,6 +48,10 @@ namespace Dinext.Project.AddIn
 
         public string OpenOffline() => OpenCore(offline: true);
 
+        public string OpenOfflineWithoutTransport() => OpenCore(offline: true, blockTransport: true);
+
+        public void RestoreTransport() => RequireHost().ProbeBlocksTransport = false;
+
         public string RefreshOnline()
         {
             var current = RequireHost();
@@ -73,7 +77,7 @@ namespace Dinext.Project.AddIn
             ribbon.ApplyPrimaryView(screen);
         }
 
-        private string OpenCore(bool offline)
+        private string OpenCore(bool offline, bool blockTransport = false)
         {
             if (host != null)
                 throw new InvalidOperationException("The journal probe is already open.");
@@ -92,6 +96,7 @@ namespace Dinext.Project.AddIn
             }
             try
             {
+                host.ProbeBlocksTransport = blockTransport;
                 return host.Open(offline, ConfirmSyntheticSource) ? host.Recovery.ToString() : "OfflineSnapshotUnavailable";
             }
             catch
@@ -186,6 +191,19 @@ namespace Dinext.Project.AddIn
             string processed = "";
             RequireHost().CheckAssignmentCapacities((receipt, capacity) => processed = SerializeAssignment(receipt, capacity));
             return processed;
+        }
+
+        public string PendingAssignmentState() => RequireHost().PendingAssignment?.State.ToString() ?? "";
+
+        public string PendingAssignmentConflict() => RequireHost().PendingAssignment?.ConflictCode ?? "";
+
+        public void DiscardAssignmentConflict()
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to resolve the assignment conflict.");
+            var current = RequireHost();
+            var pending = current.PendingAssignment ?? throw new InvalidOperationException("There is no pending assignment.");
+            current.DiscardAssignmentConflict(pending.BatchId);
         }
 
         private static string SerializeAssignment(Dinext.Project.Protocol.BatchReceipt receipt,

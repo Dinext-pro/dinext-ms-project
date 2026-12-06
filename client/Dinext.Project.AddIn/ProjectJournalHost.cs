@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
 using MSP = Microsoft.Office.Interop.MSProject;
@@ -27,6 +29,7 @@ namespace Dinext.Project.AddIn
         private ManagedTitleWorkflow workflow;
         private ManagedTitleDocumentSession session;
         private bool processingStructureChange;
+        internal bool ProbeBlocksTransport { get; set; }
 
         public bool CanEdit => session != null;
         public bool CanEditTaskTypes => CanEdit && document.TaskTypes != null &&
@@ -35,6 +38,7 @@ namespace Dinext.Project.AddIn
         public string OfflineFailure { get; private set; }
         public RecoveryResult? Recovery => session?.Recovery;
         public FrozenBatch Batch => journal?.ReadOpenBatch();
+        public AssignmentEntry PendingAssignment => journal?.ReadPendingAssignment();
         public IReadOnlyList<JournalEdit> Edits => journal?.ReadEdits() ?? Array.Empty<JournalEdit>();
         public SavedTitleHistoryAction SavedHistory =>
             session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
@@ -64,8 +68,11 @@ namespace Dinext.Project.AddIn
             this.lockPath = lockPath;
             this.authority = authority;
             this.trace = trace;
-            server = new ProjectJournalServer(connection.Site, connection.Token);
+            server = CreateServer();
         }
+
+        private ProjectJournalServer CreateServer(TimeSpan? timeout = null) =>
+            new ProjectJournalServer(connection.Site, connection.Token, timeout, () => ProbeBlocksTransport);
 
         public bool Open(bool offline, Func<bool> confirmDirtySource = null)
         {
@@ -111,7 +118,7 @@ namespace Dinext.Project.AddIn
                     promoteActivationAuthority: false);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
                 PinDocumentBindings();
-                if (TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
+                if (PendingAssignment == null && TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
                 {
                     onlineWorkflow = new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: true);
                     opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, typedCheckpoint);
@@ -409,7 +416,7 @@ namespace Dinext.Project.AddIn
 
         private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()
         {
-            var snapshot = GetAuthorizedSnapshot();
+            var snapshot = ReadWorkflowSnapshot();
             try
             {
                 var compatible = document.VerifyTaskTypeContext(snapshot);
@@ -435,17 +442,29 @@ namespace Dinext.Project.AddIn
             return (snapshot, clock, new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: document.TaskTypes != null));
         }
 
+        private ManagedPlanSnapshot ReadWorkflowSnapshot()
+        {
+            if (authority == null)
+                return GetAuthorizedSnapshot();
+            try { return GetAuthorizedSnapshot(includeAssignmentOptions: true); }
+            catch (Exception error) when (error is TaskCanceledException || error is HttpRequestException ||
+                error is ExchangeException unavailable && unavailable.StatusCode >= 500)
+            {
+                return GetAuthorizedSnapshot();
+            }
+        }
+
         private void AcceptOnlineWorkflow(ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow accepted)
         {
             accepted.AcceptSnapshot();
             authority?.Persist(journal, accepted, snapshot, clock);
         }
 
-        private ManagedPlanSnapshot GetAuthorizedSnapshot()
+        private ManagedPlanSnapshot GetAuthorizedSnapshot(bool includeAssignmentOptions = false)
         {
             try
             {
-                var snapshot = server.GetSnapshot(connection);
+                var snapshot = server.GetSnapshot(connection, includeAssignmentOptions);
                 VerifyCreatedTaskGenerations(snapshot.Snapshot);
                 return snapshot;
             }
@@ -488,7 +507,11 @@ namespace Dinext.Project.AddIn
             if (trace == null)
                 ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
             if (verifyProtectedFields)
+            {
+                if (PendingAssignment != null)
+                    throw new InvalidOperationException("Завершите обмен назначением в журнале Dinext.");
                 document.VerifyProtectedFields();
+            }
             return session;
         }
 

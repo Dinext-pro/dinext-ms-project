@@ -117,19 +117,21 @@ namespace Dinext.Project.AddIn
             var ready = host.Open(offline);
             status.Text = ready
                 ? (offline ? "Работа без сети по сохранённому снимку." : "Снимок Dinext получен.")
-                : host.OfflineFailure switch
-                {
-                    "snapshot_expired" => "Срок действия сохранённого снимка истёк. Получите снимок Dinext для правок.",
-                    "offline_boot_unverified" => "После перезапуска Windows время снимка требует сверки с Dinext.",
-                    "snapshot_invalidated" => "Снимок отозван. Получите снимок Dinext для правок.",
-                    _ => "Нет действующего сохранённого снимка. Получите снимок Dinext для правок.",
-                };
+                : ExplainOfflineFailure(host.OfflineFailure);
             if (ready)
             {
                 LoadTasks();
                 CheckAssignmentCapacities();
             }
         }
+
+        internal static string ExplainOfflineFailure(string reason) => reason switch
+        {
+            "snapshot_expired" => "Срок действия сохранённого снимка истёк. Получите снимок Dinext для правок.",
+            "offline_boot_unverified" => "После перезапуска Windows время снимка требует сверки с Dinext.",
+            "snapshot_invalidated" => "Снимок отозван. Получите снимок Dinext для правок.",
+            _ => "Нет действующего сохранённого снимка. Получите снимок Dinext для правок.",
+        };
 
         private void CheckAssignmentCapacities()
         {
@@ -187,6 +189,18 @@ namespace Dinext.Project.AddIn
 
         private void Resolve()
         {
+            var assignment = host.PendingAssignment;
+            if (assignment?.ConflictCode != null)
+            {
+                if (MessageBox.Show(this,
+                    "Dinext отклонил черновик назначения. Отменить черновик и оставить подтверждённый MPP?",
+                    "Конфликт назначения", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    return;
+                host.DiscardAssignmentConflict(assignment.BatchId);
+                status.Text = "Черновик назначения отменён.";
+                return;
+            }
             var conflict = host.PreviewConflict();
             using var dialog = new ProjectJournalConflictWindow(conflict, conflict.TaskTypeOptions);
             if (dialog.ShowDialog(this) != DialogResult.OK)
@@ -212,18 +226,23 @@ namespace Dinext.Project.AddIn
             finally
             {
                 UseWaitCursor = false;
-                var available = host.CanEdit;
+                var assignment = host.PendingAssignment;
+                var available = host.CanEdit && assignment == null;
                 tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
                 taskType.Enabled = available;
                 var batch = host.Batch;
                 publish.Enabled = available && batch?.State != BatchState.Conflict;
-                resolve.Enabled = available && batch?.State == BatchState.Conflict;
-                var history = host.SavedHistory;
+                resolve.Enabled = assignment?.ConflictCode != null || available && batch?.State == BatchState.Conflict;
+                var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
                 undo.Enabled = history == SavedTitleHistoryAction.Undo;
                 redo.Enabled = history == SavedTitleHistoryAction.Redo;
                 var edits = host.Edits;
                 queue.Text = $"Сохранено для отправки — {edits.Count(edit => edit.State == EditState.Saved || edit.State == EditState.Queued)}. " +
                     $"Требуют сохранения — {edits.Count(edit => edit.State == EditState.Prepared || edit.State == EditState.Applied)}.";
+                if (assignment?.ConflictCode != null)
+                    queue.Text += "\nDinext отклонил черновик назначения. Откройте конфликт в журнале.";
+                else if (assignment?.QueuedOffline == true)
+                    queue.Text += "\nНазначение ожидает подтверждения Dinext.";
             }
         }
 

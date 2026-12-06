@@ -75,7 +75,17 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, AssignmentCapacityMigration);
             storedVersion = 9;
         }
-        if (storedVersion != 9)
+        if (storedVersion == 9)
+        {
+            Execute(connection, transaction, OfflineAssignmentMigration);
+            storedVersion = 10;
+        }
+        if (storedVersion == 10)
+        {
+            Execute(connection, transaction, AssignmentConflictMigration);
+            storedVersion = 11;
+        }
+        if (storedVersion != 11)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -375,6 +385,15 @@ public sealed partial class ScopedJournal
     private RecoveryResult Recover(PlanCheckpoint persistedCheckpoint, bool initializeIfMissing, bool promoteActivationAuthority = true) =>
         Write((connection, transaction) =>
     {
+        var assignment = ReadAssignment(connection, transaction, null);
+        if (assignment is { QueuedOffline: true, State: AssignmentState.CandidateSaved or AssignmentState.Submitted })
+        {
+            var saved = ReadPlan(connection, transaction);
+            // The offline candidate can be reopened for inspection. Only structural recovery installs it.
+            return saved.Pending is null && assignment.OriginalCheckpoint.Matches(persistedCheckpoint) &&
+                saved.Checkpoint.Matches(persistedCheckpoint) && LastDraft(connection, transaction) is null
+                ? RecoveryResult.Unchanged : RecoveryResult.ReconciliationRequired;
+        }
         EnsureNoPendingStructure(connection, transaction);
         if (initializeIfMissing && InsertPlanIfMissing(connection, transaction, persistedCheckpoint))
             return RecoveryResult.Unchanged;

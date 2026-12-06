@@ -26,7 +26,7 @@ param(
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
     [string] $TaskCreation,
-    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced')]
+    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'OfflineDraft', 'OfflineConflict')]
     [string] $TaskAssignment,
     [switch] $ResumeTaskAssignment
 )
@@ -390,8 +390,14 @@ try {
         $managedExit = Invoke-NativeProbe "working-assignment-start-$TaskAssignment" $draft
         if ($managedExit -ne 0) { throw 'The assignment phase failed.' }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-        $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
-        if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
+        if ($TaskAssignment -in 'OfflineDraft', 'OfflineConflict') {
+            $managedExit = Invoke-NativeProbe "working-assignment-draft-$TaskAssignment" $draft
+            if ($managedExit -ne 0) { throw 'Project could not save the offline assignment draft.' }
+        }
+        if ($TaskAssignment -ne 'OfflineConflict') {
+            $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
+            if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
+        }
     } elseif ($OwnedSchedule) {
         $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }

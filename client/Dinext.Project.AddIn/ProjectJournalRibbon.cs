@@ -230,7 +230,11 @@ namespace Dinext.Project.AddIn
                 return window.ShowDialog() == DialogResult.OK ? window.Selection : null;
             });
             if (receipt == null)
+            {
+                if (host.PendingAssignment?.QueuedOffline == true)
+                    Application.StatusBar = "Назначение сохранено в очереди Dinext.";
                 return;
+            }
             Application.StatusBar = "Назначение сохранено в рабочем MPP и Dinext.";
             try
             {

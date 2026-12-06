@@ -103,10 +103,12 @@ namespace Dinext.Project.AddIn
     internal sealed class ProjectJournalServer : IDisposable
     {
         private readonly HttpClient http;
+        private readonly Func<bool> probeBlocksTransport;
         public ExchangeClient Client { get; }
 
-        public ProjectJournalServer(string site, string token, TimeSpan? timeout = null)
+        public ProjectJournalServer(string site, string token, TimeSpan? timeout = null, Func<bool> probeBlocksTransport = null)
         {
+            this.probeBlocksTransport = probeBlocksTransport;
             var origin = new Uri(site, UriKind.Absolute);
             var local = origin == new Uri("http://localhost:8000/");
             if (string.IsNullOrWhiteSpace(token))
@@ -128,11 +130,17 @@ namespace Dinext.Project.AddIn
         }
 
         // Complete HTTP off the Project STA. Callers read and update the native MPP on the STA.
-        public T Run<T>(Func<Task<T>> request) => Task.Run(request).GetAwaiter().GetResult();
-
-        public ManagedPlanSnapshot GetSnapshot(ProjectJournalConnection connection)
+        public T Run<T>(Func<Task<T>> request)
         {
-            var snapshot = Run(() => Client.GetManagedSnapshotAsync(connection.ProjectId, connection.PlanId, connection.ProfileId));
+            if (probeBlocksTransport?.Invoke() == true)
+                throw new HttpRequestException("The acceptance probe has no network access.");
+            return Task.Run(request).GetAwaiter().GetResult();
+        }
+
+        public ManagedPlanSnapshot GetSnapshot(ProjectJournalConnection connection, bool includeAssignmentOptions = false)
+        {
+            var snapshot = Run(() => Client.GetManagedSnapshotAsync(connection.ProjectId, connection.PlanId,
+                includeAssignmentOptions, connection.ProfileId));
             if (snapshot.SiteId != connection.SiteId || snapshot.UserId != connection.UserId)
                 throw new InvalidDataException("Вход выполнен с другим пользователем или на другом сайте Dinext.");
             return snapshot;

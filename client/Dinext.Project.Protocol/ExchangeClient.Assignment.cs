@@ -43,6 +43,7 @@ public sealed class AssignmentChoice
     public int ResourceUid { get; set; }
     public string ResourceName { get; set; } = "";
     public string RoleId { get; set; } = "";
+    public string? ResourceBinding { get; set; }
 }
 
 public sealed class AssignmentCapacityDay
@@ -71,18 +72,50 @@ public sealed partial class ExchangeClient
         var result = await SendAsync<AssignmentOptions>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
         if (result.BaseRevision != plan.Snapshot.Revision || result.ProfileHash != plan.EffectiveProfile.ProfileHash)
             throw new ExchangeException(409, "assignment_options_changed");
-        if (result.TaskId != taskId || result.TaskUid <= 0 || result.ScheduleRevisionId == Guid.Empty ||
-            !ReadAssignmentTime(result.Start, out var start) || !ReadAssignmentTime(result.Finish, out var finish) ||
-            start >= finish || result.Choices is null || result.Choices.Any(choice => choice is null ||
-                choice.ResourceUid <= 0 || !CatalogSnapshot.ValidValue(choice.ResourceName) ||
-                !CatalogSnapshot.ValidValue(choice.RoleId)) ||
-            result.Choices.GroupBy(choice => (choice.ResourceUid, choice.RoleId)).Any(group => group.Count() != 1))
+        if (result.TaskId != taskId || !ValidAssignmentOption(result))
             throw new ExchangeException(502, "invalid_assignment_options");
         return result;
     }
 
+    private static bool ValidAssignmentOptions(IReadOnlyList<AssignmentOptions> options, ManagedPlanSnapshot plan,
+        HashSet<string> visibleTasks)
+    {
+        if (!plan.CanWriteProject || !plan.EffectiveProfile.Profile.AllowAssignments ||
+            !ProfileDigest.IsMatch(plan.Snapshot.Revision))
+            return false;
+        var nativeIds = new HashSet<int>();
+        var taskIds = new HashSet<string>(StringComparer.Ordinal);
+        Guid? scheduleRevisionId = null;
+        foreach (var option in options)
+        {
+            if (option is null || !visibleTasks.Contains(option.TaskId) ||
+                !taskIds.Add(option.TaskId) || !nativeIds.Add(option.TaskUid) || !ValidAssignmentOption(option) ||
+                option.Choices.Any(choice => choice.ResourceBinding is null) ||
+                option.BaseRevision != plan.Snapshot.Revision || option.ProfileHash != plan.EffectiveProfile.ProfileHash ||
+                (scheduleRevisionId is Guid prior && option.ScheduleRevisionId != prior))
+                return false;
+            scheduleRevisionId = option.ScheduleRevisionId;
+        }
+        return true;
+    }
+
+    private static bool ValidAssignmentOption(AssignmentOptions option) =>
+        option.TaskUid > 0 && option.ScheduleRevisionId != Guid.Empty &&
+        ReadAssignmentTime(option.Start, out var start) && ReadAssignmentTime(option.Finish, out var finish) &&
+        start < finish && option.Choices is not null &&
+        option.Choices.All(choice => choice is not null && choice.ResourceUid > 0 &&
+            CatalogSnapshot.ValidValue(choice.ResourceName) && CatalogSnapshot.ValidValue(choice.RoleId) &&
+            (choice.ResourceBinding is null || ProfileDigest.IsMatch(choice.ResourceBinding))) &&
+        option.Choices.GroupBy(choice => (choice.ResourceUid, choice.RoleId)).All(group => group.Count() == 1);
+
     public static string PrepareManagedAssignment(ManagedPlanSnapshot plan, Guid scheduleRevisionId, Guid batchId,
-        Guid operationId, string taskId, string roleId, DateTime start, DateTime finish, NativeAssignment assignment)
+        Guid operationId, string taskId, string roleId, DateTime start, DateTime finish, NativeAssignment assignment) =>
+        PrepareManagedAssignment(plan, scheduleRevisionId, batchId, operationId, taskId, roleId, start, finish, assignment,
+            resourceBinding: null);
+
+    public static string PrepareManagedAssignment(ManagedPlanSnapshot plan, Guid scheduleRevisionId, Guid batchId,
+        Guid operationId, string taskId, string roleId, DateTime start, DateTime finish, NativeAssignment assignment,
+        string? resourceBinding)
     {
         if (plan?.Snapshot is null)
             throw new ArgumentException("A managed plan is required.", nameof(plan));
@@ -100,6 +133,7 @@ public sealed partial class ExchangeClient
             ProfileId = profile.ProfileId, ProfileVersion = profile.ProfileVersion, ProfileHash = profile.ProfileHash,
             BaseRevision = plan.Snapshot.Revision, ScheduleRevisionId = scheduleRevisionId,
             BatchId = batchId, OpId = operationId, TaskId = taskId, RoleId = roleId,
+            ResourceBinding = resourceBinding,
             Start = start.ToString("s", CultureInfo.InvariantCulture), Finish = finish.ToString("s", CultureInfo.InvariantCulture),
             Assignment = assignment,
         };
@@ -156,6 +190,7 @@ public sealed partial class ExchangeClient
             !CatalogSnapshot.ValidValue(intent.UserId) || !CatalogSnapshot.ValidValue(intent.ProfileId) ||
             intent.ProfileVersion < 1 || !ProfileDigest.IsMatch(intent.ProfileHash ?? "") ||
             !ProfileDigest.IsMatch(intent.BaseRevision ?? "") || !CatalogSnapshot.ValidValue(intent.TaskId) ||
+            (intent.ResourceBinding is not null && !ProfileDigest.IsMatch(intent.ResourceBinding)) ||
             !CatalogSnapshot.ValidValue(intent.RoleId) || !ReadAssignmentTime(intent.Start, out var start) ||
             !ReadAssignmentTime(intent.Finish, out var finish) || start > finish ||
             intent.Assignment is not { } native || native.UniqueId <= 0 || native.TaskUniqueId <= 0 ||
@@ -199,6 +234,8 @@ public sealed partial class ExchangeClient
         public Guid OpId { get; set; }
         public string TaskId { get; set; } = "";
         public string RoleId { get; set; } = "";
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ResourceBinding { get; set; }
         public string Start { get; set; } = "";
         public string Finish { get; set; } = "";
         public NativeAssignment Assignment { get; set; } = null!;

@@ -57,14 +57,20 @@ public sealed partial class ExchangeClient
         return result;
     }
 
+    public Task<ManagedPlanSnapshot> GetManagedSnapshotAsync(string projectId, Guid planId,
+        string? profileId = null, CancellationToken token = default) =>
+        GetManagedSnapshotAsync(projectId, planId, includeAssignmentOptions: false, profileId, token);
+
     public async Task<ManagedPlanSnapshot> GetManagedSnapshotAsync(string projectId, Guid planId,
-        string? profileId = null, CancellationToken token = default)
+        bool includeAssignmentOptions, string? profileId = null, CancellationToken token = default)
     {
         if (planId == Guid.Empty)
             throw new ArgumentException("Plan ID is required.", nameof(planId));
         var query = "managed.plan_snapshot?project_id=" + Encode(projectId) + "&plan_id=" + planId.ToString("D");
         if (profileId is not null)
             query += "&profile_id=" + Encode(profileId);
+        if (includeAssignmentOptions)
+            query += "&include_assignment_options=true";
         var result = await SendAsync<ManagedPlanSnapshot>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
         return ValidateManagedSnapshot(result, projectId, planId, profileId);
     }
@@ -87,7 +93,8 @@ public sealed partial class ExchangeClient
             result.Snapshot.Tasks.Any(task => task.Creation is not null && !CatalogSnapshot.ValidValue(task.Creation)) ||
             result.EditableTaskIds.Any(taskId => !visible.Contains(taskId)) ||
             result.EditableTaskIds.Distinct(StringComparer.Ordinal).Count() != result.EditableTaskIds.Count ||
-            (result.TaskTypes is { } taskTypes && !ValidTaskTypes(taskTypes, result, visible)))
+            (result.TaskTypes is { } taskTypes && !ValidTaskTypes(taskTypes, result, visible)) ||
+            (result.AssignmentOptions is { } options && !ValidAssignmentOptions(options, result, visible)))
         {
             throw new ExchangeException(502, "invalid_managed_snapshot");
         }
@@ -387,7 +394,12 @@ public sealed partial class ExchangeClient
                 data.ValueKind == JsonValueKind.Object)
             {
                 if (data.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String)
-                    throw new ExchangeException(statusCode, code.GetString()!, retryAfter, hasServerCode: true);
+                {
+                    var rejectedWithoutWrite = path == "managed_assignment.apply_assignment" &&
+                        data.TryGetProperty("rejectedWithoutWrite", out var rejected) && rejected.ValueKind == JsonValueKind.True;
+                    throw new ExchangeException(statusCode, code.GetString()!, retryAfter, hasServerCode: true,
+                        rejectedWithoutWrite: rejectedWithoutWrite);
+                }
                 if (response.IsSuccessStatusCode && data.Deserialize<T>(Json) is { } result)
                     return result;
             }
@@ -413,13 +425,18 @@ public sealed class ExchangeException : Exception
     public string Code { get; }
     public TimeSpan? RetryAfter { get; }
     public bool HasServerCode { get; }
+    public bool RejectedWithoutWrite { get; }
 
     public ExchangeException(int statusCode, string code, TimeSpan? retryAfter = null, bool hasServerCode = false)
+        : this(statusCode, code, retryAfter, hasServerCode, rejectedWithoutWrite: false) { }
+
+    internal ExchangeException(int statusCode, string code, TimeSpan? retryAfter, bool hasServerCode, bool rejectedWithoutWrite)
         : base($"Dinext exchange failed ({statusCode}, {code}).")
     {
         StatusCode = statusCode;
         Code = code;
         RetryAfter = retryAfter;
         HasServerCode = hasServerCode;
+        RejectedWithoutWrite = rejectedWithoutWrite;
     }
 }

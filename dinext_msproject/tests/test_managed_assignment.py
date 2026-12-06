@@ -4,6 +4,7 @@ import json
 import unittest
 from datetime import date
 from hashlib import sha256
+from unittest.mock import patch
 from uuid import uuid4
 
 try:
@@ -19,6 +20,9 @@ class TestManagedAssignment(FrappeTestCase):
     def test_writes_an_overload_once_and_records_its_minute_revision(self):
         if "project_workload_assignment" not in frappe.get_installed_apps():
             self.skipTest("requires the Dinext assignment app")
+        from frappe.core.doctype.user import user as user_controller
+
+        from dinext_msproject import new_project_import
         from dinext_msproject.api import managed_assignment, managed
         from dinext_msproject.api.assignment_capacity import daily_warning
         from dinext_msproject.exchange import ExchangeError
@@ -38,12 +42,23 @@ class TestManagedAssignment(FrappeTestCase):
             snapshot = managed.plan_snapshot(project, plan_id, profile_id)
             profile = snapshot["effectiveProfile"]
             options = managed_assignment.assignment_options(project, plan_id, tasks[1], profile_id)
+            binding = options["choices"][0]["resourceBinding"]
+            self.assertRegex(binding, r"^[0-9a-f]{64}$")
             self.assertEqual(options, {
                 "taskId": tasks[1], "taskUid": 2, "start": f"{day}T09:00:00", "finish": f"{day}T17:00:00",
                 "scheduleRevisionId": schedule_id, "baseRevision": snapshot["snapshot"]["revision"],
                 "profileHash": profile["profileHash"],
-                "choices": [{"resourceUid": 1, "resourceName": "Synthetic assigned worker", "roleId": role}],
+                "choices": [{"resourceUid": 1, "resourceName": "Synthetic assigned worker", "roleId": role,
+                             "resourceBinding": binding}],
             })
+            self.assertNotIn("assignmentOptions", snapshot)
+            cached = managed.plan_snapshot(project, plan_id, profile_id, include_assignment_options=True)
+            self.assertEqual({entry["taskId"]: entry for entry in cached["assignmentOptions"]}, {
+                task_id: dict(options, taskId=task_id, taskUid=index)
+                for index, task_id in enumerate(tasks, 1)
+            })
+            self.assertNotIn("assignmentOptions",
+                             managed.plan_snapshot(project, plan_id, disabled_id, include_assignment_options=True))
             self.assertEqual(managed_assignment.assignment_options(project, plan_id, tasks[1], disabled_id),
                              {"code": "assignment_command_disabled"})
             intent = {
@@ -52,6 +67,7 @@ class TestManagedAssignment(FrappeTestCase):
                 "profileId": profile_id, "profileVersion": profile["profileVersion"], "profileHash": profile["profileHash"],
                 "baseRevision": snapshot["snapshot"]["revision"], "scheduleRevisionId": schedule_id,
                 "taskId": tasks[1], "roleId": role, "start": f"{day}T09:00:00", "finish": f"{day}T17:00:00",
+                "resourceBinding": binding,
                 "assignment": {
                     "uniqueId": 2097154, "taskUniqueId": 2, "resourceUniqueId": 1,
                     "units": 4 / 7, "workMinutes": 240, "actualWorkMinutes": 0,
@@ -63,7 +79,21 @@ class TestManagedAssignment(FrappeTestCase):
                 **intent, **{key: disabled[key] for key in ("profileId", "profileVersion", "profileHash")},
             })
             self.assertEqual(managed_assignment.apply_assignment(project, inactive_command),
-                             {"code": "assignment_command_disabled"})
+                             {"code": "assignment_command_disabled", "rejectedWithoutWrite": True})
+            frappe.set_user("Administrator")
+            worker = frappe.db.get_value("Worker", {"wuser": manager})
+            with new_project_import.suppress_mail(), patch.object(user_controller, "ask_pass_update"):
+                alternate = frappe.get_doc({
+                    "doctype": "User", "email": f"msp-alt-{uuid4().hex}@example.invalid",
+                    "first_name": "Synthetic assignment recipient", "send_welcome_email": 0,
+                }).insert().name
+            frappe.db.set_value("Worker", worker, "wuser", alternate, update_modified=False)
+            frappe.set_user(manager)
+            self.assertEqual(managed_assignment.apply_assignment(project, command),
+                             {"code": "assignment_worker_changed", "rejectedWithoutWrite": True})
+            frappe.set_user("Administrator")
+            frappe.db.set_value("Worker", worker, "wuser", manager, update_modified=False)
+            frappe.set_user(manager)
             applied = managed_assignment.apply_assignment(project, command)
             self.assertEqual(applied.get("applied"), 1, applied)
             self.assertEqual(applied["requestSha256"], sha256(command.encode()).hexdigest())
@@ -72,8 +102,13 @@ class TestManagedAssignment(FrappeTestCase):
             updated = managed_assignment.assignment_options(project, plan_id, tasks[1], profile_id)
             self.assertEqual(updated["scheduleRevisionId"], applied["scheduleRevisionId"])
             self.assertEqual(updated["choices"], [])
+            refreshed = managed.plan_snapshot(project, plan_id, profile_id, include_assignment_options=True)
+            self.assertIn(updated, refreshed["assignmentOptions"])
             self.assertEqual(managed_assignment.apply_assignment(project, command), applied)
             self.assertEqual(managed.receipt(project, plan_id, intent["batchId"]), applied)
+            stale = json.dumps({**intent, "batchId": str(uuid4()), "opId": str(uuid4())})
+            self.assertEqual(managed_assignment.apply_assignment(project, stale),
+                             {"code": "stale_schedule_revision", "rejectedWithoutWrite": True})
             self.assertEqual(managed_assignment.apply_assignment(project, json.dumps({**intent, "start": f"{day}T10:00:00"})),
                              {"code": "batch_id_reused"})
             expected = {"days": [{"date": str(day), "capacityHours": 8, "assignedHours": 10, "excessHours": 2}]}
@@ -143,7 +178,7 @@ class TestManagedAssignment(FrappeTestCase):
         project = store.read_project(project_id)
         schedule = {
             "schemaVersion": 1, "sourceSha256": sha256(SOURCE).hexdigest(), "taskIds": task_ids,
-            "profile": {"profileId": profile_id}, "workerBindings": {"1": {"kind": "worker", "workerId": worker}},
+            "profile": {"profileId": profile_id}, "workerBindings": {"1": {"kind": "worker", "workerId": worker.lower()}},
             "stored": exported["onOpen"], "recalculated": exported["recalculated"],
         }
         native = frappe_schedule._check_scope(store, project, task_ids, lock=False)

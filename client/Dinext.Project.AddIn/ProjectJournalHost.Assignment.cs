@@ -16,18 +16,24 @@ namespace Dinext.Project.AddIn
         {
             if (files == null || processingStructureChange)
                 throw new InvalidOperationException("Назначение доступно в рабочем журнале Dinext.");
-            if (session == null || Offline)
-                Open(offline: false, confirmDirtySource: confirmDirtySource);
+            if (session == null && !Open(Offline, confirmDirtySource))
+                throw new InvalidOperationException(ProjectJournalWindow.ExplainOfflineFailure(OfflineFailure));
+            if (PendingAssignment != null)
+                throw new InvalidOperationException("Откройте журнал, чтобы завершить сохранение назначения.");
 
+            var queuedOffline = Offline;
             var original = VerifySavedDocument();
             var checkpoint = session.Checkpoint;
             var target = document.SelectedMappedTask();
             var uid = target.UniqueID;
             var taskId = connection.TaskIds[uid];
             document.VerifyStructuralSource(checkpoint);
-            var snapshot = GetAuthorizedSnapshot();
+            var snapshot = queuedOffline ? ReadOfflineAssignmentSnapshot() : GetAuthorizedSnapshot();
             VerifyTitles(original, snapshot.Snapshot);
-            var options = server.Run(() => server.Client.GetManagedAssignmentOptionsAsync(snapshot, taskId));
+            var options = queuedOffline
+                ? snapshot.AssignmentOptions?.SingleOrDefault(option => option.TaskId == taskId)
+                    ?? throw new InvalidOperationException("В сохранённом снимке нет разрешения на назначение для этой задачи.")
+                : server.Run(() => server.Client.GetManagedAssignmentOptionsAsync(snapshot, taskId));
             var start = DateTime.ParseExact(options.Start, "s", CultureInfo.InvariantCulture);
             var finish = DateTime.ParseExact(options.Finish, "s", CultureInfo.InvariantCulture);
             if (options.TaskUid != uid || !Equals(target.Start, start) || !Equals(target.Finish, finish))
@@ -42,6 +48,10 @@ namespace Dinext.Project.AddIn
             var (choice, minutes) = selected.Value;
             if (!options.Choices.Contains(choice) || minutes <= 0)
                 throw new InvalidOperationException("Выберите предложенный ресурс и укажите трудозатраты в минутах.");
+            if (queuedOffline && choice.ResourceBinding == null)
+                throw new InvalidOperationException("Получите новый снимок Dinext с привязкой ресурса.");
+            if (queuedOffline && ReadOfflineAssignmentSnapshot().ServerTime != snapshot.ServerTime)
+                throw new InvalidOperationException("Снимок Dinext изменился. Повторите выбор ресурса.");
             if (FileSha256(planPath) != openFileSha || document.SelectedMappedTask().UniqueID != uid)
                 throw new InvalidDataException("Задача или MPP изменились во время выбора ресурса.");
             document.VerifyStructuralSource(checkpoint);
@@ -55,14 +65,14 @@ namespace Dinext.Project.AddIn
                 DisableEditing();
                 if (MppCheckpointStorage.ReadContentDigest(planPath) != originalDigest)
                     throw new InvalidDataException("Рабочий MPP изменился после закрытия.");
-                journal.BeginAssignment(batchId, checkpoint, originalDigest);
+                journal.BeginAssignment(batchId, checkpoint, originalDigest, queuedOffline);
                 afterStage?.Invoke(nameof(AssignmentState.Prepared));
                 try
                 {
                     var (candidate, assignment) = CreateAssignmentCandidate(path, checkpoint, originalDigest,
                         options.TaskUid, choice.ResourceUid, start, finish, minutes);
                     var command = ExchangeClient.PrepareManagedAssignment(snapshot, options.ScheduleRevisionId, batchId,
-                        Guid.NewGuid(), taskId, choice.RoleId, start, finish, assignment);
+                        Guid.NewGuid(), taskId, choice.RoleId, start, finish, assignment, choice.ResourceBinding);
                     journal.SaveAssignmentCandidate(batchId, candidate, MppCheckpointStorage.ReadContentDigest(path), command);
                 }
                 catch
@@ -72,13 +82,26 @@ namespace Dinext.Project.AddIn
                     throw;
                 }
                 afterStage?.Invoke(nameof(AssignmentState.CandidateSaved));
-                return ConfirmAssignment(journal.ReadPendingAssignment(), afterStage);
+                if (!queuedOffline)
+                    return ConfirmAssignment(journal.ReadPendingAssignment(), afterStage);
             }
             finally
             {
                 try { ReopenLinkedPlan(); }
                 finally { processingStructureChange = false; }
             }
+            Open(offline: true, confirmDirtySource: confirmDirtySource);
+            return null;
+        }
+
+        private ManagedPlanSnapshot ReadOfflineAssignmentSnapshot()
+        {
+            if (authority == null)
+                throw new InvalidOperationException(ProjectJournalWindow.ExplainOfflineFailure(null));
+            if (!authority.TryRestore(journal, connection.Scope(), out var snapshot, out _, out var reason,
+                    connection.ProfileId, document.TaskTypes != null))
+                throw new InvalidOperationException(ProjectJournalWindow.ExplainOfflineFailure(reason));
+            return snapshot;
         }
 
         internal void CheckAssignmentCapacities(Action<BatchReceipt, AssignmentCapacity> report)
@@ -93,10 +116,27 @@ namespace Dinext.Project.AddIn
             }
         }
 
+        internal void DiscardAssignmentConflict(Guid batchId)
+        {
+            if (files == null || processingStructureChange || !HasPath(application.ActiveProject, planPath))
+                throw new InvalidOperationException("Откройте рабочий MPP, к которому относится черновик назначения.");
+            OpenLocal();
+            AttachDocument();
+            var pending = PendingAssignment;
+            if (pending?.BatchId != batchId || pending.ConflictCode == null)
+                throw new InvalidOperationException("В журнале нет отклонённого черновика назначения.");
+            document.VerifyStructuralSource(pending.OriginalCheckpoint);
+            journal.DiscardAssignment(batchId);
+            DeleteTemporaryFile(files.AssignmentCandidatePath(batchId));
+        }
+
         private void RecoverAssignment(bool offline, Func<bool> confirmDirtySource)
         {
             var pending = journal.ReadPendingAssignment();
-            if (pending == null)
+            if (pending == null || pending.ConflictCode != null)
+                return;
+            if (offline && pending.QueuedOffline &&
+                (pending.State == AssignmentState.CandidateSaved || pending.State == AssignmentState.Submitted))
                 return;
             processingStructureChange = true;
             DisableEditing();
@@ -123,6 +163,8 @@ namespace Dinext.Project.AddIn
                 }
                 CloseLinkedPlan();
                 try { ConfirmAssignment(pending); }
+                catch (ExchangeException error) when (pending.QueuedOffline &&
+                    journal.ReadAssignment(pending.BatchId)?.ConflictCode == error.Code) { }
                 finally { ReopenLinkedPlan(); }
             }
             finally { processingStructureChange = false; }
@@ -142,7 +184,7 @@ namespace Dinext.Project.AddIn
             {
                 if (installed)
                     throw new InvalidDataException("Для установки копии с назначением требуется квитанция Dinext.");
-                using var assignmentServer = new ProjectJournalServer(connection.Site, connection.Token, TimeSpan.FromSeconds(30));
+                using var assignmentServer = CreateServer(TimeSpan.FromSeconds(30));
                 var outbox = new ManagedAssignmentOutbox(journal, assignmentServer.Client,
                     token => assignmentServer.Client.VerifyManagedIdentityAsync(connection.ProjectId, connection.PlanId,
                         connection.SiteId, connection.UserId, token));
