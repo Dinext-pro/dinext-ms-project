@@ -25,6 +25,7 @@ from dinext_msproject.api.managed_structure import (
     _writable_project,
 )
 from dinext_msproject.api.v1 import _error
+from dinext_msproject.frappe_schedule import read_creation_base, save_creation_revision
 from dinext_msproject.frappe_store import FrappeExchangeStore
 
 _INTENT_FIELDS = {
@@ -88,6 +89,7 @@ def apply_task_creation(project_id: str, command: str) -> dict:
             project = _writable_project(store, project_id, intent, lock=True)
             _check_project_rollup_source(observed_project, project)
             task = _draft_task(project, intent, profile)
+            schedule_base = read_creation_base(project_id, revision)
 
             writing = True
             task.insert(ignore_permissions=False)
@@ -99,8 +101,11 @@ def apply_task_creation(project_id: str, command: str) -> dict:
             if not task.has_permission("read"):
                 raise exchange.ExchangeError("native_write_forbidden", 403)
             _validate_document_rules(profile, [(task, {})])
+            new_revision = store.revision(project_id)
+            if schedule_base is not None:
+                save_creation_revision(store, project_id, schedule_base, task.name, intent["taskUid"], new_revision)
             response: exchange.Receipt = {
-                "batchId": batch_id, "applied": 1, "revision": store.revision(project_id),
+                "batchId": batch_id, "applied": 1, "revision": new_revision,
                 "requestSha256": request_digest,
                 "createdTask": {
                     "taskId": task.name, "creation": str(task.creation), "version": str(task.modified),

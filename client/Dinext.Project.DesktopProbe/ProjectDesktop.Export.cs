@@ -193,9 +193,18 @@ internal sealed partial class ProjectDesktop
                 Set(task, "Type", spec.Type!.Value);
                 if (spec.Type != F14Probe.FixedWork)
                     Set(task, "EffortDriven", spec.EffortDriven!.Value);
-                if (spec.Manual)
-                    Set(task, "Start", spec.Schedule.Start!.Value);
-                Set(task, "Duration", spec.Schedule.DurationMinutes!.Value);
+                if (spec.Schedule.DurationMinutes is int duration)
+                {
+                    if (spec.Manual)
+                        Set(task, "Start", spec.Schedule.Start!.Value);
+                    Set(task, "Duration", duration);
+                }
+                else
+                {
+                    Set(task, "StartText", "");
+                    Set(task, "FinishText", "");
+                    Set(task, "DurationText", "");
+                }
                 if (spec.Milestone)
                     Set(task, "Milestone", true);
                 if (spec.Constraint.Type is { } constraint and not 0)
@@ -289,7 +298,7 @@ internal sealed partial class ProjectDesktop
         var title = GetNullable(DocumentTitle(project), "Value") as string;
         if (string.IsNullOrWhiteSpace(title))
             throw new InvalidDataException("The exported schedule has no document title.");
-        var (snapshot, issues) = ReadSourceSnapshot(project, title);
+        var (snapshot, issues) = ReadSourceSnapshot(project, title, allowUnscheduledRoots: true);
         if (issues.FirstOrDefault() is { } issue)
             throw new InvalidDataException($"The exported schedule contains an unsupported feature ({issue.Code}).");
         return snapshot;

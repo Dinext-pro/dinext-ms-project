@@ -294,12 +294,15 @@ def _contractor_actual_dates_reproducible(task: dict) -> bool:
 def _check_export_schedule(snapshot: dict, *, accept_manual_summary_projection: bool = False) -> tuple[dict, dict[int, dict], dict[int, dict]]:
     # The snapshot comes from the validated, permission-checked schedule revision.
     model, tasks, positions = mpp_import._model(snapshot)
-    native_tasks, _, issues = mpp_schedule.projection(snapshot, tasks, positions, mpp_import._date,
-                                                     accept_manual_summary_projection=accept_manual_summary_projection)
+    native_tasks, _, issues = mpp_schedule.projection(
+        snapshot, tasks, positions, mpp_import._date,
+        accept_manual_summary_projection=accept_manual_summary_projection, allow_blank_manual_tasks=True,
+    )
     if accept_manual_summary_projection:
         issues = _unverified_projection_issues(native_tasks, issues)
     start, finish = (mpp_import._date(snapshot[key]) for key in ("projectStart", "projectFinish"))
-    if (not tasks or issues or start is None or finish is None or start > finish or not _exportable_graph(model)
+    if (issues or start is None or finish is None or start > finish or not _exportable_graph(model)
+            or not any(task["schedule"]["durationMinutes"] is not None for task in tasks.values())
             or not all(_whole_minute(value) for value in (snapshot["projectStart"], snapshot["projectFinish"], model["statusDate"]))
             or any(not _exportable_task(task) for task in tasks.values())):
         raise ExchangeError("unsupported_export_schedule", 422)

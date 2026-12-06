@@ -261,11 +261,6 @@ internal static partial class ManagedJournalSmoke
             RunTaskDeletion(app, path, service, mode, proof);
             return;
         }
-        if (mode.StartsWith("working-creation-", StringComparison.Ordinal))
-        {
-            RunTaskCreation(app, path, service, mode, proof);
-            return;
-        }
         if (mode == "working-legacy-text")
         {
             CheckLegacyText(app, path, service, proof);
@@ -320,6 +315,11 @@ internal static partial class ManagedJournalSmoke
         }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode.StartsWith("working-creation-", StringComparison.Ordinal))
+        {
+            RunTaskCreation(app, path, service, mode, config, proof);
+            return;
+        }
         if (mode == "working-owned-schedule-online" || mode == "working-owned-schedule-offline")
         {
             CheckOwnedSchedule(app, path, service, config, proof, offline: mode == "working-owned-schedule-offline");

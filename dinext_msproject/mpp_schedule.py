@@ -194,7 +194,19 @@ def _parent_date_issues(tasks: dict[int, dict], projection: dict[int, dict], dat
     return issues
 
 
-def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
+def _blank_manual_task(task: dict) -> bool:
+    baseline, progress, constraint = (task[key] for key in ("baseline", "progress", "constraint"))
+    return (task["manual"] and not task["summary"] and not task["milestone"] and task["calendar"] is None
+            and task["type"] in (0, 1, 2) and type(task["effortDriven"]) is bool
+            and all(value is None for value in task["schedule"].values())
+            and constraint == {"type": 0, "date": None, "deadline": None}
+            and baseline["start"] is None and baseline["finish"] is None and baseline["workMinutes"] in (None, 0)
+            and all(progress[key] in (None, 0) for key in ("workMinutes", "actualWorkMinutes"))
+            and progress["percentComplete"] == progress["percentWorkComplete"] == 0
+            and all(value is None for value in progress.get("actualDates", {}).values()))
+
+
+def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *, allowed_blank_tasks: set[int],
            accept_manual_summary_projection: bool) -> tuple[dict[int, dict], list[dict]]:
     projection, issues, dates, parents = {}, [], {}, {}
     for uid in sorted(tasks, key=lambda key: positions[key]["rowId"]):
@@ -203,8 +215,10 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
         parent = tasks.get(parent_id)
         start, end = (date_value(task["schedule"][key]) for key in ("start", "finish"))
         dates[uid] = (start, end)
-        if (start is None or end is None or start > end or task["schedule"]["durationMinutes"] is None
-                or task["schedule"]["durationMinutes"] < 0 or (task["milestone"] and (task["summary"] or start != end))):
+        if uid not in allowed_blank_tasks and (
+            start is None or end is None or start > end or task["schedule"]["durationMinutes"] is None
+            or task["schedule"]["durationMinutes"] < 0 or (task["milestone"] and (task["summary"] or start != end))
+        ):
             issues.append(issue("task_schedule_unverified", "task", uid, source=task["schedule"]))
         if parent_id is None:
             valid_parent = task["outlineLevel"] == 1
@@ -224,10 +238,16 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
 
 
 def projection(snapshot: dict, tasks: dict[int, dict], positions: dict[int, dict], date_value, *,
-               accept_manual_summary_projection: bool = False) -> tuple[dict, list, list]:
+               accept_manual_summary_projection: bool = False, allow_blank_manual_tasks: bool = False) -> tuple[dict, list, list]:
     """Validate the source and prepare the native day-level projection."""
     model = snapshot["model"]
-    native_tasks, issues = _tasks(tasks, positions, date_value,
+    allowed_blank_tasks = set()
+    if allow_blank_manual_tasks:
+        related_tasks = {uid for link in model["dependencies"] for uid in (link["fromUniqueId"], link["toUniqueId"])}
+        related_tasks.update(row["taskUniqueId"] for row in model["assignments"])
+        allowed_blank_tasks = {uid for uid, task in tasks.items() if uid not in related_tasks
+                               and positions[uid]["parentUniqueId"] is None and _blank_manual_task(task)}
+    native_tasks, issues = _tasks(tasks, positions, date_value, allowed_blank_tasks=allowed_blank_tasks,
                                   accept_manual_summary_projection=accept_manual_summary_projection)
     issues.extend(_resource_issues(model, tasks))
     issues.extend(_calendar_issues(model, snapshot["projectCalendar"], date_value))

@@ -15,6 +15,9 @@ namespace Dinext.Project.AddIn
             if (task.UniqueID < 1 || taskIds.ContainsKey(task.UniqueID))
                 throw new InvalidDataException("Project вернул существующий UID вместо новой задачи.");
             allowSetup(task.UniqueID);
+            // A row appended below a nested task inherits its outline level.
+            if (task.OutlineLevel > 1)
+                task.OutlineLevel = 1;
             task.Manual = true;
             task.Name = title;
             task.StartText = string.Empty;

@@ -171,7 +171,7 @@ internal static class ScheduledMpp
             throw new InvalidDataException("The schedule manifest has incomplete or unsupported project settings.");
         }
 
-        if (MppPreview.CheckStructure(model).FirstOrDefault() is { } issue)
+        if (MppPreview.CheckStructure(model, allowUnscheduledRoots: true).FirstOrDefault() is { } issue)
             throw new InvalidDataException($"The schedule manifest has an unsupported field ({issue.Code}).");
         var assignedResources = model.Assignments.Select(assignment => assignment.ResourceUniqueId).ToHashSet();
         if (model.Tasks.Any(task => !SupportedTask(task)) ||
@@ -192,7 +192,8 @@ internal static class ScheduledMpp
 
     private static bool SupportedTask(DesktopTask task) =>
         TextAvailable(task.Name) && TextAvailable(task.Wbs) && task.OutlineLevel <= short.MaxValue &&
-        LocalMinute(task.Schedule.Start) && LocalMinute(task.Schedule.Finish) && task.Schedule.Start <= task.Schedule.Finish &&
+        LocalMinute(task.Schedule.Start) && LocalMinute(task.Schedule.Finish) &&
+        (task.Schedule.Start <= task.Schedule.Finish || MppPreview.IsUnscheduledRoot(task)) &&
         (!task.Milestone || (task.Schedule.DurationMinutes == 0 && task.Schedule.Start == task.Schedule.Finish)) &&
         LocalMinute(task.Constraint.Date) && LocalMinute(task.Constraint.Deadline) &&
         (task.Summary ? task.Type is null && task.EffortDriven is null && task.Constraint.Type is null :

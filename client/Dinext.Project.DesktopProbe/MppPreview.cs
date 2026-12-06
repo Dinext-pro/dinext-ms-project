@@ -169,12 +169,26 @@ internal static class MppPreview
         };
     }
 
-    public static IReadOnlyList<MppPreviewIssue> CheckStructure(DesktopSchedule model)
+    internal static bool IsUnscheduledRoot(DesktopTask task) =>
+        task is
+        {
+            OutlineLevel: 1, Manual: true, Summary: false, Milestone: false, Calendar: null,
+            Baseline: { Start: null, Finish: null, WorkMinutes: null or 0 },
+            Progress: { WorkMinutes: null or 0, ActualWorkMinutes: null or 0, PercentComplete: 0, PercentWorkComplete: 0,
+                ActualDates: null or { Start: null, Finish: null } },
+            Constraint: { Type: 0, Date: null, Deadline: null },
+        } && task.Schedule == EmptyTaskSchedule;
+
+    public static IReadOnlyList<MppPreviewIssue> CheckStructure(DesktopSchedule model, bool allowUnscheduledRoots = false)
     {
         var issues = new List<MppPreviewIssue>();
         if (model.Tasks.Length == 0)
             issues.Add(new("empty_plan"));
 
+        var relatedTasks = allowUnscheduledRoots && model.Tasks.Any(HasSchedule)
+            ? model.Dependencies.Select(link => link.FromUniqueId).Concat(model.Dependencies.Select(link => link.ToUniqueId))
+                .Concat(model.Assignments.Select(assignment => assignment.TaskUniqueId)).ToHashSet()
+            : null;
         var tasks = new HashSet<int>();
         var resources = new HashSet<int>();
         var calendars = model.Weekdays.Select(day => day.Calendar).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -190,7 +204,8 @@ internal static class MppPreview
                 issues.Add(new("unresolved_task_calendar", TaskUniqueId: task.UniqueId, Calendar: calendar));
             if (!task.Summary && task.Type is not (0 or 1 or 2))
                 issues.Add(new("unsupported_task_type", TaskUniqueId: task.UniqueId));
-            if (task.Schedule is { Start: null } or { Finish: null } or { DurationMinutes: null or < 0 })
+            if (!HasSchedule(task) &&
+                !(IsUnscheduledRoot(task) && relatedTasks?.Contains(task.UniqueId) is false))
                 issues.Add(new("incomplete_task_schedule", TaskUniqueId: task.UniqueId));
         }
         foreach (var resource in model.Resources)
@@ -232,5 +247,8 @@ internal static class MppPreview
             }
         }
         return issues;
+
+        static bool HasSchedule(DesktopTask task) =>
+            task.Schedule is { Start: not null, Finish: not null, DurationMinutes: >= 0 };
     }
 }

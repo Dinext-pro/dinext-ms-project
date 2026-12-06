@@ -3,6 +3,7 @@
 import base64
 import json
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from dinext_msproject.exchange import ExchangeError
@@ -46,6 +47,122 @@ class TestFrappeMppSchedule(FrappeTestCase):
         self.assertEqual(result.get("projectionMode"), "schedule_reference", result)
         self.assertEqual(self.api.commit_import(**request), result)
         return result
+
+    def _create_managed_leaf(self):
+        from dinext_msproject.api import managed, managed_creation
+        from dinext_msproject.tests.test_managed_plan import TestManagedPlan
+
+        project_id = self.project.name
+        plan_id = managed.bind(project_id)["planId"]
+        profile_id, _ = TestManagedPlan().publish_title_profile(allow_creation=True)
+        plan = managed.plan_snapshot(project_id, plan_id, profile_id)
+        profile = plan["effectiveProfile"]
+        intent = {
+            "batchId": str(uuid4()), "planId": plan_id, "clientTaskId": str(uuid4()),
+            "siteId": plan["siteId"], "userId": plan["userId"], "taskUid": 99,
+            "profileId": profile_id, "profileVersion": profile["profileVersion"], "profileHash": profile["profileHash"],
+            "baseRevision": plan["snapshot"]["revision"], "title": "Synthetic revision boundary leaf",
+        }
+        preview = managed_creation.preview_task_creation(project_id, intent)
+        self.assertIn("previewToken", preview, preview)
+        command = json.dumps({"intent": intent, **preview})
+        result = managed_creation.apply_task_creation(project_id, command)
+        self.assertIn("createdTask", result, result)
+        self.assertEqual(managed_creation.apply_task_creation(project_id, command), result)
+        return result
+
+    def test_managed_creation_retains_the_old_schedule_and_publishes_a_new_revision(self):
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION
+        from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest
+
+        for phase in ("onOpen", "recalculated"):
+            summary = self.inputs["extraction"][phase]["model"]["tasks"][0]
+            summary.update(wbs="2", effortDriven=None)
+            summary["constraint"]["type"] = None
+        initial = self.confirm()
+        project_id, old_id = self.project.name, initial["scheduleRevisionId"]
+        before = self.api.revision_schedule(project_id, old_id)
+        created = self._create_managed_leaf()
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": project_id}), 2)
+        revision_id = frappe.db.get_value(SCHEDULE_REVISION, {"project": project_id, "source_revision": created["revision"]})
+        current = self.api.revision_schedule(project_id, revision_id, lock=True)
+        self.assertNotEqual(revision_id, old_id)
+        self.assertNotEqual(current["scheduleHash"], before["scheduleHash"])
+        self.assertEqual(current["sourceSha256"], before["sourceSha256"])
+        self.assertEqual(current["derivedFromScheduleRevisionId"], old_id)
+        self.assertEqual(current["taskIds"].pop("99"), created["createdTask"]["taskId"])
+        self.assertEqual(current["taskIds"], before["taskIds"])
+        for phase in ("stored", "recalculated"):
+            snapshot = current[phase]
+            self.assertEqual(snapshot["positions"][-1], {"taskUniqueId": 99, "rowId": 4, "parentUniqueId": None})
+            leaf = snapshot["model"]["tasks"][-1]
+            self.assertTrue(leaf["manual"])
+            self.assertEqual(leaf["wbs"], "3")
+            self.assertEqual(leaf["name"], "Synthetic revision boundary leaf")
+            self.assertEqual(leaf["schedule"], dict.fromkeys(leaf["schedule"]))
+            self.assertEqual({**snapshot, "positions": snapshot["positions"][:-1],
+                              "model": {**snapshot["model"], "tasks": snapshot["model"]["tasks"][:-1]}}, before[phase])
+        self.assertIn("Synthetic revision boundary leaf", schedule_manifest(revision_id, current["recalculated"]))
+        self.assertNotIn("Synthetic revision boundary leaf", contractor_schedule_manifest(revision_id, current["recalculated"]))
+        self.assertEqual(self.api.revision_schedule(project_id, old_id, frozen_export=True), before)
+
+    def test_managed_creation_leaves_a_stale_desk_schedule_unavailable(self):
+        from dinext_msproject.frappe_schedule import SCHEDULE_REVISION
+
+        initial = self.confirm()
+        task = frappe.get_doc("Task", initial["taskIds"]["11"])
+        task.exp_start_date = "2027-03-11"
+        task.save()
+        self._create_managed_leaf()
+        self.assertEqual(frappe.db.count(SCHEDULE_REVISION, {"project": self.project.name}), 1)
+        with self.assertRaisesRegex(ExchangeError, "schedule_projection_changed"):
+            self.api.revision_schedule(self.project.name, initial["scheduleRevisionId"])
+
+    def test_internal_export_selects_derived_revision_and_keeps_import_warnings(self):
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.tests.test_mpp_export import TestFrappeContractorScheduleExport, signed_output
+
+        self.inputs.update(extraction=plan_with_additional_baseline(), accept_additional_baseline_loss=True)
+        for phase in ("onOpen", "recalculated"):
+            summary = self.inputs["extraction"][phase]["model"]["tasks"][0]
+            summary["effortDriven"] = summary["constraint"]["type"] = None
+        initial = self.confirm()
+        project_id = self.project.name
+        export = TestFrappeContractorScheduleExport()
+        profile_id = export.publish_profile("internal-export")
+        verifier, key, config = export.verifier(purpose="internal")
+        with patch.dict(frappe.conf, config):
+            archived = mpp_export.start_internal_schedule_export(
+                project_id, str(uuid4()), initial["scheduleRevisionId"], initial["sourceRevision"], profile_id,
+            )
+            self.assertIn("exportId", archived, archived)
+            created = self._create_managed_leaf()
+            revision = export.export_context(project_id)["revision"]
+            self.assertIsNotNone(revision)
+            self.assertEqual(revision["sourceRevision"], created["revision"])
+            self.assertNotEqual(revision["id"], archived["scheduleRevisionId"])
+            ready = mpp_export.start_internal_schedule_export(
+                project_id, str(uuid4()), revision["id"], revision["sourceRevision"], profile_id,
+            )
+            self.assertIn("exportId", ready, ready)
+            self.assertNotIn("manifest", ready)
+            try:
+                frappe.set_user(verifier)
+                for job, task_count in ((archived, 3), (ready, 4)):
+                    export_id = job["exportId"]
+                    worker = mpp_export.load_internal_export_manifest(export_id)
+                    self.assertEqual(worker.get("manifestSha256"), job["manifestSha256"], worker)
+                    manifest = json.loads(worker["manifest"])
+                    self.assertEqual(len(manifest["snapshot"]["model"]["tasks"]), task_count)
+                    output = signed_output(worker["manifest"], key, internal=True)
+                    result = mpp_export.finish_internal_export(export_id, **output)
+                    self.assertEqual(result.get("state"), "ready", result)
+            finally:
+                frappe.set_user("Administrator")
+            for job in (archived, ready):
+                report = mpp_export.download_internal_export(job["exportId"], "report").json
+                self.assertEqual(report["warnings"], ["additional_baseline_in_source_only"])
+                self.assertEqual(report["scheduleRevisionId"], job["scheduleRevisionId"])
 
     def test_reference_preserves_minutes_and_does_not_override_a_later_desk_edit(self):
         self.assertFalse(self.api.preview_import(**{**self.inputs, "schedule_projection": False})["canCommit"])

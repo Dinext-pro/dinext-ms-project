@@ -34,6 +34,54 @@ public sealed class ScheduledMppTests
     }
 
     [Theory]
+    [InlineData("schedule")]
+    [InlineData("contractor-schedule")]
+    public void ExportsPlannedTasksBesideAnUnscheduledManualRoot(string kind)
+    {
+        var baseline = kind == "schedule" ? Snapshot() : ContractorSnapshot();
+        var input = WithUnscheduledRoot(baseline);
+        var envelope = Envelope(input);
+        envelope["kind"] = kind;
+
+        var manifest = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json), kind);
+
+        Assert.Equal(baseline.Model.Dependencies, manifest.Snapshot.Model.Dependencies);
+        Assert.Equal(baseline.Model.Weekdays, manifest.Snapshot.Model.Weekdays);
+        Assert.Equal(baseline.Model.Tasks, manifest.Snapshot.Model.Tasks[..^1]);
+        Assert.Equal(new DesktopTaskSchedule(null, null, null, null, null, null),
+            manifest.Snapshot.Model.Tasks[^1].Schedule);
+    }
+
+    [Theory]
+    [InlineData("partial")]
+    [InlineData("automatic")]
+    [InlineData("dependency")]
+    [InlineData("assignment")]
+    [InlineData("baseline")]
+    [InlineData("only-placeholder")]
+    public void RejectsIncompleteOrNonIsolatedTasksInVerifiedSchedules(string change)
+    {
+        var input = WithUnscheduledRoot(Snapshot());
+        var model = input.Model;
+        var task = model.Tasks[^1];
+        model = change switch
+        {
+            "dependency" => model with { Dependencies = [.. model.Dependencies, new(40, task.UniqueId, 1, 0, 3)] },
+            "assignment" => model with { Assignments = [.. model.Assignments, new(89, task.UniqueId, 90, 1, 0, 0)] },
+            "only-placeholder" => model with { Tasks = [task], Dependencies = [], Assignments = [] },
+            _ => model with { Tasks = [.. model.Tasks[..^1], change switch
+            {
+                "partial" => task with { Schedule = task.Schedule with { Start = input.ProjectStart } },
+                "automatic" => task with { Manual = false },
+                "baseline" => task with { Baseline = new(input.ProjectStart, input.ProjectFinish, 30) },
+                _ => throw new ArgumentException(nameof(change)),
+            }] },
+        };
+        var positions = change == "only-placeholder" ? [input.Positions[^1]] : input.Positions;
+        AssertInvalid(Envelope(input with { Model = model, Positions = positions }));
+    }
+
+    [Theory]
     [InlineData(null, null)]
     [InlineData("2027-03-05T09:17:00", null)]
     [InlineData("2027-03-05T09:17:00", "2027-03-05T10:53:00")]
@@ -346,6 +394,18 @@ public sealed class ScheduledMppTests
 
     private static void AssertInvalid(JsonObject envelope) => Assert.Throws<InvalidDataException>(() =>
         ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json)));
+
+    private static MppSourceSnapshot WithUnscheduledRoot(MppSourceSnapshot source)
+    {
+        const int uid = 50;
+        var task = new DesktopTask(uid, "Task 5", "3", 1, true, false, false, 1, false, null,
+            new(null, null, null, null, null, null), new(null, null, 0), new(0, 0, 0, 0), new(0, null, null));
+        return source with
+        {
+            Model = source.Model with { Tasks = [.. source.Model.Tasks, task] },
+            Positions = [.. source.Positions, new(uid, 10, null)],
+        };
+    }
 
     private static MppSourceSnapshot ContractorSnapshot()
     {

@@ -61,10 +61,7 @@ internal sealed partial class ProjectDesktop
             Number(task, "OutlineLevel"), manual, summary, (bool)Get(task, "Milestone"),
             summary ? null : Number(task, "Type"), summary ? null : (bool)Get(task, "EffortDriven"),
             MppPreview.NormalizeTaskCalendar(calendar, baseCalendarNames),
-            new DesktopTaskSchedule(Date(task, "Start"), Date(task, "Finish"), ReadNumber(task, "Duration"),
-                manual ? null : (bool)Get(task, "Critical"),
-                manual ? null : ReadNumber(task, "TotalSlack"),
-                manual ? null : ReadNumber(task, "FreeSlack")),
+            ReadNativeTaskSchedule(task, manual),
             new DesktopBaseline(Date(task, "BaselineStart"), Date(task, "BaselineFinish"), ReadNumber(task, "BaselineWork")),
             new DesktopProgress(ReadNumber(task, "Work"), ReadNumber(task, "ActualWork"), ReadNumber(task, "PercentComplete"),
                 ReadNumber(task, "PercentWorkComplete"))
@@ -73,6 +70,24 @@ internal sealed partial class ProjectDesktop
             },
             new DesktopConstraint(summary ? null : Number(task, "ConstraintType"),
                 summary ? null : Date(task, "ConstraintDate"), summary ? null : Date(task, "Deadline")));
+    }
+
+    private static DesktopTaskSchedule ReadNativeTaskSchedule(object task, bool manual)
+    {
+        // Project supplies fallback dates and duration even for an empty manual placeholder.
+        if (manual && GetNullable(task, "Placeholder") is true &&
+            ReadDraftTaskFields(task) is { StartText: "", FinishText: "", DurationText: "" } &&
+            GetNullable(task, "IsStartValid") is false &&
+            GetNullable(task, "IsFinishValid") is false &&
+            GetNullable(task, "IsDurationValid") is false)
+        {
+            return new DesktopTaskSchedule(null, null, null, null, null, null);
+        }
+
+        return new DesktopTaskSchedule(Date(task, "Start"), Date(task, "Finish"), ReadNumber(task, "Duration"),
+            manual ? null : (bool)Get(task, "Critical"),
+            manual ? null : ReadNumber(task, "TotalSlack"),
+            manual ? null : ReadNumber(task, "FreeSlack"));
     }
 
     private static IEnumerable<DesktopWeekday> ReadWeekdays(object calendar, string name)

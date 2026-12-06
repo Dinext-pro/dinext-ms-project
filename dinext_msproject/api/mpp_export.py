@@ -18,7 +18,7 @@ from dinext_msproject import exchange, profile_service
 from dinext_msproject.api import mpp
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.frappe_native_export import NativeExportScope, capture_native_schedule, check_native_export_scope
-from dinext_msproject.frappe_schedule import SCHEDULE_REVISION
+from dinext_msproject.frappe_schedule import SCHEDULE_REVISION, current_schedule_revision_id
 from dinext_msproject.frappe_store import FrappeExchangeStore
 from dinext_msproject.mpp_export import (
     CONTRACTOR_PROJECTION_VERSION,
@@ -239,20 +239,20 @@ def project_schedule_exports(project_id: str) -> Response:
 
         revision = None
         purposes = []
-        if enrollments:
-            candidate = frappe.db.get_value(SCHEDULE_REVISION, {"project": project_id},
-                                            ["name", "source_revision", "creation"], as_dict=True)
-            if candidate and candidate.source_revision == store.revision(project_id):
+        if enrollments and frappe.db.exists(SCHEDULE_REVISION, {"project": project_id}):
+            source_revision = store.revision(project_id)
+            candidate = current_schedule_revision_id(project_id, source_revision)
+            if candidate is not None:
                 for purpose in enrollments:
                     try:
-                        mpp.revision_schedule(project_id, candidate.name,
+                        mpp.revision_schedule(project_id, candidate,
                                               require_task_export=purpose == _INTERNAL_PURPOSE)
                     except exchange.ExchangeError:
                         continue
                     purposes.append(purpose)
                 if purposes:
-                    revision = {"id": candidate.name, "sourceRevision": candidate.source_revision,
-                                "createdAt": candidate.creation}
+                    revision = {"id": candidate, "sourceRevision": source_revision,
+                                "createdAt": frappe.db.get_value(SCHEDULE_REVISION, candidate, "creation")}
 
         result = {"revision": revision, "purposes": purposes,
                   "recentJobs": _recent_protected_exports(project_id, store.actor, enrollments)}
@@ -388,7 +388,8 @@ def _start_schedule_export(
             if enrollment is not None:
                 inputs.update(purpose=purpose, verifierPin=enrollment["pin"])
             if protected_internal:
-                inputs["sourceWarnings"] = mpp.schedule_source_warnings(project_id, schedule_revision_id, schedule["sourceSha256"])
+                import_revision_id = schedule.get("importScheduleRevisionId", schedule_revision_id)
+                inputs["sourceWarnings"] = mpp.schedule_source_warnings(project_id, import_revision_id, schedule["sourceSha256"])
             build_manifest = contractor_schedule_manifest if contractor else schedule_manifest
             manifest = _freeze(store, project_id, request_id, source_revision, inputs,
                                lambda edition: build_manifest(

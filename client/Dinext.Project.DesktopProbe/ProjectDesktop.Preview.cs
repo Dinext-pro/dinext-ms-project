@@ -56,7 +56,8 @@ internal sealed partial class ProjectDesktop
         slot is int number ? (FormattableString.Invariant($"Text{number}"), new Dictionary<int, string>()) : null;
 
     private static (MppSourceSnapshot Snapshot, MppPreviewIssue[] Issues) ReadSourceSnapshot(
-        object project, string title, (string Property, Dictionary<int, string> Values)? taskText = null)
+        object project, string title, (string Property, Dictionary<int, string> Values)? taskText = null,
+        bool allowUnscheduledRoots = false)
     {
         var tasks = CollectionItems(Get(project, "Tasks")).ToArray();
         var resources = CollectionItems(Get(project, "Resources")).ToArray();
@@ -80,10 +81,9 @@ internal sealed partial class ProjectDesktop
                 var code = GetNullable(native, capture.Property);
                 if (code is not (string or null) || !capture.Values.TryAdd(task.UniqueId, (string?)code ?? ""))
                     throw new InvalidDataException($"Project did not return one {capture.Property} value for each task UID.");
-                model.Tasks[index] = NormalizeDraftPlaceholder(task, ReadDraftTaskFields(native), native);
             }
         }
-        var issues = MppPreview.CheckStructure(model).ToList();
+        var issues = MppPreview.CheckStructure(model, allowUnscheduledRoots).ToList();
 
         var position = new List<MppTaskPosition>(tasks.Length);
         var taskRows = model.Tasks.ToLookup(task => task.UniqueId);

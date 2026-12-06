@@ -142,12 +142,16 @@ def save_revision(project_id: str, source_file: str, extraction: dict, profile: 
                   task_ids: dict[str, str], *, accept_manual_summary_projection: bool = False) -> dict:
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
-    revision_id = str(uuid4())
     schedule = mpp_import.revision_snapshot(extraction, profile, worker_bindings, task_ids,
                                             accept_manual_summary_projection=accept_manual_summary_projection)
     with store.write_scope(project_id):
         source_revision = store.revision(project_id)
         native = _check_scope(store, project, task_ids, lock=True)
+    return _insert_revision(project_id, source_file, source_revision, native, schedule)
+
+
+def _insert_revision(project_id: str, source_file: str, source_revision: str, native: dict, schedule: dict) -> dict:
+    revision_id = str(uuid4())
     schedule.update({"projectId": project_id, "revisionId": revision_id, "sourceRevision": source_revision,
                      "nativeProjection": native})
     digest = _digest(schedule)
@@ -158,9 +162,84 @@ def save_revision(project_id: str, source_file: str, extraction: dict, profile: 
     return {"scheduleRevisionId": revision_id, "sourceRevision": source_revision, "scheduleHash": digest}
 
 
+def current_schedule_revision_id(project_id: str, source_revision: str, *, lock: bool = False) -> str | None:
+    return frappe.db.get_value(SCHEDULE_REVISION, {"project": project_id, "source_revision": source_revision},
+                               "name", order_by="creation desc, name desc", for_update=lock)
+
+
+def read_creation_base(project_id: str, source_revision: str) -> tuple[dict, str] | None:
+    """Read the still-current reference before the authorized Task insert."""
+    revision_id = current_schedule_revision_id(project_id, source_revision, lock=True)
+    if revision_id is None:
+        return None
+    try:
+        return _read_revision(project_id, revision_id, lock=True)
+    except ExchangeError:
+        # The revision requires a readable source and full scope. Native Task creation has its own permissions.
+        return None
+
+
+def save_creation_revision(store: FrappeExchangeStore, project_id: str, base: tuple[dict, str],
+                           task_id: str, native_uid: int, source_revision: str) -> None:
+    schedule, source_file = base
+    prior_ids = schedule["taskIds"]
+    uid = native_uid if str(native_uid) not in prior_ids else max(map(int, prior_ids)) + 1
+    snapshots = (schedule["stored"], schedule["recalculated"])
+    row_ids = [max(row["rowId"] for row in snapshot["positions"]) + 1 for snapshot in snapshots]
+    if not all(mpp_import._positive_id(value) for value in (uid, *row_ids)) or len(prior_ids) >= mpp_import._MAX_ROWS:
+        return
+    task_ids = {**prior_ids, str(uid): task_id}
+    project = store.read_project(project_id, for_update=True)
+    try:
+        native = _check_scope(store, project, task_ids, lock=True)
+    except ExchangeError:
+        return
+    created = native["tasks"][str(uid)]
+    existing_tasks = {key: value for key, value in native["tasks"].items() if key != str(uid)}
+    if (existing_tasks != schedule["nativeProjection"]["tasks"] or created["dependsOn"] or created["relations"]
+            or any(created["planning"].values())):
+        return
+
+    for snapshot, row_id in zip(snapshots, row_ids, strict=True):
+        _append_unscheduled_root(snapshot, uid, row_id, created["subject"])
+    previous_revision_id = schedule["revisionId"]
+    schedule.pop("scheduleHash")
+    schedule["taskIds"] = task_ids
+    schedule["derivedFromScheduleRevisionId"] = previous_revision_id
+    schedule.setdefault("importScheduleRevisionId", previous_revision_id)
+    _insert_revision(project_id, source_file, source_revision, native, schedule)
+
+
+def _append_unscheduled_root(snapshot: dict, uid: int, row_id: int, subject: str) -> None:
+    positions = snapshot["positions"]
+    tasks = snapshot["model"]["tasks"]
+    wbs_codes = {task["wbs"] for task in tasks}
+    outline_number = 1 + sum(row["parentUniqueId"] is None for row in positions)
+    while str(outline_number) in wbs_codes:
+        outline_number += 1
+    positions.append({"taskUniqueId": uid, "rowId": row_id, "parentUniqueId": None})
+    tasks.append({
+        "uniqueId": uid, "name": subject, "wbs": str(outline_number), "outlineLevel": 1,
+        "manual": True, "summary": False, "milestone": False, "type": 0, "effortDriven": False, "calendar": None,
+        "schedule": dict.fromkeys(("start", "finish", "durationMinutes", "critical", "totalSlackMinutes", "freeSlackMinutes")),
+        "baseline": {"start": None, "finish": None, "workMinutes": 0},
+        "progress": {"workMinutes": 0, "actualWorkMinutes": 0, "percentComplete": 0, "percentWorkComplete": 0,
+                     "actualDates": {"start": None, "finish": None}},
+        "constraint": {"type": 0, "date": None, "deadline": None},
+    })
+
+
 def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, require_task_export: bool = False,
                       frozen_export: bool = False) -> dict:
     """Read one frozen schedule, with current permissions for all records in that schedule."""
+    schedule, _ = _read_revision(project_id, revision_id, lock=lock, require_task_export=require_task_export,
+                                 frozen_export=frozen_export)
+    schedule.pop("workerBindings")
+    return schedule
+
+
+def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_task_export: bool = False,
+                   frozen_export: bool = False) -> tuple[dict, str]:
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
     record = frappe.db.get_value(SCHEDULE_REVISION, {"name": _uuid(revision_id), "project": project.name},
@@ -194,7 +273,7 @@ def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, 
     except (frappe.DoesNotExistError, frappe.PermissionError, OSError) as error:
         frappe.clear_last_message()
         raise ExchangeError("schedule_source_forbidden", 403) from error
-    bindings = schedule.pop("workerBindings")
+    bindings = schedule["workerBindings"]
     if any(binding["kind"] == "worker" and not worker_access(binding["workerId"]) for binding in bindings.values()):
         raise ExchangeError("schedule_worker_forbidden", 403)
-    return {**schedule, "scheduleHash": record.schedule_hash}
+    return {**schedule, "scheduleHash": record.schedule_hash}, record.source_file

@@ -53,6 +53,81 @@ class TestScheduleManifest(unittest.TestCase):
         section["constraint"]["type"] = None
         return snapshot
 
+    @classmethod
+    def mixed_snapshot(cls):
+        snapshot = cls.snapshot()
+        task = extraction()["recalculated"]["model"]["tasks"][0]
+        task.update(uniqueId=19, name="Вне графика", wbs="2", type=2, effortDriven=True)
+        task["progress"].update(workMinutes=None, actualDates={"start": None, "finish": None})
+        snapshot["model"]["tasks"].append(task)
+        snapshot["positions"].append({"taskUniqueId": 19, "parentUniqueId": None, "rowId": 4})
+        return snapshot, task
+
+    def test_mixed_schedule_keeps_the_blank_root_task_in_both_manifests(self):
+        from dinext_msproject.mpp_export import contractor_schedule_manifest, schedule_manifest
+
+        snapshot, task = self.mixed_snapshot()
+        revision = str(uuid4())
+        manifest = json.loads(schedule_manifest(revision, snapshot))
+        self.assertEqual(manifest["snapshot"], snapshot)
+
+        contractor = json.loads(contractor_schedule_manifest(revision, snapshot))["snapshot"]
+        self.assertEqual(contractor["positions"][-1], {"taskUniqueId": 4, "parentUniqueId": None, "rowId": 4})
+        expected = {**task, "uniqueId": 4, "name": "Task 4"}
+        expected["progress"] = {"workMinutes": None, "actualWorkMinutes": 0, "percentComplete": 0, "percentWorkComplete": 0}
+        self.assertEqual(contractor["model"]["tasks"][-1], expected)
+        self.assertEqual(contractor["model"]["dependencies"], [
+            {"fromUniqueId": 2, "toUniqueId": 3, "type": 1, "lagMinutes": 120, "lagUnit": 3},
+        ])
+
+    def test_rejects_blank_rows_with_nondefault_schedule_fields(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        for field, value in (
+            ("manual", False), ("summary", True), ("milestone", True), ("type", 3), ("effortDriven", None),
+            ("calendar", "Standard"), ("schedule.start", "2027-03-09T09:00:00"), ("schedule.durationMinutes", 0),
+            ("schedule.critical", False), ("schedule.totalSlackMinutes", 0), ("schedule.freeSlackMinutes", 0),
+            ("constraint.type", 1), ("constraint.date", "2027-03-09T09:00:00"),
+            ("constraint.deadline", "2027-03-11T16:00:00"), ("baseline.start", "2027-03-09T09:00:00"),
+            ("baseline.workMinutes", 1), ("progress.workMinutes", 1), ("progress.actualWorkMinutes", 1),
+            ("progress.percentComplete", 1), ("progress.percentWorkComplete", None),
+            ("progress.actualDates", {"start": "2027-03-09T09:00:00", "finish": None}),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                snapshot, task = self.mixed_snapshot()
+                section, _, key = field.rpartition(".")
+                (task[section] if section else task)[key] = value
+                schedule_manifest(str(uuid4()), snapshot)
+
+    def test_rejects_blank_rows_in_outline_dependency_or_assignment(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        for relation in ("parent", "predecessor", "successor", "assignment"):
+            with self.subTest(relation=relation), self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+                snapshot, task = self.mixed_snapshot()
+                model = snapshot["model"]
+                if relation == "parent":
+                    task["outlineLevel"] = 2
+                    snapshot["positions"][-1]["parentUniqueId"] = 9
+                elif relation == "assignment":
+                    model["resources"].append({"uniqueId": 1, "name": "Worker", "baseCalendar": "Standard"})
+                    model["assignments"].append({"uniqueId": 1, "taskUniqueId": 19, "resourceUniqueId": 1,
+                                                 "units": 1, "workMinutes": 0, "actualWorkMinutes": 0})
+                else:
+                    predecessor, successor = (19, 10) if relation == "predecessor" else (10, 19)
+                    model["dependencies"].append({"fromUniqueId": predecessor, "toUniqueId": successor, "type": 1,
+                                                  "lagMinutes": 0, "lagUnit": 3})
+                schedule_manifest(str(uuid4()), snapshot)
+
+    def test_rejects_a_schedule_with_only_blank_rows_even_with_project_dates(self):
+        from dinext_msproject.mpp_export import schedule_manifest
+
+        snapshot, task = self.mixed_snapshot()
+        snapshot["model"].update(tasks=[task], dependencies=[])
+        snapshot["positions"] = [snapshot["positions"][-1]]
+        with self.assertRaisesRegex(ExchangeError, "unsupported_export_schedule"):
+            schedule_manifest(str(uuid4()), snapshot)
+
     def test_frozen_schedule_uses_the_recalculated_native_snapshot(self):
         from dinext_msproject.mpp_export import schedule_manifest
 
