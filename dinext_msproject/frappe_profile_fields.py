@@ -51,8 +51,16 @@ def catalog_snapshot(binding: CatalogBinding) -> CatalogSnapshot:
     if code_field not in catalog_code_fields(doctype):
         raise ExchangeError("catalog_binding_unavailable", 422)
     fields = ["name"] if code_field == "name" else ["name", code_field]
+    meta = frappe.get_meta(doctype)
+    filters = {}
+    for fieldname, active_value in (("enabled", 1), ("disabled", 0)):
+        activity = meta.get_field(fieldname)
+        if activity and activity.fieldtype == "Check":
+            filters[fieldname] = active_value
     try:
-        rows = frappe.get_list(doctype, fields=fields, order_by="name asc", page_length=_CATALOG_LIMIT + 1)
+        rows = frappe.get_list(
+            doctype, fields=fields, filters=filters, order_by="name asc", page_length=_CATALOG_LIMIT + 1,
+        )
     except frappe.PermissionError as error:
         frappe.clear_last_message()
         raise ExchangeError("catalog_binding_unavailable", 422) from error

@@ -211,3 +211,31 @@ class TestFrappeProfiles(FrappeTestCase):
                 record.save()
         self.assertEqual(self.api.get_profile(profile_id)["activeVersion"], 1)
         self.assertEqual(self.api.get_profile(profile_id)["history"][0]["profileHash"], active["profileHash"])
+
+
+@unittest.skipUnless(frappe is not None, "requires a Frappe/ERPNext test site")
+class TestFrappeCatalogActivity(FrappeTestCase):
+    def test_disabling_a_standard_catalog_value_changes_the_snapshot(self):
+        from dinext_msproject.exchange import ExchangeError
+        from dinext_msproject.frappe_profile_fields import catalog_snapshot
+        from dinext_msproject.rules import catalog_lookup
+
+        sources = [("Role", "disabled", 0)]
+        if frappe.db.exists("DocType", "Project Role"):
+            sources.append(("Project Role", "enabled", 1))
+        for doctype, activity_field, active_value in sources:
+            with self.subTest(doctype=doctype):
+                source = frappe.get_doc({
+                    "doctype": doctype,
+                    "role_name": f"MSP-C05-{uuid4().hex}",
+                    activity_field: active_value,
+                }).insert()
+                binding = {"doctype": doctype, "codeField": "name"}
+                original = catalog_snapshot(binding)
+                self.assertEqual(catalog_lookup(original["entries"], source.name, import_to_dinext=True), source.name)
+
+                frappe.db.set_value(doctype, source.name, activity_field, 1 - active_value)
+                current = catalog_snapshot(binding)
+                self.assertNotEqual(current["version"], original["version"])
+                with self.assertRaisesRegex(ExchangeError, "unknown_catalog_value"):
+                    catalog_lookup(current["entries"], source.name, import_to_dinext=True)

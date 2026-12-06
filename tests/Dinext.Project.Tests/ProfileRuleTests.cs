@@ -36,12 +36,15 @@ public sealed class ProfileRuleTests
     public void ResolvesSharedCatalogVectors()
     {
         using var vectors = LoadVectors();
-        var snapshot = new CatalogSnapshot
-        {
-            Entries = vectors.RootElement.GetProperty("catalogEntries").Deserialize<CatalogEntry[]>(Options)!,
-        };
+        var defaultEntries = vectors.RootElement.GetProperty("catalogEntries").Deserialize<CatalogEntry[]>(Options)!;
         foreach (var item in vectors.RootElement.GetProperty("catalogLookup").EnumerateArray())
         {
+            var snapshot = new CatalogSnapshot
+            {
+                Entries = item.TryGetProperty("entries", out var entries)
+                    ? entries.Deserialize<CatalogEntry[]>(Options)!
+                    : defaultEntries,
+            };
             var value = item.GetProperty("value").GetString();
             var import = item.GetProperty("direction").GetString() == "import";
             var code = item.GetProperty("code").GetString();

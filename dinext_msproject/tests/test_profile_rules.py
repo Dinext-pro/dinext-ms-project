@@ -27,18 +27,12 @@ class ProfileRuleTests(unittest.TestCase):
         for item in VECTORS["catalogLookup"]:
             with self.subTest(case=item):
                 options = {"import_to_dinext": item["direction"] == "import"}
+                entries = item.get("entries", VECTORS["catalogEntries"])
                 if item["code"]:
                     with self.assertRaisesRegex(ExchangeError, item["code"]):
-                        catalog_lookup(VECTORS["catalogEntries"], item["value"], **options)
+                        catalog_lookup(entries, item["value"], **options)
                 else:
-                    self.assertEqual(
-                        catalog_lookup(VECTORS["catalogEntries"], item["value"], **options), item["expected"]
-                    )
-
-    def test_duplicate_catalog_code_is_ambiguous(self):
-        entries = [*VECTORS["catalogEntries"], {"id": "doc.9", "code": "Б"}]
-        with self.assertRaisesRegex(ExchangeError, "catalog_ambiguous"):
-            catalog_lookup(entries, "Б", import_to_dinext=True)
+                    self.assertEqual(catalog_lookup(entries, item["value"], **options), item["expected"])
 
     def test_shared_catalog_versions_match_the_server_digest(self):
         for item in VECTORS["catalogVersions"]:

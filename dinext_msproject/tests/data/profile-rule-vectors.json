@@ -106,7 +106,15 @@
     {"direction": "import", "value": "Б", "expected": "doc.7", "code": null},
     {"direction": "import", "value": null, "expected": null, "code": null},
     {"direction": "import", "value": "б", "expected": null, "code": "unknown_catalog_value"},
-    {"direction": "export", "value": "other", "expected": null, "code": "unknown_catalog_value"}
+    {"direction": "export", "value": "other", "expected": null, "code": "unknown_catalog_value"},
+    {"direction": "import", "value": "Retired", "expected": null, "code": "unknown_catalog_value"},
+    {
+      "direction": "import",
+      "value": "Б",
+      "expected": null,
+      "code": "catalog_ambiguous",
+      "entries": [{"id": "doc.7", "code": "Б"}, {"id": "doc.9", "code": "Б"}]
+    }
   ],
   "catalogVersions": [
     {
