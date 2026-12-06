@@ -35,10 +35,10 @@ namespace Dinext.Project.AddIn
                   <command idMso=""Organizer"" onAction=""CheckOrganizerCommand""/>
                   <command idMso=""ChangeWorkingTime"" onAction=""CheckCalendarAndFieldsCommand""/>
                   <command idMso=""CustomFieldDialog"" onAction=""CheckCalendarAndFieldsCommand""/>
-                  <command idMso=""SubprojectInsert"" onAction=""CheckCompositionCommand""/>
-                  <command idMso=""ResourcesShare"" onAction=""CheckCompositionCommand""/>
-                  <command idMso=""ResourcePoolRefresh"" onAction=""CheckCompositionCommand""/>
-                  <command idMso=""ResourcePoolUpdate"" onAction=""CheckCompositionCommand""/>
+                  <command idMso=""SubprojectInsert"" onAction=""CheckSubprojectCommand""/>
+                  <command idMso=""ResourcesShare"" onAction=""CheckResourcePoolCommand""/>
+                  <command idMso=""ResourcePoolRefresh"" onAction=""CheckResourcePoolCommand""/>
+                  <command idMso=""ResourcePoolUpdate"" onAction=""CheckResourcePoolCommand""/>
                   <command idMso=""SortByDialog"" onAction=""CheckTaskSortCommand""/>
                   <command idMso=""LevelSelection"" onAction=""CheckLevelingCommand""/>
                   <command idMso=""LevelResource"" onAction=""CheckLevelingCommand""/>
@@ -90,8 +90,17 @@ namespace Dinext.Project.AddIn
         public void CheckCalendarAndFieldsCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Изменение календарей и настраиваемых полей в связанном с Dinext MPP недоступно.");
 
-        public void CheckCompositionCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
-            CancelLinkedCommand(ref cancelDefault, "Подпроекты и общий пул ресурсов недоступны в связанном с Dinext MPP.");
+        public void CheckSubprojectCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
+            CancelLinkedCommand(ref cancelDefault, "Вставка подпроекта в связанном с Dinext MPP недоступна.");
+
+        public void CheckResourcePoolCommand(Office.IRibbonControl control, ref bool cancelDefault)
+        {
+            var application = Application;
+            // A sharer can change a pool in another open plan.
+            cancelDefault = HasLinkedPlan(application);
+            if (cancelDefault)
+                application.StatusBar = "Чтобы изменить общий пул ресурсов, закройте связанные с Dinext планы.";
+        }
 
         public void CheckTaskSortCommand(Office.IRibbonControl control, ref bool cancelDefault) =>
             CancelLinkedCommand(ref cancelDefault, "Сортировка с перенумерацией задач недоступна в связанном с Dinext MPP.");

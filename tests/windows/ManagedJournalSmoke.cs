@@ -672,10 +672,12 @@ internal static partial class ManagedJournalSmoke
         var subprojectCount = plan.Subprojects.Count;
         var resourceCount = plan.Resources.Count;
         var poolName = plan.ResourcePoolName;
+        const string poolCommand = "ResourcesShare";
+        const string poolBlocked = "Чтобы изменить общий пул ресурсов, закройте связанные с Dinext планы.";
         var compositionCommands = new[]
         {
-            (Id: "SubprojectInsert", RussianCaption: "Вставка проекта", EnglishCaption: "Insert Project"),
-            (Id: "ResourcesShare", RussianCaption: "Общий доступ к ресурсам", EnglishCaption: "Share Resources"),
+            (Id: "SubprojectInsert", Message: "Вставка подпроекта в связанном с Dinext MPP недоступна."),
+            (Id: poolCommand, Message: poolBlocked),
         };
         var linkedWindow = app.ActiveWindow;
         var standalone = Path.Combine(Path.GetDirectoryName(path), "standalone-probe.mpp");
@@ -691,7 +693,7 @@ internal static partial class ManagedJournalSmoke
             {
                 app.StatusBar = false;
                 var dialog = ExecuteMsoAndCloseDialog(commands, command.Id, processId);
-                if (dialog != null || (app.StatusBar as string) != "Подпроекты и общий пул ресурсов недоступны в связанном с Dinext MPP.")
+                if (dialog != null || (app.StatusBar as string) != command.Message)
                     unprotected.Add($"{command.Id} ({dialog ?? "no dialog"})");
                 else
                     proof.Add($"the {command.Id} ribbon command was canceled before opening its dialog");
@@ -711,12 +713,23 @@ internal static partial class ManagedJournalSmoke
                 (ordinaryInformation.StartsWith("Сведения о проекте", StringComparison.OrdinalIgnoreCase) ||
                  ordinaryInformation.StartsWith("Project Information", StringComparison.OrdinalIgnoreCase)),
                 "the Project Information editor remained available for the ordinary MPP", proof);
-            foreach (var command in compositionCommands)
-            {
-                var dialog = ExecuteMsoAndCloseDialog(standaloneCommands, command.Id, processId);
-                Check(dialog == command.RussianCaption || dialog == command.EnglishCaption,
-                    $"the {command.Id} dialog remained available for an ordinary MPP ({dialog})", proof);
-            }
+            var ordinarySubproject = ExecuteMsoAndCloseDialog(standaloneCommands, "SubprojectInsert", processId);
+            Check(ordinarySubproject == "Вставка проекта" || ordinarySubproject == "Insert Project",
+                "the subproject dialog remained available for an ordinary MPP", proof);
+            app.StatusBar = false;
+            var dialogWhileLinked = ExecuteMsoAndCloseDialog(standaloneCommands, poolCommand, processId);
+            Check(dialogWhileLinked == null && (app.StatusBar as string) == poolBlocked
+                && plan.Resources.Count == resourceCount && plan.ResourcePoolName == poolName,
+                "the ordinary MPP could not select the still-open linked plan as a resource pool", proof);
+
+            linkedWindow.Activate();
+            Check(IsActive(app, path) && app.FileCloseEx(Save: Discard),
+                "closed only the linked synthetic MPP", proof);
+            standaloneWindow.Activate();
+            Check(IsActive(app, standalone), "the ordinary MPP remained open", proof);
+            var dialogAfterClose = ExecuteMsoAndCloseDialog((Office.CommandBars)app.CommandBars, poolCommand, processId);
+            Check(dialogAfterClose == "Общий доступ к ресурсам" || dialogAfterClose == "Share Resources",
+                "the resource sharing dialog returned after the linked MPP closed", proof);
         }
         finally
         {
