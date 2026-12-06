@@ -251,6 +251,67 @@ public sealed class ExchangeClientTests
         Assert.Equal("2026-12-05 08:00:00.123456", confirmed.CreatedTask.Creation);
     }
 
+    [Theory]
+    [InlineData(2097154, true)]
+    [InlineData(2097155, false)]
+    public async Task ManagedAssignmentReceiptConfirmsTheNativeIdsAndFrozenCommand(int receiptUid, bool accepted)
+    {
+        const string projectId = "P / 001";
+        var batchId = Guid.NewGuid();
+        var opId = Guid.NewGuid();
+        var scheduleId = Guid.NewGuid();
+        var newScheduleId = Guid.NewGuid();
+        var revision = new string('b', 64);
+        var profile = PublishedProfile.Replace("\"mappings\":[", "\"allowAssignments\":true,\"mappings\":[")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        var payload = ManagedSnapshotResponse(profile).Replace("\"r17\"", $"\"{revision}\"");
+        var transport = new Transport(_ => Reply(HttpStatusCode.OK, payload));
+        using var http = new HttpClient(transport);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        var plan = await client.GetManagedSnapshotAsync(projectId, ManagedPlanId);
+        var native = new NativeAssignment
+        {
+            UniqueId = 2097154, TaskUniqueId = 17, ResourceUniqueId = 1, Units = 4d / 7, WorkMinutes = 240,
+        };
+        var start = new DateTime(2030, 6, 10, 9, 0, 0);
+        var finish = new DateTime(2030, 6, 10, 17, 0, 0);
+        var frozen = ExchangeClient.PrepareManagedAssignment(plan, scheduleId, batchId, opId, "T-1", "Role", start, finish, native);
+        using var request = JsonDocument.Parse(frozen);
+        Assert.Equal(opId, request.RootElement.GetProperty("opId").GetGuid());
+        Assert.Equal(scheduleId, request.RootElement.GetProperty("scheduleRevisionId").GetGuid());
+        Assert.Equal(240, request.RootElement.GetProperty("assignment").GetProperty("workMinutes").GetInt32());
+
+        var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(frozen))).ToLowerInvariant();
+        payload = $$"""
+            {"message":{"batchId":"{{batchId}}","revision":"{{revision}}","applied":1,
+              "requestSha256":"{{digest}}","scheduleRevisionId":"{{newScheduleId}}",
+              "assignment":{"assignmentId":"A-1","version":"2030-06-10 18:00:00.123456","assignmentUid":{{receiptUid}},
+                "taskUid":17,"resourceUid":1,"start":"2030-06-10T09:00:00","finish":"2030-06-10T17:00:00",
+                "dateFrom":"2030-06-10","dateTo":"2030-06-10","workMinutes":240} } }
+            """;
+        if (!accepted)
+        {
+            var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.GetManagedAssignmentReceiptAsync(projectId, ManagedPlanId, batchId, frozen));
+            Assert.Equal("assignment_receipt_mismatch", error.Code);
+            return;
+        }
+        var confirmed = await client.ApplyManagedAssignmentAsync(projectId, ManagedPlanId, batchId, frozen);
+        Assert.Equal("/api/method/dinext_msproject.api.managed_assignment.apply_assignment", transport.Uri!.AbsolutePath);
+        using var sent = JsonDocument.Parse(transport.Body!);
+        Assert.Equal(frozen, sent.RootElement.GetProperty("command").GetString());
+        Assert.Equal("A-1", confirmed.Assignment!.AssignmentId);
+        Assert.Equal(newScheduleId, (await client.GetManagedAssignmentReceiptAsync(projectId, ManagedPlanId, batchId, frozen))
+            ?.ScheduleRevisionId);
+        payload = """
+            {"message":{"days":[{"date":"2030-06-10","capacityHours":8,"assignedHours":10,"excessHours":2}]}}
+            """;
+        var capacity = await client.GetAssignmentCapacityAsync(confirmed.Assignment.AssignmentId);
+        Assert.Equal("/api/method/dinext_msproject.api.assignment_capacity.daily_warning", transport.Uri!.AbsolutePath);
+        Assert.Equal("?assignment_id=A-1", transport.Uri.Query);
+        Assert.Equal(2d, Assert.Single(capacity.Days).ExcessHours);
+    }
+
     [Fact]
     public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
     {

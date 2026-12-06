@@ -13,7 +13,7 @@ from frappe.model.document import Document
 from dinext_msproject import exchange, profile_service, rules
 from dinext_msproject.api.v1 import _error
 from dinext_msproject.frappe_profile_fields import task_fields
-from dinext_msproject.frappe_schedule import read_derivation_base, save_field_revision
+from dinext_msproject.frappe_schedule import check_assignment_read, read_derivation_base, save_field_revision
 from dinext_msproject.frappe_store import PLAN_BINDING, FrappeExchangeStore, check_project_rollup_source, find_plan_binding
 
 _DEFAULT_SNAPSHOT_TTL = 3600
@@ -188,6 +188,8 @@ def identity(project_id: str, plan_id: str) -> dict[str, str]:
 def receipt(project_id: str, plan_id: str, batch_id: str):
     try:
         result = exchange.receipt(_bound_store(project_id, plan_id), project_id, batch_id)
+        if result and "assignment" in result:
+            check_assignment_read(result["assignment"]["assignmentId"])
         return result if result is not None else _error(exchange.ExchangeError("receipt_missing", 404))
     except exchange.ExchangeError as error:
         return _error(error)

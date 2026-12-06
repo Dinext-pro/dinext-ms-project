@@ -150,7 +150,8 @@ public sealed partial class ExchangeClient
             throw new ExchangeException(409, "profile_schema_unsupported");
         if (result.TemplateVersion != 1 || result.Profile.Template.Version != result.TemplateVersion)
             throw new ExchangeException(409, "profile_template_unsupported");
-        if (((result.Profile.AllowTaskDeletion || result.Profile.AllowTaskCreation) && purpose != "managed-plan") ||
+        if (((result.Profile.AllowTaskDeletion || result.Profile.AllowTaskCreation || result.Profile.AllowAssignments) &&
+            purpose != "managed-plan") ||
             result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
             result.Profile.Mappings.Any(mapping => !ValidMapping(mapping, purpose)) ||
             result.Profile.Mappings.Select(mapping => mapping.Key).Distinct(StringComparer.Ordinal).Count() !=

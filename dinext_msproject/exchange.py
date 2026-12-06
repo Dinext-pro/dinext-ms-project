@@ -57,10 +57,25 @@ class CreatedTask(TypedDict):
     taskUid: int
 
 
+class SavedAssignment(TypedDict):
+    assignmentId: str
+    version: str
+    assignmentUid: int
+    taskUid: int
+    resourceUid: int
+    start: str
+    finish: str
+    dateFrom: str
+    dateTo: str
+    workMinutes: int
+
+
 class _ReceiptProof(TypedDict, total=False):
     requestSha256: str
     deletion: DeletedTask
     createdTask: CreatedTask
+    assignment: SavedAssignment
+    scheduleRevisionId: str
 
 
 class Receipt(_ReceiptProof):

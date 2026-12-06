@@ -63,6 +63,10 @@ public sealed class BatchReceipt
     public DeletedTask? Deletion { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CreatedTask? CreatedTask { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SavedAssignment? Assignment { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ScheduleRevisionId { get; set; }
 }
 
 public sealed class DeletedTask
@@ -79,4 +83,18 @@ public sealed class CreatedTask
     public string Creation { get; set; } = "";
     public Guid ClientTaskId { get; set; }
     public int TaskUid { get; set; }
+}
+
+public sealed class SavedAssignment
+{
+    public string AssignmentId { get; set; } = "";
+    public string Version { get; set; } = "";
+    public int AssignmentUid { get; set; }
+    public int TaskUid { get; set; }
+    public int ResourceUid { get; set; }
+    public string Start { get; set; } = "";
+    public string Finish { get; set; } = "";
+    public string DateFrom { get; set; } = "";
+    public string DateTo { get; set; } = "";
+    public int WorkMinutes { get; set; }
 }

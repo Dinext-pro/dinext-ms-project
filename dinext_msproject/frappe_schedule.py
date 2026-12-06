@@ -17,6 +17,7 @@ from dinext_msproject.exchange import ExchangeError, TaskChanges, _digest, _uuid
 from dinext_msproject.frappe_store import FrappeExchangeStore
 
 SCHEDULE_REVISION = "MS Project Schedule Revision"
+WORKLOAD_ASSIGNMENT = "Project Workload Assignment"
 RELATION_TYPES = {0: "FF", 1: "FS", 2: "SF", 3: "SS"}
 TASK_FIELDS = ("subject", "status", "parent_task", "is_group", "is_milestone", "exp_start_date", "exp_end_date")
 _TASK_SCHEDULE_FIELDS = ("expected_time", "actual_time", "act_start_date", "act_end_date", "progress", "type")
@@ -63,7 +64,8 @@ def table_access(field, permission_type: str, child_fields: tuple[str, ...]) -> 
 
 
 def _check_scope(store: FrappeExchangeStore, project, task_ids: dict[str, str], *, lock: bool,
-                 require_task_export: bool = False, frozen_export: bool = False) -> dict:
+                 require_task_export: bool = False, frozen_export: bool = False,
+                 assignment_bindings: dict | None = None, allow_untracked_assignments: bool = False) -> dict:
     relation_fields = _relation_fields()
     readable = set(get_permitted_fields("Task", permission_type="read"))
     meta = frappe.get_meta("Task")
@@ -95,12 +97,47 @@ def _check_scope(store: FrappeExchangeStore, project, task_ids: dict[str, str], 
                          "planning": {"expected_time": flt(task.expected_time), "actual_time": flt(task.actual_time),
                                       "act_start_date": _day(task.act_start_date), "act_end_date": _day(task.act_end_date),
                                       "progress": flt(task.progress), "type": task.type}}
-    assignment = "Project Workload Assignment"
-    if not frozen_export and frappe.db.exists("DocType", assignment) and frappe.db.exists(
-        assignment, {"task": ["in", list(task_ids.values())]},
-    ):
+    projection = {"projectModified": str(project.modified), "tasks": rows}
+    if not frozen_export:
+        versions = _assignment_versions(task_ids, assignment_bindings or {}, lock=lock,
+                                        allow_untracked=allow_untracked_assignments)
+        if versions:
+            projection["assignments"] = versions
+    return projection
+
+
+def _assignment_versions(task_ids: dict[str, str], bindings: dict, *, lock: bool, allow_untracked: bool) -> dict:
+    if not bindings:
+        if not allow_untracked and frappe.db.exists("DocType", WORKLOAD_ASSIGNMENT) and frappe.db.exists(
+            WORKLOAD_ASSIGNMENT, {"task": ["in", list(task_ids.values())]},
+        ):
+            raise ExchangeError("schedule_projection_changed", 409)
+        return {}
+    expected = {
+        binding["assignmentId"]: (task_ids.get(str(binding["taskUid"])), binding["version"])
+        for binding in bindings.values()
+    }
+    if len(expected) != len(bindings) or not frappe.db.exists("DocType", WORKLOAD_ASSIGNMENT):
         raise ExchangeError("schedule_projection_changed", 409)
-    return {"projectModified": str(project.modified), "tasks": rows}
+    filters = {"name": ["in", sorted(expected)]} if allow_untracked else {"task": ["in", list(task_ids.values())]}
+    assignments = frappe.db.get_values(WORKLOAD_ASSIGNMENT, filters, ["name", "task", "modified"],
+                                        as_dict=True, order_by="name", for_update=lock, limit=len(expected) + 1)
+    if {row.name: (row.task, str(row.modified)) for row in assignments} != expected:
+        raise ExchangeError("schedule_projection_changed", 409)
+    for row in assignments:
+        check_assignment_read(row.name)
+    return {uid: binding["version"] for uid, binding in bindings.items()}
+
+
+def check_assignment_read(assignment_id: str) -> None:
+    try:
+        frappe.get_doc(WORKLOAD_ASSIGNMENT, assignment_id).check_permission("read")
+        readable = set(get_permitted_fields(WORKLOAD_ASSIGNMENT, permission_type="read"))
+        if not {"task", "date_from", "date_to", "wl_value"} <= readable:
+            raise frappe.PermissionError
+    except (frappe.DoesNotExistError, frappe.PermissionError) as error:
+        frappe.clear_messages()
+        raise ExchangeError("assignment_not_accessible", 403) from error
 
 
 def insert_projected_tasks(project_id: str, tasks: dict[int, dict], links: list[dict], relation: dict | None) -> dict[str, str]:
@@ -191,7 +228,7 @@ def save_creation_revision(store: FrappeExchangeStore, project: Document, base: 
     if not all(mpp_import._positive_id(value) for value in (uid, *row_ids)) or len(prior_ids) >= mpp_import._MAX_ROWS:
         return
     task_ids = {**prior_ids, str(uid): task_id}
-    native = _read_derived_projection(store, project, task_ids)
+    native = _read_derived_projection(store, project, task_ids, schedule.get("assignmentBindings"))
     if native is None:
         return
     created = native["tasks"][str(uid)]
@@ -218,7 +255,7 @@ def save_deletion_revision(store: FrappeExchangeStore, project: Document, base: 
         return
 
     task_ids = {uid: mapped for uid, mapped in schedule["taskIds"].items() if uid != removed_uid}
-    native = _read_derived_projection(store, project, task_ids)
+    native = _read_derived_projection(store, project, task_ids, schedule.get("assignmentBindings"))
     expected = {uid: row for uid, row in schedule["nativeProjection"]["tasks"].items() if uid != removed_uid}
     if native is None or native["tasks"] != expected:
         return
@@ -310,7 +347,7 @@ def save_field_revision(store: FrappeExchangeStore, project: Document, base: tup
     uid_by_task = {task_id: uid for uid, task_id in task_ids.items()}
     if not changes.keys() <= uid_by_task.keys():
         return
-    native = _read_derived_projection(store, project, task_ids)
+    native = _read_derived_projection(store, project, task_ids, schedule.get("assignmentBindings"))
     if native is None:
         return
 
@@ -336,22 +373,24 @@ def save_field_revision(store: FrappeExchangeStore, project: Document, base: tup
     _save_derived_revision(project.name, source_file, source_revision, native, schedule)
 
 
-def _read_derived_projection(store: FrappeExchangeStore, previous: Document, task_ids: dict[str, str]) -> dict | None:
+def _read_derived_projection(store: FrappeExchangeStore, previous: Document, task_ids: dict[str, str],
+                             assignment_bindings: dict | None, *, allow_untracked_assignments: bool = False) -> dict | None:
     try:
         current = store.read_project(previous.name, for_update=True)
         if any(previous.get(field) != current.get(field) for field in _PROJECT_SCHEDULE_FIELDS):
             return None
-        return _check_scope(store, current, task_ids, lock=True)
+        return _check_scope(store, current, task_ids, lock=True, assignment_bindings=assignment_bindings,
+                            allow_untracked_assignments=allow_untracked_assignments)
     except ExchangeError:
         return None
 
 
-def _save_derived_revision(project_id: str, source_file: str, source_revision: str, native: dict, schedule: dict) -> None:
+def _save_derived_revision(project_id: str, source_file: str, source_revision: str, native: dict, schedule: dict) -> dict:
     previous_revision_id = schedule["revisionId"]
     schedule.pop("scheduleHash")
     schedule["derivedFromScheduleRevisionId"] = previous_revision_id
     schedule.setdefault("importScheduleRevisionId", previous_revision_id)
-    _insert_revision(project_id, source_file, source_revision, native, schedule)
+    return _insert_revision(project_id, source_file, source_revision, native, schedule)
 
 
 def _append_unscheduled_root(snapshot: dict, uid: int, row_id: int, subject: str) -> None:
@@ -379,11 +418,13 @@ def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, 
     schedule, _ = _read_revision(project_id, revision_id, lock=lock, require_task_export=require_task_export,
                                  frozen_export=frozen_export)
     schedule.pop("workerBindings")
+    schedule.pop("assignmentBindings", None)
+    schedule["nativeProjection"].pop("assignments", None)
     return schedule
 
 
 def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_task_export: bool = False,
-                   frozen_export: bool = False) -> tuple[dict, str]:
+                   frozen_export: bool = False, allow_untracked_assignments: bool = False) -> tuple[dict, str]:
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
     record = frappe.db.get_value(SCHEDULE_REVISION, {"name": _uuid(revision_id), "project": project.name},
@@ -406,7 +447,8 @@ def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_tas
         if lock and not frozen_export:
             project = store.read_project(project_id, for_update=True)
         native = _check_scope(store, project, schedule["taskIds"], lock=lock, require_task_export=require_task_export,
-                              frozen_export=frozen_export)
+                              frozen_export=frozen_export, assignment_bindings=schedule.get("assignmentBindings"),
+                              allow_untracked_assignments=allow_untracked_assignments)
         if not frozen_export and _digest(native) != record.native_fingerprint:
             raise ExchangeError("schedule_projection_changed", 409)
     try:
