@@ -252,3 +252,6 @@ Project recalculation changed the saved progress.,При пересчёте в P
 Microsoft Project could not validate the text in this manually scheduled field.,Microsoft Project не смог проверить текст в этом поле задачи с ручным планированием.
 Duration (minutes),Длительность (минуты)
 Actual dates,Фактические даты
+"On {0}, assigned {1} h of {2} h. Excess {3} h.",На {0} назначено {1} ч при фонде {2} ч. Превышение {3} ч.
+Assignment saved with workload excess,Назначение сохранено с превышением фонда
+Assignment saved. Workload could not be refreshed.,Назначение сохранено. Не удалось обновить загрузку.

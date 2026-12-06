@@ -7,7 +7,10 @@ app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
 
-doctype_js = {"Project": ["public/js/project_mpp_import.js", "public/js/project_mpp_export.js"]}
+doctype_js = {
+    "Project": ["public/js/project_mpp_import.js", "public/js/project_mpp_export.js"],
+    "Project Workload Assignment": "public/js/assignment_capacity.js",
+}
 
 doc_events = {
     "File": {
