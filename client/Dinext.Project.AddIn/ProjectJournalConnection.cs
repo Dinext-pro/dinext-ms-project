@@ -5,12 +5,14 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
+using Microsoft.Win32.SafeHandles;
 using MSP = Microsoft.Office.Interop.MSProject;
 
 namespace Dinext.Project.AddIn
@@ -143,6 +145,7 @@ namespace Dinext.Project.AddIn
     {
         private readonly string stem;
         public string PlanPath { get; }
+        private readonly string bindingPath;
         public string DatabasePath => stem + ".sqlite";
         public string AuthorityPath => stem + ".authority";
         public string LockPath => PlanPath + ".dinext.lock";
@@ -158,13 +161,63 @@ namespace Dinext.Project.AddIn
             if (!IsMppPath(path))
                 throw new InvalidOperationException("Откройте сохранённый MPP.");
             PlanPath = Path.GetFullPath(path);
+            bindingPath = PlanPath;
             using var hash = SHA256.Create();
-            pathBinding = hash.ComputeHash(Encoding.UTF8.GetBytes(PlanPath.ToUpperInvariant()));
-            stem = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Dinext", "Project", "Journal", BitConverter.ToString(pathBinding).Replace("-", ""));
+            pathBinding = hash.ComputeHash(Encoding.UTF8.GetBytes(bindingPath.ToUpperInvariant()));
+            stem = JournalStem(pathBinding);
+
+            // Keep the existing entropy and location for every previously bound path.
+            if (!HasConnection)
+            {
+                bindingPath = ResolvePlanPath(PlanPath);
+                if (!string.Equals(bindingPath, PlanPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    pathBinding = hash.ComputeHash(Encoding.UTF8.GetBytes(bindingPath.ToUpperInvariant()));
+                    stem = JournalStem(pathBinding);
+                }
+            }
         }
 
         public bool HasConnection => File.Exists(ConnectionPath);
+
+        internal void RequireOriginalPath()
+        {
+            if (!string.Equals(bindingPath, PlanPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Для работы с журналом откройте исходный MPP по пути {bindingPath}.");
+        }
+
+        private static string JournalStem(byte[] key) =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Dinext", "Project", "Journal", BitConverter.ToString(key).Replace("-", ""));
+
+        private static string ResolvePlanPath(string path)
+        {
+            try
+            {
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var buffer = new StringBuilder(512);
+                var length = GetFinalPathNameByHandle(file.SafeFileHandle, buffer, (uint)buffer.Capacity, 0);
+                if (length >= buffer.Capacity && length <= 32768)
+                {
+                    buffer = new StringBuilder((int)length);
+                    length = GetFinalPathNameByHandle(file.SafeFileHandle, buffer, (uint)buffer.Capacity, 0);
+                }
+                if (length == 0 || length >= buffer.Capacity)
+                    return path;
+
+                var original = buffer.ToString();
+                if (original.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                    original = @"\\" + original.Substring(8);
+                else if (original.StartsWith(@"\\?\", StringComparison.Ordinal))
+                    original = original.Substring(4);
+                return IsMppPath(original) ? original : path;
+            }
+            catch (IOException) { return path; }
+            catch (UnauthorizedAccessException) { return path; }
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint size, uint flags);
 
         internal string TaskDeletionCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".mpp";
 
@@ -173,6 +226,7 @@ namespace Dinext.Project.AddIn
 
         public ProjectJournalConnection Load()
         {
+            RequireOriginalPath();
             var clear = ProtectedData.Unprotect(File.ReadAllBytes(ConnectionPath), pathBinding, DataProtectionScope.CurrentUser);
             try { return JsonSerializer.Deserialize<ProjectJournalConnection>(clear); }
             finally { Array.Clear(clear, 0, clear.Length); }
@@ -180,6 +234,7 @@ namespace Dinext.Project.AddIn
 
         public void Save(ProjectJournalConnection connection, bool replace)
         {
+            RequireOriginalPath();
             var clear = JsonSerializer.SerializeToUtf8Bytes(connection);
             byte[] encrypted;
             try { encrypted = ProtectedData.Protect(clear, pathBinding, DataProtectionScope.CurrentUser); }

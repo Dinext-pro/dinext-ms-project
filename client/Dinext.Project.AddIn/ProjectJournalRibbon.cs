@@ -156,6 +156,7 @@ namespace Dinext.Project.AddIn
         {
             var current = Application.ActiveProject;
             var files = new ProjectJournalFiles(current?.FullName);
+            files.RequireOriginalPath();
             if (current.ReadOnly || !current.Saved)
                 throw new InvalidOperationException("Сохраните MPP перед привязкой и откройте его для записи.");
             var previous = files.HasConnection ? files.Load() : null;
@@ -221,6 +222,7 @@ namespace Dinext.Project.AddIn
         internal ProjectJournalHost GetHost(ProjectJournalFiles files)
         {
             Start();
+            files.RequireOriginalPath();
             RemoveClosed(null, EventArgs.Empty);
             if (!files.HasConnection)
                 throw new InvalidOperationException("Привяжите этот MPP через вкладку Dinext.");
