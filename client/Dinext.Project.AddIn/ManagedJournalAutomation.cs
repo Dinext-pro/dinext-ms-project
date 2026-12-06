@@ -156,6 +156,42 @@ namespace Dinext.Project.AddIn
             return receipt?.BatchId.ToString("D") ?? "";
         }
 
+        public string AssignSelectedTask(int resourceUid, int minutes, bool confirm, string interruptAfter)
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to test assignment.");
+            var current = RequireHost();
+            var receipt = current.AssignSelectedTask((_, options) => confirm
+                ? (options.Choices.Single(choice => choice.ResourceUid == resourceUid), minutes)
+                : ((Dinext.Project.Protocol.AssignmentChoice, int)?)null, state =>
+            {
+                if (state == interruptAfter)
+                    throw new IOException("Simulated interruption after assignment stage " + state);
+            }, ConfirmSyntheticSource);
+            if (receipt == null)
+                return "";
+            string processed = "";
+            current.CheckAssignmentCapacities((confirmed, capacity) =>
+            {
+                if (confirmed.BatchId == receipt.BatchId)
+                    processed = SerializeAssignment(confirmed, capacity);
+            });
+            return processed;
+        }
+
+        public string CheckRecoveredAssignmentCapacity()
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to check the recovered assignment.");
+            string processed = "";
+            RequireHost().CheckAssignmentCapacities((receipt, capacity) => processed = SerializeAssignment(receipt, capacity));
+            return processed;
+        }
+
+        private static string SerializeAssignment(Dinext.Project.Protocol.BatchReceipt receipt,
+            Dinext.Project.Protocol.AssignmentCapacity capacity) =>
+            new JavaScriptSerializer().Serialize(new { Receipt = receipt, Capacity = capacity });
+
         private bool ConfirmSyntheticSource() =>
             configuration.Working && trace.MatchesPlan(application.ActiveProject?.FullName);
 

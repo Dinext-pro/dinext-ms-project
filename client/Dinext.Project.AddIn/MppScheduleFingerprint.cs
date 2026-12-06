@@ -23,7 +23,7 @@ namespace Dinext.Project.AddIn
                 "pjAssignmentTimescaled" + name + "Work")).ToArray();
 
         internal static void Write(BinaryWriter writer, MSP.Project project, MSP.Task[] tasks,
-            bool compareAfterDeletion, int? removedRow)
+            bool compareAfterDeletion, int? removedRow, MppAssignmentAddition addition = null)
         {
             if (project.Subprojects.Count != 0 || tasks.Any(task => Convert.ToBoolean(task.ExternalTask, CultureInfo.InvariantCulture)))
                 throw new InvalidDataException("Журнал не поддерживает вложенные проекты и внешние задачи в связанном MPP.");
@@ -34,7 +34,7 @@ namespace Dinext.Project.AddIn
                 compareAfterDeletion && fromStart ? null : (object)project.ProjectFinish, fromStart, project.StatusDate);
             writer.Write(tasks.Length);
             foreach (var task in tasks)
-                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS);
+                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS, addition);
 
             var resources = project.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                 .OrderBy(resource => resource.UniqueID).ToArray();
@@ -54,13 +54,15 @@ namespace Dinext.Project.AddIn
             return separator < 0 ? shifted : shifted + wbs.Substring(separator);
         }
 
-        private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs)
+        private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs, MppAssignmentAddition addition)
         {
             WriteValues(writer, task.UniqueID, task.OutlineLevel, wbs, task.Manual, task.Summary,
                 task.Milestone, task.Active, task.Type, task.EffortDriven, task.StartText, task.FinishText, task.DurationText,
                 task.ScheduledStart, task.ScheduledFinish, task.ScheduledDuration,
                 task.Deadline, task.Stop, task.Resume, task.ActualStart, task.ActualFinish,
-                task.ActualDuration, task.RemainingDuration, task.RemainingWork, task.OvertimeWork, task.ActualOvertimeWork,
+                task.ActualDuration, task.RemainingDuration,
+                addition == null ? task.RemainingWork : addition.NormalizeWork(task, remaining: true),
+                task.OvertimeWork, task.ActualOvertimeWork,
                 task.PercentComplete, task.PercentWorkComplete, task.Priority, task.LevelingDelay,
                 task.PreleveledStart, task.PreleveledFinish, task.LevelingCanSplit, task.LevelIndividualAssignments);
             WriteBaselines(writer, task, "Start", "Finish", "Duration", "Work", "Cost");
@@ -77,7 +79,9 @@ namespace Dinext.Project.AddIn
             foreach (var link in links)
                 WriteValues(writer, link.To.UniqueID, link.Type, link.Lag, link.LagType);
 
-            var assignments = task.Assignments.Cast<MSP.Assignment>().OrderBy(item => item.UniqueID).ToArray();
+            var assignments = task.Assignments.Cast<MSP.Assignment>()
+                .Where(item => addition == null || !addition.IsAddedAssignment(task, item))
+                .OrderBy(item => item.UniqueID).ToArray();
             writer.Write(assignments.Length);
             foreach (var assignment in assignments)
                 WriteAssignment(writer, assignment);
@@ -162,6 +166,12 @@ namespace Dinext.Project.AddIn
 
         private static object ReadBaselineField(object item, string name) =>
             item.GetType().InvokeMember(name, BindingFlags.GetProperty, null, item, null);
+
+        internal static bool HasAssignmentBaseline(MSP.Assignment assignment) => Baselines.Any(prefix =>
+            ReadBaselineField(assignment, prefix + "Start") is DateTime ||
+            ReadBaselineField(assignment, prefix + "Finish") is DateTime ||
+            Convert.ToDecimal(ReadBaselineField(assignment, prefix + "Work"), CultureInfo.InvariantCulture) != 0 ||
+            Convert.ToDecimal(ReadBaselineField(assignment, prefix + "Cost"), CultureInfo.InvariantCulture) != 0);
 
         private static void WriteValues(BinaryWriter writer, params object[] values)
         {

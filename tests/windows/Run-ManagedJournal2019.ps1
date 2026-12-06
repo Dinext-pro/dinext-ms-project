@@ -25,7 +25,10 @@ param(
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
-    [string] $TaskCreation
+    [string] $TaskCreation,
+    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced')]
+    [string] $TaskAssignment,
+    [switch] $ResumeTaskAssignment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,7 +78,7 @@ $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
 $resumeTitleHistory = $TitleRange -eq 'RevokedRedo'
 $resumeTypeActivation = $TaskTypeEdit -eq 'Activate'
-$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation
+$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation -or $ResumeTaskAssignment
 if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAdmission -or $ExternalFileDrift -or
         $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or
         $TaskTypeContext -or $TaskTypeEdit)) {
@@ -84,6 +87,12 @@ if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAd
 if ($TaskDeletion -and !$OwnedSchedule) { throw 'TaskDeletion requires the synthetic F02 MPP as OwnedSchedule.' }
 if ($TaskCreation -and (!$OwnedSchedule -or $TaskDeletion)) {
     throw 'TaskCreation requires its own synthetic F02 MPP as OwnedSchedule.'
+}
+if ($ResumeTaskAssignment -and (!$TaskAssignment -or $OwnedSchedule)) {
+    throw 'ResumeTaskAssignment requires the existing TaskAssignment test directory.'
+}
+if ($TaskAssignment -and ((!$OwnedSchedule -and !$ResumeTaskAssignment) -or $TaskDeletion -or $TaskCreation)) {
+    throw 'TaskAssignment requires a separate synthetic MPP as OwnedSchedule.'
 }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $registration = 'HKCU:\Software\Microsoft\Office\MS Project\Addins\Dinext.Project.AddIn'
@@ -117,12 +126,16 @@ $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' }
     'title-history-resume-environment.json'
 } elseif ($ViewAdmission) {
     'view-admission-environment.json'
+} elseif ($ResumeTaskAssignment) {
+    'assignment-resume-environment.json'
 } else { 'native-environment.json' })
 if ($resume) {
     $requiredReport = if ($resumeLegacy -or $ResumeExternalFileDrift -or $resumeTypeActivation) { 'working-online.report.json' } elseif ($resumeTitleRange) {
         'working-title-range.report.json'
     } elseif ($resumeTitleHistory) {
         'working-title-history.report.json'
+    } elseif ($ResumeTaskAssignment) {
+        "working-assignment-start-$TaskAssignment.report.json"
     } else { 'working-offline.report.json' }
     if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out $requiredReport))) {
         throw 'Resume only the existing synthetic working probe for this phase.'
@@ -138,6 +151,7 @@ if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe cre
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
 $deletionSource = Join-Path $PSScriptRoot 'ManagedJournalTaskDeletionSmoke.cs'
 $creationSource = Join-Path $PSScriptRoot 'ManagedJournalTaskCreationSmoke.cs'
+$assignmentSource = Join-Path $PSScriptRoot 'ManagedJournalAssignmentSmoke.cs'
 $baselineSearchArguments = @()
 if ($BaselineRibbon) {
     $wpf = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'WPF'
@@ -146,7 +160,7 @@ if ($BaselineRibbon) {
         ForEach-Object { "/reference:$(Join-Path $wpf $_)" }
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -368,6 +382,16 @@ try {
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
         $managedExit = Invoke-NativeProbe "working-creation-resume-$TaskCreation" $draft
         if ($managedExit -ne 0) { throw 'Task creation failed after restarting Project.' }
+    } elseif ($ResumeTaskAssignment) {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
+        if ($managedExit -ne 0) { throw 'Assignment recovery failed after restarting Project.' }
+    } elseif ($TaskAssignment) {
+        $managedExit = Invoke-NativeProbe "working-assignment-start-$TaskAssignment" $draft
+        if ($managedExit -ne 0) { throw 'The assignment phase failed.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
+        if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
     } elseif ($OwnedSchedule) {
         $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }
@@ -422,6 +446,7 @@ try {
         OwnedSchedule = [bool]$OwnedSchedule
         TaskDeletion = $TaskDeletion
         TaskCreation = $TaskCreation
+        TaskAssignment = $TaskAssignment
         ViewAdmission = [bool]$ViewAdmission
         ExternalFileDrift = [bool]$ExternalFileDrift
         TitleRange = $TitleRange

@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using Dinext.Project.Protocol;
 using Office = Microsoft.Office.Core;
 using MSP = Microsoft.Office.Interop.MSProject;
 
@@ -52,6 +55,7 @@ namespace Dinext.Project.AddIn
                     <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
                     <button id=""dinextCreateTask"" label=""Создать задачу"" onAction=""CreateTask""/>
                     <button id=""dinextDeleteTask"" label=""Удалить выбранную задачу"" onAction=""DeleteSelectedTask""/>
+                    <button id=""dinextAssignResource"" label=""Назначить ресурс"" onAction=""AssignResource""/>
                   </group>
                   <group id=""dinextViews"" label=""Представления"">
                     <button id=""dinextGantt"" label=""Диаграмма Ганта"" onAction=""ShowGantt""/>
@@ -214,6 +218,29 @@ namespace Dinext.Project.AddIn
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes);
             if (receipt != null)
                 Application.StatusBar = "Задача удалена из рабочего MPP и Dinext.";
+        });
+
+        public void AssignResource(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var host = GetHost(files);
+            var receipt = host.AssignSelectedTask((title, options) =>
+            {
+                using var window = new ProjectJournalAssignmentWindow(title, options);
+                return window.ShowDialog() == DialogResult.OK ? window.Selection : null;
+            });
+            if (receipt == null)
+                return;
+            Application.StatusBar = "Назначение сохранено в рабочем MPP и Dinext.";
+            try
+            {
+                host.CheckAssignmentCapacities((_, capacity) => ProjectJournalAssignmentWindow.ShowExcess(capacity));
+            }
+            catch (Exception error) when (error is ExchangeException || error is HttpRequestException || error is TaskCanceledException)
+            {
+                MessageBox.Show("Назначение сохранено. Проверка дневного фонда сейчас недоступна.\n" +
+                    ProjectJournalWindow.Explain(error), "Dinext", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         });
 
         public void ShowGantt(Office.IRibbonControl control) =>

@@ -78,6 +78,7 @@ namespace Dinext.Project.AddIn
                 {
                     RecoverTaskDeletion(offline, confirmDirtySource);
                     RecoverTaskCreation(offline, confirmDirtySource);
+                    RecoverAssignment(offline, confirmDirtySource);
                 }
                 AttachDocument();
                 if (session != null)

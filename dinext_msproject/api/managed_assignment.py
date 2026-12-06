@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections import defaultdict
 
 import frappe
 from frappe.model import get_permitted_fields
@@ -19,6 +20,71 @@ _COMMAND_FIELDS = {
 }
 _ASSIGNMENT_FIELDS = {"uniqueId", "taskUniqueId", "resourceUniqueId", "units", "workMinutes", "actualWorkMinutes"}
 _DOCTYPE = frappe_schedule.WORKLOAD_ASSIGNMENT
+
+
+@frappe.whitelist(methods=["GET"])
+def assignment_options(project_id: str, plan_id: str, task_id: str, profile_id: str) -> dict:
+    """Offer bound resources with a real project role covering the unchanged task period."""
+    try:
+        _require_assignment_app()
+        exchange._identifier(task_id, "invalid_task_id")
+        store = _bound_store(project_id, plan_id)
+        _writable_project(store, project_id, {"planId": plan_id}, lock=False)
+        policy = profile_service.resolve(project_id, "managed-plan", profile_id)
+        _require_assignment_profile(policy)
+        revision = store.revision(project_id)
+        schedule_id = frappe_schedule.current_schedule_revision_id(project_id, revision)
+        if schedule_id is None:
+            raise exchange.ExchangeError("stale_schedule_revision", 409)
+        schedule, _ = frappe_schedule._read_revision(
+            project_id, schedule_id, lock=False, allow_untracked_assignments=True,
+        )
+        task_uid = next((int(uid) for uid, name in schedule["taskIds"].items() if name == task_id), None)
+        if task_uid is None:
+            raise exchange.ExchangeError("assignment_task_mismatch", 409)
+        stored, stored_tasks, stored_positions = mpp_import._model(schedule["stored"])
+        recalculated, recalculated_tasks, recalculated_positions = mpp_import._model(schedule["recalculated"])
+        start, finish = _task_period(stored_tasks[task_uid])
+        if (start, finish) != _task_period(recalculated_tasks[task_uid]):
+            raise exchange.ExchangeError("assignment_period_unverified", 422)
+        # Check the same Work rollup as the write operation before showing the editor.
+        _planned_work_updates(stored_tasks, stored_positions, task_uid, 1)
+        _planned_work_updates(recalculated_tasks, recalculated_positions, task_uid, 1)
+        occupied = {row["resourceUniqueId"] for model in (stored, recalculated)
+                    for row in model["assignments"] if row["taskUniqueId"] == task_uid}
+        recalculated_resources = {row["uniqueId"] for row in recalculated["resources"]}
+        resources = [row for row in stored["resources"]
+                     if row["uniqueId"] in recalculated_resources and row["uniqueId"] not in occupied]
+        intent = {"taskId": task_id, "start": start.isoformat(), "finish": finish.isoformat(),
+                  "assignment": {"workMinutes": 1}}
+        return {"taskId": task_id, "taskUid": task_uid, "start": intent["start"], "finish": intent["finish"],
+                "scheduleRevisionId": schedule_id, "baseRevision": revision, "profileHash": policy["profileHash"],
+                "choices": _choices(project_id, schedule["workerBindings"], resources, intent, start.date(), finish.date())}
+    except exchange.ExchangeError as error:
+        return _error(error)
+    except (frappe.PermissionError, frappe.DoesNotExistError):
+        frappe.clear_messages()
+        return _error(exchange.ExchangeError("native_write_forbidden", 403))
+
+
+def _choices(project_id, bindings, resources, intent, start, finish) -> list[dict]:
+    from project_workload_assignment.pwa_dates.validation import _covers, load_team_capacity_rows
+
+    team = defaultdict(lambda: defaultdict(list))
+    for row in load_team_capacity_rows(project_id, start, finish):
+        if not row.get("virtual_worker") and row.get("pt_participant") and row.get("pt_role"):
+            team[row["pt_participant"]][row["pt_role"]].append(row)
+    choices = []
+    for resource in resources:
+        binding = bindings.get(str(resource["uniqueId"]))
+        if not binding or binding["kind"] != "worker":
+            continue
+        user = frappe.db.get_value("Worker", binding["workerId"], "wuser")
+        for role, rows in team.get(user, {}).items():
+            if _covers(rows, start, finish):
+                _draft_assignment({**intent, "roleId": role}, user)
+                choices.append({"resourceUid": resource["uniqueId"], "resourceName": resource["name"], "roleId": role})
+    return sorted(choices, key=lambda choice: (choice["resourceName"], choice["roleId"], choice["resourceUid"]))
 
 
 @frappe.whitelist(methods=["POST"])
@@ -46,8 +112,7 @@ def apply_assignment(project_id: str, command: str) -> exchange.Receipt | dict[s
             if policy_error is not None:
                 raise policy_error
             assert policy is not None
-            if policy["profile"].get("allowAssignments") is not True:
-                raise exchange.ExchangeError("assignment_command_disabled", 403)
+            _require_assignment_profile(policy)
             if store.previously_applied(project_id, [op_id]):
                 raise exchange.ExchangeError("operation_already_applied", 409)
             if revision != intent["baseRevision"]:
@@ -107,6 +172,16 @@ def _matched_assignment_receipt(store, project_id, batch_id, fingerprint) -> exc
     return receipt
 
 
+def _require_assignment_app() -> None:
+    if "project_workload_assignment" not in frappe.get_installed_apps():
+        raise exchange.ExchangeError("assignment_command_unavailable", 409)
+
+
+def _require_assignment_profile(policy: dict) -> None:
+    if policy["profile"].get("allowAssignments") is not True:
+        raise exchange.ExchangeError("assignment_command_disabled", 403)
+
+
 def _read_command(command: str) -> tuple[dict, str]:
     try:
         intent = json.loads(command, object_pairs_hook=_unique_fields)
@@ -125,8 +200,7 @@ def _read_command(command: str) -> tuple[dict, str]:
     exchange._identifier(intent["roleId"], "invalid_assignment_role")
     if intent["siteId"] != frappe.local.site or intent["userId"] != frappe.session.user:
         raise exchange.ExchangeError("forbidden", 403)
-    if "project_workload_assignment" not in frappe.get_installed_apps():
-        raise exchange.ExchangeError("assignment_command_unavailable", 409)
+    _require_assignment_app()
     native = intent["assignment"]
     if (not isinstance(native, dict) or set(native) != _ASSIGNMENT_FIELDS
             or not all(mpp_import._positive_id(native[key]) for key in ("uniqueId", "taskUniqueId", "resourceUniqueId", "workMinutes"))
@@ -160,11 +234,10 @@ def _append_to_plan(schedule: dict, intent: dict) -> None:
     start, finish = (mpp_import._date(intent[key]) for key in ("start", "finish"))
     for phase in ("stored", "recalculated"):
         model, tasks, positions = mpp_import._model(schedule[phase])
-        task = tasks[target_uid]
-        if task["summary"] or task["milestone"] or not any(row["uniqueId"] == resource_uid for row in model["resources"]):
+        if not any(row["uniqueId"] == resource_uid for row in model["resources"]):
             raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
-        task_start, task_finish = (mpp_import._date(task["schedule"][key]) for key in ("start", "finish"))
-        if task_start is None or task_finish is None or not task_start <= start <= finish <= task_finish:
+        task_start, task_finish = _task_period(tasks[target_uid])
+        if not task_start <= start <= finish <= task_finish:
             raise exchange.ExchangeError("assignment_period_outside_task", 422)
         if (start, finish) != (task_start, task_finish):
             # The current MPP writer reconstructs assignment dates from its task.
@@ -174,13 +247,23 @@ def _append_to_plan(schedule: dict, intent: dict) -> None:
                        (row["taskUniqueId"], row["resourceUniqueId"]) == (target_uid, resource_uid)
                        for row in model["assignments"])):
             raise exchange.ExchangeError("assignment_already_present", 409)
-        _add_planned_work(tasks, positions, target_uid, native["workMinutes"])
+        for progress, work in _planned_work_updates(tasks, positions, target_uid, native["workMinutes"]):
+            progress["workMinutes"] = work
         model["assignments"].append(native)
         model["assignments"].sort(key=lambda row: row["uniqueId"])
 
 
-def _add_planned_work(tasks: dict, positions: dict, uid: int, minutes: int) -> None:
+def _task_period(task: dict):
+    start, finish = (mpp_import._date(task["schedule"][key]) for key in ("start", "finish"))
+    if (task["summary"] or task["milestone"] or start is None or finish is None or start >= finish
+            or not (task["schedule"]["durationMinutes"] or 0) > 0):
+        raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
+    return start, finish
+
+
+def _planned_work_updates(tasks: dict, positions: dict, uid: int, minutes: int) -> list:
     visited = set()
+    updates = []
     while uid is not None:
         if uid in visited or uid not in tasks:
             raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
@@ -190,8 +273,9 @@ def _add_planned_work(tasks: dict, positions: dict, uid: int, minutes: int) -> N
         if (work is None or work < 0 or work + minutes > 2**31 - 1
                 or progress["actualWorkMinutes"] not in (None, 0) or progress["percentWorkComplete"] not in (None, 0)):
             raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
-        progress["workMinutes"] = work + minutes
+        updates.append((progress, work + minutes))
         uid = positions[uid]["parentUniqueId"]
+    return updates
 
 
 def _draft_assignment(intent: dict, user: str):

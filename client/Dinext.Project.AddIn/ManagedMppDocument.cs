@@ -131,7 +131,7 @@ namespace Dinext.Project.AddIn
 
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
             ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false,
-            bool compareAfterDeletion = false, MSP.Task removedTask = null)
+            bool compareAfterDeletion = false, MSP.Task removedTask = null, MppAssignmentAddition addition = null)
         {
             RequireOwnResourcePool(project);
             if (!protectSchedule && project.Resources.Count != 0)
@@ -161,7 +161,7 @@ namespace Dinext.Project.AddIn
                 WriteValue(writer, task.Start);
                 WriteValue(writer, task.Finish);
                 WriteValue(writer, task.Duration);
-                WriteValue(writer, task.Work);
+                WriteValue(writer, addition == null ? task.Work : addition.NormalizeWork(task, remaining: false));
                 WriteValue(writer, task.ActualWork);
                 WriteValue(writer, task.BaselineStart);
                 WriteValue(writer, task.BaselineFinish);
@@ -175,7 +175,7 @@ namespace Dinext.Project.AddIn
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
             if (protectSchedule)
-                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow);
+                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow, addition);
             writer.Flush();
             stream.FlushFinalBlock();
             return new ManagedTitleDocumentState(BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant(), titles, typeIds);

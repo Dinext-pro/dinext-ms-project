@@ -101,6 +101,8 @@ public sealed class ScopedJournalTests : IDisposable
     [InlineData(4)]
     [InlineData(5)]
     [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
     public void UpgradingLegacyJournalPreservesSnapshotEditsAndFrozenReceipt(int version)
     {
         var journal = Journal;
@@ -117,10 +119,18 @@ public sealed class ScopedJournalTests : IDisposable
             connection.Open();
             using var command = connection.CreateCommand();
             command.CommandText = $"""
-                DROP TABLE task_creations;
                 PRAGMA user_version = {version};
                 """;
             command.ExecuteNonQuery();
+            command.CommandText = version == 8
+                ? "ALTER TABLE assignment_changes DROP COLUMN capacity_checked"
+                : "DROP TABLE assignment_changes";
+            command.ExecuteNonQuery();
+            if (version < 7)
+            {
+                command.CommandText = "DROP TABLE task_creations";
+                command.ExecuteNonQuery();
+            }
             if (version < 6)
             {
                 command.CommandText = "DROP TABLE task_deletions";
@@ -166,7 +176,7 @@ public sealed class ScopedJournalTests : IDisposable
         reopened.Open();
         using var takeVersion = reopened.CreateCommand();
         takeVersion.CommandText = "PRAGMA user_version";
-        Assert.Equal(7L, takeVersion.ExecuteScalar());
+        Assert.Equal(9L, takeVersion.ExecuteScalar());
     }
 
     [Fact]

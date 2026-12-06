@@ -1,0 +1,120 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Web.Script.Serialization;
+using MSP = Microsoft.Office.Interop.MSProject;
+
+internal static partial class ManagedJournalSmoke
+{
+    private static void RunTaskAssignment(MSP.Application app, string path, object service, string mode,
+        Dictionary<string, object> config, List<string> proof)
+    {
+        const int minutes = 120;
+        var phases = mode.Split('-');
+        var restarting = phases[2] == "resume";
+        var stage = phases[3];
+        var taskUid = (int)config["AssignmentTaskUid"];
+        var resourceUid = (int)config["AssignmentResourceUid"];
+        var directory = Path.GetDirectoryName(path);
+        var shapePath = Path.Combine(directory, "assignment-original-schedule.json");
+        var proofPath = Path.Combine(directory, "assignment-receipt.json");
+        var serializer = new JavaScriptSerializer();
+        MSP.Task Task() => Ready(() => app.ActiveProject.Tasks.get_UniqueID(taskUid));
+        int Count() => Task().Assignments.Count;
+        string Shape() => serializer.Serialize(app.ActiveProject.Tasks.Cast<MSP.Task>().Where(row => row != null)
+            .Select(row => new
+            {
+                row.UniqueID, row.Name, row.Manual, row.OutlineLevel, row.Start, row.Finish, row.Duration,
+                row.Predecessors, row.ActualWork, row.BaselineStart, row.BaselineFinish,
+            }).ToArray());
+        void Select() => Check(app.SelectRow(Task().ID, false), "selected the task in Project", proof);
+
+        void Assign()
+        {
+            Select();
+            CheckCapacity((string)Call(service, "AssignSelectedTask", resourceUid, minutes, true, ""));
+        }
+
+        void CheckCapacity(string result)
+        {
+            var response = serializer.Deserialize<Dictionary<string, object>>(result);
+            var receipt = (Dictionary<string, object>)response["Receipt"];
+            var assignment = (Dictionary<string, object>)receipt["Assignment"];
+            Check(Guid.TryParse((string)receipt["BatchId"], out _) && Convert.ToInt32(receipt["Applied"]) == 1 &&
+                Convert.ToInt32(assignment["TaskUid"]) == taskUid && Convert.ToInt32(assignment["ResourceUid"]) == resourceUid &&
+                Convert.ToInt32(assignment["WorkMinutes"]) == minutes, "Dinext returned the exact assignment receipt", proof);
+            var capacity = (Dictionary<string, object>)response["Capacity"];
+            var days = ((System.Collections.IEnumerable)capacity["Days"]).Cast<object>();
+            if (config.TryGetValue("ExpectedAssignedHours", out var assignedHours))
+            {
+                var day = (Dictionary<string, object>)days.Single();
+                Check(Convert.ToDecimal(day["CapacityHours"]) == 8 && Convert.ToDecimal(day["AssignedHours"]) ==
+                    Convert.ToDecimal(assignedHours) && Convert.ToDecimal(day["ExcessHours"]) == Convert.ToDecimal(assignedHours) - 8,
+                    "Project read the overload after saving the assignment", proof);
+            }
+            else
+                Check(!days.Any(), "Project confirmed the assignment at capacity without a warning", proof);
+            File.WriteAllText(proofPath, result);
+        }
+
+        if (!restarting)
+        {
+            Check(app.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: MSP.PjViewType.pjViewGantt),
+                "selected the built-in single-pane Gantt", proof);
+            var fixture = app.ActiveProject;
+            fixture.GetType().InvokeMember("RemoveFileProperties", BindingFlags.SetProperty, null, fixture,
+                new object[] { false });
+            Check(app.FileSave() && (string)Call(service, "Open") == "Unchanged" && Count() == 0,
+                "bound the original synthetic schedule to localhost", proof);
+            File.WriteAllText(shapePath, Shape());
+            Select();
+            Check((string)Call(service, "AssignSelectedTask", resourceUid, minutes, false, "") == "" && Count() == 0 &&
+                Shape() == File.ReadAllText(shapePath), "canceling the choice leaves the MPP unchanged", proof);
+
+            if (stage == "Normal")
+                Assign();
+            else
+            {
+                Reject("Simulated interruption after assignment stage " + stage,
+                    () => Call(service, "AssignSelectedTask", resourceUid, minutes, true, stage));
+                Check(Count() == (stage == "FileReplaced" ? 1 : 0) && Shape() == File.ReadAllText(shapePath),
+                    "the interrupted phase left the expected saved MPP", proof);
+                return;
+            }
+        }
+        else
+        {
+            if (stage == "CandidateSaved")
+            {
+                Reject("Назначение ждёт подтверждения", () => Call(service, "OpenOffline"));
+                Check(Count() == 0, "the unconfirmed candidate did not change the MPP offline", proof);
+            }
+            var recoverOffline = stage == "ReceiptStored" || stage == "FileReplaced";
+            if (recoverOffline)
+                Check((string)Call(service, "OpenOffline") == "OfflineSnapshotUnavailable" && Count() == 1,
+                    "Project installed the matching candidate using its stored receipt offline", proof);
+            Check((string)Call(service, recoverOffline ? "RefreshOnline" : "Open") == "Unchanged",
+                "reopened the working MPP in a new Project process", proof);
+            if (stage == "Prepared")
+            {
+                Check(Count() == 0, "the incomplete candidate was discarded", proof);
+                Assign();
+            }
+            if (!File.Exists(proofPath))
+                CheckCapacity((string)Call(service, "CheckRecoveredAssignmentCapacity"));
+            Check((string)Call(service, "CheckRecoveredAssignmentCapacity") == "",
+                "the completed capacity check does not repeat on reopening", proof);
+        }
+
+        var native = Task().Assignments.Cast<MSP.Assignment>().Single();
+        Check(native.Task.UniqueID == taskUid && native.Resource.UniqueID == resourceUid && native.UniqueID > 0 &&
+            Convert.ToInt32(native.Work, CultureInfo.InvariantCulture) == minutes &&
+            Convert.ToInt32(native.ActualWork, CultureInfo.InvariantCulture) == 0 &&
+            Equals(native.Start, Task().Start) && Equals(native.Finish, Task().Finish) && Shape() == File.ReadAllText(shapePath),
+            "Project preserved task dates, actuals and links and saved exactly one 120-minute assignment", proof);
+        Check(!Directory.EnumerateFiles(directory, ".dinext-assign-*").Any(), "retired the temporary MPP backup", proof);
+    }
+}

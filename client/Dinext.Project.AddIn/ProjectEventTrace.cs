@@ -214,7 +214,7 @@ namespace Dinext.Project.AddIn
             MSP.EventInfo info)
         {
             if (Read(() => assignment?.UniqueID) is int uniqueId)
-                Before(AssignmentPlan(assignment, uniqueId), "Assignment.Change", info, (int)field, uniqueId);
+                Before(AssignmentPlan(assignment, uniqueId), "Assignment.Change", info, (int)field, uniqueId, field);
         }
 
         private void BeforeAssignmentNew(MSP.Project project, MSP.EventInfo info) =>

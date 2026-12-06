@@ -325,6 +325,11 @@ internal static partial class ManagedJournalSmoke
             RunTaskCreation(app, path, service, mode, config, proof);
             return;
         }
+        if (mode.StartsWith("working-assignment-", StringComparison.Ordinal))
+        {
+            RunTaskAssignment(app, path, service, mode, config, proof);
+            return;
+        }
         if (mode == "working-owned-schedule-online" || mode == "working-owned-schedule-offline")
         {
             CheckOwnedSchedule(app, path, service, config, proof, offline: mode == "working-owned-schedule-offline");

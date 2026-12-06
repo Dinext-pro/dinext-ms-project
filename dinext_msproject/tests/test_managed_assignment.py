@@ -37,6 +37,15 @@ class TestManagedAssignment(FrappeTestCase):
         try:
             snapshot = managed.plan_snapshot(project, plan_id, profile_id)
             profile = snapshot["effectiveProfile"]
+            options = managed_assignment.assignment_options(project, plan_id, tasks[1], profile_id)
+            self.assertEqual(options, {
+                "taskId": tasks[1], "taskUid": 2, "start": f"{day}T09:00:00", "finish": f"{day}T17:00:00",
+                "scheduleRevisionId": schedule_id, "baseRevision": snapshot["snapshot"]["revision"],
+                "profileHash": profile["profileHash"],
+                "choices": [{"resourceUid": 1, "resourceName": "Synthetic assigned worker", "roleId": role}],
+            })
+            self.assertEqual(managed_assignment.assignment_options(project, plan_id, tasks[1], disabled_id),
+                             {"code": "assignment_command_disabled"})
             intent = {
                 "schemaVersion": 1, "batchId": str(uuid4()), "opId": str(uuid4()),
                 "siteId": snapshot["siteId"], "userId": manager, "planId": plan_id,
@@ -60,6 +69,9 @@ class TestManagedAssignment(FrappeTestCase):
             self.assertEqual(applied["requestSha256"], sha256(command.encode()).hexdigest())
             created = applied["assignment"]
             self.assertEqual((created["assignmentUid"], created["taskUid"], created["resourceUid"]), (2097154, 2, 1))
+            updated = managed_assignment.assignment_options(project, plan_id, tasks[1], profile_id)
+            self.assertEqual(updated["scheduleRevisionId"], applied["scheduleRevisionId"])
+            self.assertEqual(updated["choices"], [])
             self.assertEqual(managed_assignment.apply_assignment(project, command), applied)
             self.assertEqual(managed.receipt(project, plan_id, intent["batchId"]), applied)
             self.assertEqual(managed_assignment.apply_assignment(project, json.dumps({**intent, "start": f"{day}T10:00:00"})),

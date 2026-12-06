@@ -12,6 +12,13 @@ namespace Dinext.Project.AddIn
     {
         internal MSP.Task SelectedTaskForDeletion()
         {
+            var mapped = SelectedMappedTask();
+            RequireDeletable(mapped);
+            return mapped;
+        }
+
+        internal MSP.Task SelectedMappedTask()
+        {
             RequireActive();
             var selection = application.ActiveSelection?.Tasks;
             if (selection == null || selection.Count != 1)
@@ -20,9 +27,7 @@ namespace Dinext.Project.AddIn
             if (selected == null || !taskIds.ContainsKey(selected.UniqueID) ||
                 !string.Equals((selected.Parent as MSP.Project)?.FullName, planPath, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Выберите связанную с Dinext задачу.");
-            var mapped = ReadMappedTask(selected.UniqueID);
-            RequireDeletable(mapped);
-            return mapped;
+            return ReadMappedTask(selected.UniqueID);
         }
 
         internal void VerifyStructuralSource(PlanCheckpoint expected)
@@ -32,7 +37,8 @@ namespace Dinext.Project.AddIn
                 throw new InvalidOperationException("Сохраните или откройте заново рабочий MPP перед изменением состава задач.");
         }
 
-        internal static string CaptureStructuralMetadata(MSP.Project plan, int? excludedUid = null)
+        internal static string CaptureStructuralMetadata(MSP.Project plan, int? excludedUid = null,
+            IReadOnlyDictionary<string, (string Before, string After)> linkedProjections = null)
         {
             using var buffer = new MemoryStream();
             using var writer = new BinaryWriter(buffer);
@@ -52,7 +58,16 @@ namespace Dinext.Project.AddIn
                     continue;
                 writer.Write(name);
                 WriteValue(writer, Get(property, "Type"));
-                WriteValue(writer, Get(property, "Value"));
+                var value = Get(property, "Value");
+                if (linkedProjections != null)
+                {
+                    var source = Flag(Get(property, "LinkToContent")) ? (string)Get(property, "LinkSource") : null;
+                    WriteValue(writer, source);
+                    if (source != null && linkedProjections.TryGetValue(source, out var projection) &&
+                        Equals(value, projection.Before))
+                        value = projection.After;
+                }
+                WriteValue(writer, value);
             }
 
             foreach (var task in plan.Tasks.Cast<MSP.Task>().Where(item => item != null && item.UniqueID != excludedUid))

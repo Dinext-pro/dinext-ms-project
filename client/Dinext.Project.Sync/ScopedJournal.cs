@@ -65,7 +65,17 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, TaskCreationMigration);
             storedVersion = 7;
         }
-        if (storedVersion != 7)
+        if (storedVersion == 7)
+        {
+            Execute(connection, transaction, AssignmentMigration);
+            storedVersion = 8;
+        }
+        if (storedVersion == 8)
+        {
+            Execute(connection, transaction, AssignmentCapacityMigration);
+            storedVersion = 9;
+        }
+        if (storedVersion != 9)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }

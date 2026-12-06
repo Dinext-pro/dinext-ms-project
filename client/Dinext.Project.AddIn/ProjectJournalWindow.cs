@@ -107,6 +107,7 @@ namespace Dinext.Project.AddIn
                 {
                     status.Text = host.Offline ? "Работа без сети." : "Журнал открыт.";
                     LoadTasks();
+                    CheckAssignmentCapacities();
                 }
             });
         }
@@ -124,7 +125,19 @@ namespace Dinext.Project.AddIn
                     _ => "Нет действующего сохранённого снимка. Получите снимок Dinext для правок.",
                 };
             if (ready)
+            {
                 LoadTasks();
+                CheckAssignmentCapacities();
+            }
+        }
+
+        private void CheckAssignmentCapacities()
+        {
+            try { host.CheckAssignmentCapacities((_, capacity) => ProjectJournalAssignmentWindow.ShowExcess(capacity, this)); }
+            catch (Exception error) when (error is ExchangeException || error is HttpRequestException || error is TaskCanceledException)
+            {
+                status.Text = "Проверка дневного фонда для сохранённого назначения пока недоступна. " + Explain(error);
+            }
         }
 
         private void LoadTasks(int? selected = null)
@@ -243,6 +256,10 @@ namespace Dinext.Project.AddIn
                     "Завершите обмен сохранёнными правками перед удалением задачи.",
                 JournalException journal when journal.Code == "task_creation_edits_pending" =>
                     "Завершите обмен сохранёнными правками перед созданием задачи.",
+                JournalException journal when journal.Code == "assignment_edits_pending" =>
+                    "Завершите обмен сохранёнными правками перед назначением ресурса.",
+                JournalException journal when journal.Code == "assignment_pending" =>
+                    "Откройте журнал, чтобы завершить сохранение назначения.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
@@ -251,6 +268,11 @@ namespace Dinext.Project.AddIn
                     "Опубликованный профиль Dinext запрещает удаление задач.",
                 ExchangeException exchange when exchange.Code == "task_creation_disabled" =>
                     "Опубликованный профиль Dinext запрещает создание задач.",
+                ExchangeException exchange when exchange.Code == "assignment_command_disabled" =>
+                    "Опубликованный профиль Dinext запрещает назначение ресурсов.",
+                ExchangeException exchange when exchange.Code == "assignment_options_changed" ||
+                    exchange.Code == "stale_schedule_revision" =>
+                    "Минутная редакция или профиль изменились. Обновите снимок Dinext и повторите выбор ресурса.",
                 ExchangeException exchange when exchange.Code == "task_creation_forbidden" =>
                     "Для создания задачи нужны права в Dinext.",
                 ExchangeException exchange when exchange.Code == "task_deletion_protected" || exchange.Code == "task_not_deletable" =>

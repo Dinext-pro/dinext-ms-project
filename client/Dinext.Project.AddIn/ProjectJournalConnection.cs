@@ -105,14 +105,14 @@ namespace Dinext.Project.AddIn
         private readonly HttpClient http;
         public ExchangeClient Client { get; }
 
-        public ProjectJournalServer(string site, string token)
+        public ProjectJournalServer(string site, string token, TimeSpan? timeout = null)
         {
             var origin = new Uri(site, UriKind.Absolute);
             var local = origin == new Uri("http://localhost:8000/");
             if (string.IsNullOrWhiteSpace(token))
                 throw new FormatException("Введите API-ключ и секрет Dinext.");
             http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !origin.IsLoopback })
-                { Timeout = TimeSpan.FromSeconds(12) };
+                { Timeout = timeout ?? TimeSpan.FromSeconds(12) };
             if (local)
                 http.DefaultRequestHeaders.Host = "localhost:8000";
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("token", token);
@@ -223,6 +223,8 @@ namespace Dinext.Project.AddIn
 
         internal string TaskCreationCandidatePath(Guid batchId, bool mapped = false) =>
             stem + "." + batchId.ToString("N") + (mapped ? ".mapped.mpp" : ".new.mpp");
+
+        internal string AssignmentCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".assignment.mpp";
 
         public ProjectJournalConnection Load()
         {

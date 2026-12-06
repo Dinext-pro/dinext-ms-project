@@ -26,6 +26,25 @@ public sealed class AssignmentCapacity
     public IReadOnlyList<AssignmentCapacityDay> Days { get; set; } = null!;
 }
 
+public sealed class AssignmentOptions
+{
+    public string TaskId { get; set; } = "";
+    public int TaskUid { get; set; }
+    public string Start { get; set; } = "";
+    public string Finish { get; set; } = "";
+    public Guid ScheduleRevisionId { get; set; }
+    public string BaseRevision { get; set; } = "";
+    public string ProfileHash { get; set; } = "";
+    public IReadOnlyList<AssignmentChoice> Choices { get; set; } = null!;
+}
+
+public sealed class AssignmentChoice
+{
+    public int ResourceUid { get; set; }
+    public string ResourceName { get; set; } = "";
+    public string RoleId { get; set; } = "";
+}
+
 public sealed class AssignmentCapacityDay
 {
     public string Date { get; set; } = "";
@@ -36,6 +55,32 @@ public sealed class AssignmentCapacityDay
 
 public sealed partial class ExchangeClient
 {
+    public async Task<AssignmentOptions> GetManagedAssignmentOptionsAsync(ManagedPlanSnapshot plan, string taskId,
+        CancellationToken token = default)
+    {
+        if (plan?.Snapshot is null)
+            throw new ArgumentException("A managed plan is required.", nameof(plan));
+        ValidateManagedSnapshot(plan, plan.Snapshot.ProjectId, plan.PlanId);
+        if (!plan.CanWriteProject || !plan.EffectiveProfile.Profile.AllowAssignments)
+            throw new ExchangeException(403, "assignment_command_disabled");
+        if (!plan.Snapshot.Tasks.Any(task => task.TaskId == taskId))
+            throw new ExchangeException(403, "assignment_task_mismatch");
+        var query = "managed_assignment.assignment_options?project_id=" + Encode(plan.Snapshot.ProjectId) +
+            "&plan_id=" + plan.PlanId.ToString("D") + "&task_id=" + Encode(taskId) +
+            "&profile_id=" + Encode(plan.EffectiveProfile.ProfileId);
+        var result = await SendAsync<AssignmentOptions>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
+        if (result.BaseRevision != plan.Snapshot.Revision || result.ProfileHash != plan.EffectiveProfile.ProfileHash)
+            throw new ExchangeException(409, "assignment_options_changed");
+        if (result.TaskId != taskId || result.TaskUid <= 0 || result.ScheduleRevisionId == Guid.Empty ||
+            !ReadAssignmentTime(result.Start, out var start) || !ReadAssignmentTime(result.Finish, out var finish) ||
+            start >= finish || result.Choices is null || result.Choices.Any(choice => choice is null ||
+                choice.ResourceUid <= 0 || !CatalogSnapshot.ValidValue(choice.ResourceName) ||
+                !CatalogSnapshot.ValidValue(choice.RoleId)) ||
+            result.Choices.GroupBy(choice => (choice.ResourceUid, choice.RoleId)).Any(group => group.Count() != 1))
+            throw new ExchangeException(502, "invalid_assignment_options");
+        return result;
+    }
+
     public static string PrepareManagedAssignment(ManagedPlanSnapshot plan, Guid scheduleRevisionId, Guid batchId,
         Guid operationId, string taskId, string roleId, DateTime start, DateTime finish, NativeAssignment assignment)
     {
@@ -94,7 +139,7 @@ public sealed partial class ExchangeClient
         return result;
     }
 
-    private static AssignmentIntent ReadAssignmentIntent(string projectId, Guid planId, Guid batchId, string frozenCommand)
+    internal static AssignmentIntent ReadAssignmentIntent(string projectId, Guid planId, Guid batchId, string frozenCommand)
     {
         if (!CatalogSnapshot.ValidValue(projectId))
             throw new ArgumentException("A project ID is required.", nameof(projectId));
@@ -122,7 +167,7 @@ public sealed partial class ExchangeClient
     private static bool ReadAssignmentTime(string value, out DateTime date) =>
         DateTime.TryParseExact(value, "s", CultureInfo.InvariantCulture, DateTimeStyles.None, out date) && date.Second == 0;
 
-    private static BatchReceipt ConfirmAssignmentReceipt(BatchReceipt receipt, AssignmentIntent intent, string command)
+    internal static BatchReceipt ConfirmAssignmentReceipt(BatchReceipt receipt, AssignmentIntent intent, string command)
     {
         CheckManagedReceipt(receipt, intent.BatchId, command);
         var native = intent.Assignment;
@@ -139,7 +184,7 @@ public sealed partial class ExchangeClient
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    private sealed class AssignmentIntent
+    internal sealed class AssignmentIntent
     {
         public int SchemaVersion { get; set; }
         public Guid PlanId { get; set; }
