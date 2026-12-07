@@ -262,7 +262,7 @@ def _sign_structure(action: str, project_id: str, intent: dict, details: object,
                     profile: profile_service.EffectiveProfileResponse, valid_until: int) -> str:
     secret = frappe.conf.get("encryption_key")
     if not isinstance(secret, str) or not secret:
-        code = "deletion_signing_unavailable" if action == "delete" else "creation_signing_unavailable"
+        code = {"delete": "deletion", "create": "creation", "move": "move"}[action] + "_signing_unavailable"
         raise exchange.ExchangeError(code, 409)
     versions = {alias: catalog["version"] for alias, catalog in profile["catalogs"].items()}
     proof = exchange._digest([

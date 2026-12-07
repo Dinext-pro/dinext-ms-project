@@ -33,6 +33,7 @@ class _ManagedSnapshotOptions(TypedDict, total=False):
     taskTypes: TaskTypeSnapshot
     assignmentOptions: list[dict]
     durationOptions: dict
+    taskMoveScheduleRevisionId: str
 
 
 class ManagedPlanSnapshot(_ManagedSnapshotOptions):
@@ -121,6 +122,11 @@ def plan_snapshot(
 
             if duration := duration_snapshot_options(store, project.name, snapshot["revision"]):
                 result["durationOptions"] = duration
+        if can_write and profile["profile"].get("allowTaskMove") is True:
+            from dinext_msproject.api.managed_move import task_move_schedule_revision
+
+            if revision := task_move_schedule_revision(project.name, snapshot["revision"]):
+                result["taskMoveScheduleRevisionId"] = revision
         return result
     except exchange.ExchangeError as error:
         return _error(error)

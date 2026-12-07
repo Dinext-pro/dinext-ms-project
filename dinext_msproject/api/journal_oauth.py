@@ -38,6 +38,8 @@ _JOURNAL_METHODS = frozenset({
     "managed_structure.preview_task_deletion",
     "managed_structure.apply_task_deletion",
     "managed_duration.apply_duration",
+    "managed_move.preview_task_move",
+    "managed_move.apply_task_move",
     "managed_duration_conflict.preview",
     "managed_duration_conflict.prepare",
     "managed_duration_conflict.status",

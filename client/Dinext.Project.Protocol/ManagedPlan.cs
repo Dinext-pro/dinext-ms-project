@@ -35,6 +35,7 @@ public sealed class ManagedPlanSnapshot
     public TaskTypeSnapshot? TaskTypes { get; set; }
     public IReadOnlyList<AssignmentOptions>? AssignmentOptions { get; set; }
     public DurationOptions? DurationOptions { get; set; }
+    public Guid? TaskMoveScheduleRevisionId { get; set; }
 }
 
 public sealed class TaskTypeSnapshot
