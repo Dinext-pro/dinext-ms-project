@@ -435,8 +435,11 @@ internal static partial class ManagedJournalSmoke
                 "working gate followed the COM owner while another MPP was active", proof);
             Check(app.FileCloseEx(Save: Discard) && IsActive(app, path), "ordinary MPP closed independently", proof);
         }
-        Check((string)Call(service, "OpenOffline") == "Unchanged", "cold Project restored the trusted offline snapshot", proof);
-        if (mode == "working-offline")
+        var offlineDraft = mode == "working-offline";
+        Check((string)Call(service, offlineDraft ? "OpenOfflineWithoutTransport" : "OpenOffline") == "Unchanged",
+            offlineDraft ? "cold Project restored the trusted snapshot with HTTP transport blocked"
+                : "cold Project restored the trusted offline snapshot", proof);
+        if (offlineDraft)
         {
             Reject("value_not_allowed", () => Call(service, "Rename", Uid, "Forbidden"));
             Check(Task(app).Name == "Initial", "cached rule rejected before changing Project", proof);
@@ -446,6 +449,9 @@ internal static partial class ManagedJournalSmoke
                 "accepted offline edit saved in native MPP", proof);
             Check(Guid.TryParse((string)Call(service, "Freeze"), out _) && (string)Call(service, "States") == "Queued",
                 "offline edit queued in SQLite", proof);
+            Reject("The acceptance probe has no network access.", () => Call(service, "Deliver"));
+            Check((string)Call(service, "States") == "Queued",
+                "a send with HTTP transport blocked preserved the queued edit", proof);
             if (laterEdit)
             {
                 Call(service, "Rename", Uid, latestTitle);
