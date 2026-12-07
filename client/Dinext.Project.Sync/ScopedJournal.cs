@@ -90,7 +90,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, DurationChangeMigration);
             storedVersion = 12;
         }
-        if (storedVersion != 12)
+        if (storedVersion == 12)
+        {
+            Execute(connection, transaction, DurationConflictMigration);
+            storedVersion = 13;
+        }
+        if (storedVersion != 13)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }

@@ -474,6 +474,62 @@ class TestFrappeMppSchedule(FrappeTestCase):
                 self.assertEqual(report["warnings"], ["additional_baseline_in_source_only"])
                 self.assertEqual(report["scheduleRevisionId"], job["scheduleRevisionId"])
 
+    def test_protected_export_selects_a_saved_revision_after_the_current_schedule_changes(self):
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.tests.test_mpp_export import TestFrappeContractorScheduleExport, signed_output
+
+        for phase in ("onOpen", "recalculated"):
+            summary = self.inputs["extraction"][phase]["model"]["tasks"][0]
+            summary["effortDriven"] = summary["constraint"]["type"] = None
+        initial = self.confirm()
+        created = self._create_managed_leaf()
+        project_id = self.project.name
+        export = TestFrappeContractorScheduleExport()
+        profile_id = export.publish_profile("internal-export")
+        verifier, key, config = export.verifier(purpose="internal")
+        start = mpp_export.start_internal_schedule_export
+
+        with patch.dict(frappe.conf, config):
+            context = export.export_context(project_id)
+            current = context["revision"]
+            self.assertEqual(current["sourceRevision"], created["revision"])
+            historical, = context["savedRevisions"]
+            self.assertEqual(historical["id"], initial["scheduleRevisionId"])
+            self.assertEqual(historical["sourceRevision"], initial["sourceRevision"])
+            self.assertEqual(historical["purposes"], ["internal-export"])
+            request = {"project_id": project_id, "profile_id": profile_id, "request_id": str(uuid4()),
+                       "schedule_revision_id": historical["id"], "source_revision": historical["sourceRevision"]}
+
+            self.assertEqual(start(**request), {"code": "stale_revision"})
+            self.assertEqual(start(**{**request, "source_revision": current["sourceRevision"]},
+                                   use_saved_revision=True), {"code": "stale_revision"})
+            saved_job = start(**request, use_saved_revision=True)
+            self.assertIn("exportId", saved_job, saved_job)
+            current_job = start(project_id, str(uuid4()), current["id"], current["sourceRevision"], profile_id)
+            self.assertIn("exportId", current_job, current_job)
+
+            task_id = initial["taskIds"]["11"]
+            frappe.db.set_value("Task", task_id, "subject", "Edited after both MPP requests")
+            self.assertEqual(start(**request, use_saved_revision=True), saved_job)
+            self.assertEqual(start(**request), {"code": "request_id_reused"})
+
+            try:
+                frappe.set_user(verifier)
+                for job, count in ((saved_job, 3), (current_job, 4)):
+                    worker = mpp_export.load_internal_export_manifest(job["exportId"])
+                    self.assertEqual(worker.get("manifestSha256"), job["manifestSha256"], worker)
+                    manifest = worker["manifest"]
+                    self.assertEqual(len(json.loads(manifest)["snapshot"]["model"]["tasks"]), count)
+                    self.assertNotIn("Edited after both MPP requests", manifest)
+                    self.assertEqual(mpp_export.finish_internal_export(
+                        job["exportId"], **signed_output(manifest, key, internal=True))["state"], "ready")
+            finally:
+                frappe.set_user("Administrator")
+            for job, revision_id in ((saved_job, historical["id"]), (current_job, current["id"])):
+                report = mpp_export.download_internal_export(job["exportId"], "report").json
+                self.assertEqual(report["scheduleRevisionId"], revision_id)
+                self.assertEqual(report["manifestSha256"], job["manifestSha256"])
+
     def test_reference_preserves_minutes_and_does_not_override_a_later_desk_edit(self):
         self.assertFalse(self.api.preview_import(**{**self.inputs, "schedule_projection": False})["canCommit"])
         result = self.confirm()

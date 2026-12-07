@@ -25,6 +25,7 @@ param(
     [string] $OwnedSchedule,
     [switch] $VerifiedExport,
     [switch] $DurationRoundTrip,
+    [ValidateSet('Seed', 'KeepCurrent', 'RecalculateAfterRestart')][string] $DurationConflict,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
@@ -39,6 +40,8 @@ if ($VerifiedExport -and (!$Working -or !$OwnedSchedule)) {
     throw 'VerifiedExport requires Working and the unchanged downloaded MPP as OwnedSchedule.'
 }
 if ($DurationRoundTrip -and !$VerifiedExport) { throw 'DurationRoundTrip requires a verified download.' }
+if ($DurationConflict -eq 'Seed' -and !$VerifiedExport) { throw 'The duration conflict starts with a verified download.' }
+if ($DurationConflict -and $DurationRoundTrip) { throw 'Run each duration acceptance case separately.' }
 if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached diagnostic host.' }
 if ($CompositionBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture)) {
@@ -85,7 +88,8 @@ $resumeLegacy = $LegacyFixture -eq 'Reopen'
 $resumeTitleRange = $TitleRange -eq 'Resume'
 $resumeTitleHistory = $TitleRange -eq 'RevokedRedo'
 $resumeTypeActivation = $TaskTypeEdit -eq 'Activate'
-$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation -or $ResumeTaskAssignment
+$resumeDuration = $DurationConflict -in @('KeepCurrent', 'RecalculateAfterRestart')
+$resume = $ResumeConflict -or $resumeLegacy -or $resumeTitleRange -or $resumeTitleHistory -or $ResumeExternalFileDrift -or $resumeTypeActivation -or $ResumeTaskAssignment -or $resumeDuration
 if ($OwnedSchedule -and (!$Working -or $resume -or $CalendarBoundary -or $ViewAdmission -or $ExternalFileDrift -or
         $TitleRange -or $LegacyFixture -or $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or
         $TaskTypeContext -or $TaskTypeEdit)) {
@@ -128,6 +132,12 @@ if ($VerifiedExport) {
         throw 'Use the original verified download and its recorded file name.'
     }
     $draft = Join-Path $out $verifiedFilename
+} elseif ($resumeDuration) {
+    $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+    if (!$fixture.BindVerifiedExport -or [IO.Path]::GetFileName($fixture.VerifiedExportFileName) -ne $fixture.VerifiedExportFileName) {
+        throw 'Resume only a synthetic duration conflict started from a verified MPP.'
+    }
+    $draft = Join-Path $out $fixture.VerifiedExportFileName
 }
 $standalone = Join-Path $out 'standalone-probe.mpp'
 $driver = Join-Path $out 'ManagedJournalSmoke.exe'
@@ -144,6 +154,8 @@ $runResult = Join-Path $out $(if ($ResumeConflict) { 'resume-environment.json' }
     'view-admission-environment.json'
 } elseif ($ResumeTaskAssignment) {
     'assignment-resume-environment.json'
+} elseif ($resumeDuration) {
+    'duration-conflict-resume-environment.json'
 } else { 'native-environment.json' })
 if ($resume) {
     $requiredReport = if ($resumeLegacy -or $ResumeExternalFileDrift -or $resumeTypeActivation) { 'working-online.report.json' } elseif ($resumeTitleRange) {
@@ -152,6 +164,8 @@ if ($resume) {
         'working-title-history.report.json'
     } elseif ($ResumeTaskAssignment) {
         "working-assignment-start-$TaskAssignment.report.json"
+    } elseif ($resumeDuration) {
+        'working-duration-stage-720.report.json'
     } else { 'working-offline.report.json' }
     if (!$Working -or !(Test-Path -LiteralPath $draft) -or !(Test-Path -LiteralPath (Join-Path $out $requiredReport))) {
         throw 'Resume only the existing synthetic working probe for this phase.'
@@ -170,7 +184,7 @@ function Read-PersonalBearer([string] $credentialPath) {
 $token = Read-PersonalBearer $TokenFile
 $specializedRun = $ResumeConflict -or $LegacyFixture -or $ViewAdmission -or $TitleRange -or
     $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or $TaskTypeContext -or $TaskTypeEdit -or
-    $ExternalFileDrift -or $TaskDeletion -or $TaskCreation -or $ResumeTaskAssignment -or $TaskAssignment -or $OwnedSchedule
+    $ExternalFileDrift -or $TaskDeletion -or $TaskCreation -or $ResumeTaskAssignment -or $TaskAssignment -or $OwnedSchedule -or $DurationConflict
 $deskToken = if (($Working -and !$specializedRun) -or $TaskTypeEdit -in @('Edit', 'Activate', 'ReceiptMismatch') -or
         $TaskDeletion -eq 'ServerRejected' -or $TaskCreation -eq 'ServerRejected') {
     Read-PersonalBearer $DeskTokenFile
@@ -427,14 +441,25 @@ try {
             $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
             if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
         }
-    } elseif ($DurationRoundTrip) {
+    } elseif ($resumeDuration) {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $mode = if ($DurationConflict -eq 'KeepCurrent') { 'working-duration-conflict-current' } else { 'working-duration-conflict-recalculate' }
+        $conflictExit = Invoke-NativeProbe $mode $draft
+        if ($conflictExit -ne 0) { throw 'The duration conflict could not be resolved.' }
+        $mode = if ($DurationConflict -eq 'KeepCurrent') { 'working-duration-conflict-current-restart' } else { 'working-duration-conflict-restart' }
+        $managedExit = Invoke-NativeProbe $mode $draft
+        if ($managedExit -ne 0) { throw 'Project did not finish the duration decision after restarting.' }
+    } elseif ($DurationRoundTrip -or $DurationConflict -eq 'Seed') {
         $managedExit = Invoke-NativeProbe 'working-duration-seed' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the duration fixture.' }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-        $offlineExit = Invoke-NativeProbe 'working-duration-stage' $draft
+        $mode = if ($DurationConflict -eq 'Seed') { 'working-duration-stage-720' } else { 'working-duration-stage' }
+        $offlineExit = Invoke-NativeProbe $mode $draft
         if ($offlineExit -ne 0) { throw 'Project could not save the duration candidate offline.' }
-        $conflictExit = Invoke-NativeProbe 'working-duration-deliver' $draft
-        if ($conflictExit -ne 0) { throw 'Project could not deliver the duration after restarting.' }
+        if ($DurationRoundTrip) {
+            $conflictExit = Invoke-NativeProbe 'working-duration-deliver' $draft
+            if ($conflictExit -ne 0) { throw 'Project could not deliver the duration after restarting.' }
+        }
     } elseif ($VerifiedExport) {
         $managedExit = Invoke-NativeProbe 'working-verified-export' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind and exchange the verified download.' }

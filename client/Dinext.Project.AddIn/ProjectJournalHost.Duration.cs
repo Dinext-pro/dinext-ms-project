@@ -60,8 +60,8 @@ namespace Dinext.Project.AddIn
                 afterStage?.Invoke(nameof(DurationChangeState.Prepared));
                 try
                 {
-                    var (sealedCheckpoint, command) = CreateDurationCandidate(path, batchId, checkpoint, originalDigest,
-                        snapshot, uid, minutes.Value);
+                    var (sealedCheckpoint, command) = CreateDurationCandidate(path, batchId, planPath, connection,
+                        checkpoint, originalDigest, snapshot, uid, minutes.Value);
                     journal.SaveDurationCandidate(batchId, sealedCheckpoint, MppCheckpointStorage.ReadContentDigest(path), command);
                 }
                 catch
@@ -84,9 +84,10 @@ namespace Dinext.Project.AddIn
         }
 
         private (PlanCheckpoint Checkpoint, string Command) CreateDurationCandidate(string path, Guid batchId,
-            PlanCheckpoint source, string digest, ManagedPlanSnapshot snapshot, int uid, int minutes)
+            string sourcePath, ProjectJournalConnection binding, PlanCheckpoint source, string digest,
+            ManagedPlanSnapshot snapshot, int uid, int minutes)
         {
-            CopyStructuralSource(planPath, path, digest);
+            CopyStructuralSource(sourcePath, path, digest);
             var editing = false;
             var durationEventObserved = false;
             ManagedMppDocument saving = null;
@@ -99,8 +100,7 @@ namespace Dinext.Project.AddIn
                 }
                 return saving?.CancelCommand(action, taskUid, value) ?? action != "Project.Close";
             }, exactDurationField: true);
-            var binding = CurrentTaskBinding();
-            var calendar = connection.CalendarFingerprint;
+            var taskId = binding.TaskIds[uid];
             try
             {
                 OpenPlan(path);
@@ -109,7 +109,7 @@ namespace Dinext.Project.AddIn
                 IReadOnlyDictionary<string, (string Before, string After)> linkedSummary;
                 PlanCheckpoint checkpoint;
                 MppDurationProjection projection;
-                using (var candidate = OpenStructuralDocument(path, binding, calendar))
+                using (var candidate = OpenBoundDocument(path, binding))
                 {
                     candidate.VerifySavedCheckpoint(source);
                     var plan = application.ActiveProject;
@@ -134,16 +134,16 @@ namespace Dinext.Project.AddIn
                     foreach (var field in fields)
                         projections.Add(application.FieldConstantToFieldName(field), (summary.GetField(field), originalValues[field]));
                     linkedSummary = projections;
-                    expectedCommand = FreezeDuration(candidate, projection, snapshot, batchId, uid, minutes, metadata, linkedSummary);
+                    expectedCommand = FreezeDuration(candidate, projection, snapshot, batchId, taskId, minutes, metadata, linkedSummary);
                     saving = candidate;
                     checkpoint = candidate.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), candidate.Capture().Fingerprint));
                     saving = null;
                 }
                 CloseActivePlan(path);
                 OpenPlan(path);
-                using var reopened = OpenStructuralDocument(path, binding, calendar);
+                using var reopened = OpenBoundDocument(path, binding);
                 reopened.VerifySavedCheckpoint(checkpoint);
-                if (FreezeDuration(reopened, projection, snapshot, batchId, uid, minutes, metadata, linkedSummary) != expectedCommand)
+                if (FreezeDuration(reopened, projection, snapshot, batchId, taskId, minutes, metadata, linkedSummary) != expectedCommand)
                     throw new InvalidDataException("Рассчитанные даты изменились после повторного открытия MPP.");
                 return (checkpoint, expectedCommand);
             }
@@ -156,13 +156,13 @@ namespace Dinext.Project.AddIn
         }
 
         private string FreezeDuration(ManagedMppDocument candidate, MppDurationProjection projection, ManagedPlanSnapshot snapshot,
-            Guid batchId, int uid, int minutes, string metadata,
+            Guid batchId, string taskId, int minutes, string metadata,
             IReadOnlyDictionary<string, (string Before, string After)> linkedSummary)
         {
             var (start, finish, changes) = candidate.VerifyDurationResult(projection, minutes, snapshot.DurationOptions);
             if (ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject, linkedProjections: linkedSummary) != metadata)
                 throw new InvalidDataException("При изменении длительности Project изменил другие свойства MPP.");
-            return ExchangeClient.PrepareManagedDuration(snapshot, batchId, connection.TaskIds[uid], minutes, start, finish, changes);
+            return ExchangeClient.PrepareManagedDuration(snapshot, batchId, taskId, minutes, start, finish, changes);
         }
 
         private void RecoverDuration(bool offline, Func<bool> confirmDirtySource)

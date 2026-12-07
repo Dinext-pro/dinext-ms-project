@@ -208,3 +208,73 @@ class TestManagedDuration(FrappeTestCase):
         self.assertEqual(frappe.db.get_value("Task", target, ("expected_time", "exp_end_date", "modified")), previous)
         self.assertIsNone(FrappeExchangeStore().find_receipt(self.project, intent["batchId"]))
         self.assertEqual(frappe_schedule.current_schedule_revision_id(self.project, intent["baseRevision"]), self.revision_id)
+
+    def test_conflict_offers_the_authoritative_minutes_and_verified_current_file(self):
+        from dinext_msproject import frappe_schedule
+        from dinext_msproject.api import automatic_mpp_export, journal_oauth, managed_duration_conflict, mpp_export
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        intent = self._intent()
+        other = deepcopy(intent)
+        other.update(batchId=str(uuid4()), durationMinutes=720)
+        other["changes"][1]["durationMinutes"] = 720
+        confirmed = self._send(other)
+        self.assertIn("scheduleRevisionId", confirmed, confirmed)
+        command = json.dumps(intent, separators=(",", ":"))
+        account = {"siteId": frappe.local.site, "userId": frappe.session.user}
+        request_id = str(uuid4())
+        export_id = "a" * 64
+        current = confirmed["scheduleRevisionId"]
+        state = {"project_id": self.project, "plan_id": self.plan_id, "schedule_revision_id": current,
+                 "source_revision": confirmed["revision"], "export_id": export_id}
+        with patch.object(journal_oauth, "account", return_value=account):
+            preview = managed_duration_conflict.preview(self.project, command)
+            self.assertEqual(preview["localMinutes"], 960)
+            self.assertEqual(preview["currentMinutes"], 720)
+            self.assertEqual(preview["originalScheduleRevisionId"], self.revision_id)
+            self.assertEqual(preview["currentScheduleRevisionId"], current)
+            self.assertTrue(preview["canUseLocal"])
+            with (patch.object(managed_duration_conflict, "require_probe"),
+                  patch.object(mpp_export, "_start_schedule_export", return_value={"exportId": export_id}) as exported,
+                  patch.object(automatic_mpp_export, "_enqueue_unfinished") as enqueue):
+                stale = managed_duration_conflict.prepare(self.project, command, self.revision_id, request_id)
+                self.assertEqual(stale, {"code": "duration_conflict_changed"})
+                exported.assert_not_called()
+                result = managed_duration_conflict.prepare(self.project, command, current, request_id)
+                self.assertEqual(result, {"exportId": export_id, "scheduleRevisionId": current,
+                                          "sourceRevision": confirmed["revision"]})
+                exported.assert_called_once_with(self.project, request_id, current, confirmed["revision"], None,
+                                                 protected_internal=True, automatic=True, reuse_automatic=True)
+                enqueue.assert_called_once_with(export_id, "internal-export", wait_for_project=True)
+
+            saved_schedule = frappe_schedule.revision_schedule(self.project, current, require_task_export=True)
+            stored = {"schedule": {"projectId": self.project, "revisionId": current, "scheduleHash": saved_schedule["scheduleHash"]},
+                      "sourceRevision": confirmed["revision"]}
+            digest = "b" * 64
+            with (patch.object(mpp_export, "_verified_job", return_value=stored),
+                  patch.object(managed_duration_conflict, "_artifact_digest", return_value=digest),
+                  patch.object(automatic_mpp_export, "_verification_state", return_value="ready")):
+                self.assertEqual(managed_duration_conflict.status(**state), {"state": "ready", "artifactSha256": digest})
+                saved_project = stored["schedule"]["projectId"]
+                stored["schedule"]["projectId"] = "another-project"
+                self.assertEqual(managed_duration_conflict.status(**state), {"code": "export_not_found"})
+                stored["schedule"]["projectId"] = saved_project
+                frappe.db.set_value("Project", self.project, "project_name", "Changed since verification")
+                self.assertEqual(FrappeExchangeStore().revision(self.project), state["source_revision"])
+                self.assertEqual(managed_duration_conflict.status(**state), {"code": "duration_conflict_changed"})
+
+    def test_conflict_preview_requires_personal_oauth_and_rejects_applied_commands(self):
+        from dinext_msproject.api import journal_oauth, managed_duration_conflict
+
+        intent = self._intent()
+        command = json.dumps(intent, separators=(",", ":"))
+        with patch.object(journal_oauth, "account", return_value={"code": "journal_oauth_required"}):
+            self.assertEqual(managed_duration_conflict.preview(self.project, command), {"code": "journal_oauth_required"})
+        account = {"siteId": frappe.local.site, "userId": frappe.session.user}
+        with patch.object(journal_oauth, "account", return_value=account):
+            self.assertEqual(managed_duration_conflict.preview(self.project, command), {"code": "duration_conflict_unavailable"})
+            forged = json.dumps({**intent, "userId": "somebody-else@example.test"})
+            self.assertEqual(managed_duration_conflict.preview(self.project, forged), {"code": "journal_identity_mismatch"})
+            receipt = self._send(intent)
+            self.assertEqual(receipt.get("applied"), 1, receipt)
+            self.assertEqual(managed_duration_conflict.preview(self.project, command), {"code": "duration_conflict_already_applied"})

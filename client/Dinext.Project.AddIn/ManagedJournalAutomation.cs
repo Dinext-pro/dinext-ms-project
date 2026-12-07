@@ -216,6 +216,28 @@ namespace Dinext.Project.AddIn
 
         public string PendingDurationState() => RequireHost().PendingDuration?.State.ToString() ?? "";
 
+        public string PendingDurationConflict() => RequireHost().PendingDuration?.ConflictCode ?? "";
+
+        public string SavedDurationContentDigest()
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to read its content digest.");
+            return MppCheckpointStorage.ReadOpenContentDigest(trace.PlanPath);
+        }
+
+        public string PreviewDurationConflict() =>
+            new JavaScriptSerializer().Serialize(RequireHost().PreviewDurationConflict());
+
+        public string ResolveDurationConflict(bool useLocal, string interruptAfter)
+        {
+            var current = RequireHost();
+            return current.ResolveDurationConflict(current.PreviewDurationConflict(), useLocal, ConfirmSyntheticSource, state =>
+            {
+                if (state == interruptAfter)
+                    throw new IOException("Simulated interruption after duration resolution stage " + state);
+            });
+        }
+
         public string PendingAssignmentConflict() => RequireHost().PendingAssignment?.ConflictCode ?? "";
 
         public void DiscardAssignmentConflict()

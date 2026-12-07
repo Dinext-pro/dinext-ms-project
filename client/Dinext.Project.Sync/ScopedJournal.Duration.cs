@@ -17,10 +17,11 @@ public sealed class DurationChange
     public string? RequestJson { get; }
     public BatchReceipt? Receipt { get; }
     public string? ConflictCode { get; }
+    public DurationConflictResolution? Resolution { get; }
 
     internal DurationChange(Guid batchId, DurationChangeState state, PlanCheckpoint originalCheckpoint,
         string originalSha256, PlanCheckpoint? candidateCheckpoint, string? candidateSha256, string? requestJson,
-        BatchReceipt? receipt, string? conflictCode)
+        BatchReceipt? receipt, string? conflictCode, DurationConflictResolution? resolution)
     {
         BatchId = batchId;
         State = state;
@@ -31,6 +32,7 @@ public sealed class DurationChange
         RequestJson = requestJson;
         Receipt = receipt;
         ConflictCode = conflictCode;
+        Resolution = resolution;
     }
 }
 
@@ -144,6 +146,8 @@ public sealed partial class ScopedJournal
         var pending = RequireDurationChange(connection, transaction, batchId);
         if (pending.State == DurationChangeState.Discarded)
             return true;
+        if (pending.Resolution is not null)
+            throw new JournalException("duration_resolution_pending");
         if (pending.State is not (DurationChangeState.Prepared or DurationChangeState.CandidateSaved) &&
             !(pending.State == DurationChangeState.Submitted && pending.ConflictCode is not null))
             throw new JournalException("duration_outcome_unknown");
@@ -158,7 +162,7 @@ public sealed partial class ScopedJournal
     {
         using var command = Command(connection, transaction, """
             SELECT batch_id, state, original_checkpoint, original_sha256, candidate_checkpoint, candidate_sha256,
-                request_json, receipt_json, conflict_code
+                request_json, receipt_json, conflict_code, resolution_json
             FROM duration_changes WHERE scope = $scope AND (($id IS NULL AND state < $completed) OR batch_id = $id)
             """, ("$id", batchId is { } id ? Id(id) : null), ("$completed", DurationChangeState.Completed));
         using var reader = command.ExecuteReader();
@@ -168,7 +172,8 @@ public sealed partial class ScopedJournal
         return new DurationChange(Guid.Parse(reader.GetString(0)), (DurationChangeState)reader.GetInt32(1),
             Unpack<PlanCheckpoint>(reader.GetString(2)), reader.GetString(3),
             Optional(4) is { } candidate ? Unpack<PlanCheckpoint>(candidate) : null, Optional(5), Optional(6),
-            Optional(7) is { } receipt ? Unpack<BatchReceipt>(receipt) : null, Optional(8));
+            Optional(7) is { } receipt ? Unpack<BatchReceipt>(receipt) : null, Optional(8),
+            Optional(9) is { } resolution ? Unpack<DurationConflictResolution>(resolution) : null);
     }
 
     private void SetDurationState(SqliteConnection connection, SqliteTransaction transaction, Guid batchId,

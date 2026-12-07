@@ -15,8 +15,8 @@ namespace Dinext.Project.AddIn
     internal sealed partial class ProjectJournalHost : IDisposable
     {
         private readonly MSP.Application application;
-        private readonly ProjectJournalConnection connection;
-        private readonly ProjectJournalServer server;
+        private ProjectJournalConnection connection;
+        private ProjectJournalServer server;
         private readonly string planPath;
         private readonly string databasePath;
         private readonly string lockPath;
@@ -88,6 +88,7 @@ namespace Dinext.Project.AddIn
                     RecoverTaskDeletion(offline, confirmDirtySource);
                     RecoverTaskCreation(offline, confirmDirtySource);
                     RecoverAssignment(offline, confirmDirtySource);
+                    RecoverDurationResolution(offline, confirmDirtySource);
                     RecoverDuration(offline, confirmDirtySource);
                 }
                 AttachDocument();
@@ -430,15 +431,17 @@ namespace Dinext.Project.AddIn
         {
             if (document != null)
                 return;
-            var scope = connection.Scope();
             document = trace == null
-                ? new ManagedMppDocument(application, planPath, scope, connection.TaskIds,
-                    connection.CalendarFingerprint, connection.ProtectedTaskText, connection.TaskLookupFingerprint,
-                    connection.TaskTypes, connection.TypedProtectedTaskText, connection.InitialScheduleFingerprint != null)
-                : new ManagedMppDocument(application, trace, scope, connection.TaskIds);
+                ? OpenBoundDocument(planPath, connection)
+                : new ManagedMppDocument(application, trace, connection.Scope(), connection.TaskIds);
             if (files != null && document.TaskLookupFingerprint == null)
                 document.TaskLookupFingerprint = document.CaptureSavedTaskLookup();
         }
+
+        private ManagedMppDocument OpenBoundDocument(string path, ProjectJournalConnection binding) =>
+            new ManagedMppDocument(application, path, binding.Scope(), binding.TaskIds, binding.CalendarFingerprint,
+                binding.ProtectedTaskText, binding.TaskLookupFingerprint, binding.TaskTypes, binding.TypedProtectedTaskText,
+                binding.InitialScheduleFingerprint != null);
 
         private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()
         {

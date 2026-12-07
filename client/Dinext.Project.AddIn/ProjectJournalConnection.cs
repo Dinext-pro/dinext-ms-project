@@ -47,6 +47,10 @@ namespace Dinext.Project.AddIn
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
+        internal bool OwnsSamePlan(ProjectJournalConnection other) =>
+            Site == other.Site && SiteId == other.SiteId && UserId == other.UserId &&
+            ProjectId == other.ProjectId && PlanId == other.PlanId;
+
         public static ProjectJournalConnection BindExport(MSP.Project project, string path, string site,
             JournalOAuthTokens tokens, JournalOAuthAccount account)
         {
@@ -63,36 +67,58 @@ namespace Dinext.Project.AddIn
             var releaseId = Guid.TryParseExact(filename.Groups[1].Value, "D", out var release) ? release : (Guid?)null;
             var source = server.Run(() => server.Client.ResolveWorkingMppAsync(
                 observedSha256, releaseId, contentSha256: observedContentSha256));
-            connection.InitialArtifactSha256 = source.ArtifactSha256;
-            connection.InitialContentSha256 = source.ContentSha256 ??
+            var contentSha256 = source.ContentSha256 ??
                 MppCheckpointStorage.ReadContentDigest(server.Run(() => server.Client.DownloadWorkingMppReferenceAsync(source.ArtifactSha256)));
-            connection.RequireInitialContent(path);
-            connection.ProjectId = source.ProjectId;
-            connection.InitialScheduleRevisionId = source.ScheduleRevisionId;
-            connection.PlanId = server.Run(() => server.Client.BindPlanAsync(source.ProjectId)).PlanId;
-            var authorization = server.GetSnapshot(connection);
-            connection.RequireInitialRevision(source, authorization);
-            connection.ProfileId = authorization.EffectiveProfile.ProfileId;
+            connection.BindIssuedFile(project, path, server, source, contentSha256);
+            return connection;
+        }
+
+        internal (ProjectJournalConnection Binding, ManagedPlanSnapshot Snapshot) BindCurrentExport(
+            MSP.Project project, string path, ProjectJournalServer server, WorkingMppSource source, string contentSha256)
+        {
+            RequireNewBinding(project, path, requireSaved: false);
+            if (source.ProjectId != ProjectId || source.ContentSha256 != null && source.ContentSha256 != contentSha256)
+                throw new ExchangeException(409, "duration_conflict_source_mismatch");
+            var binding = new ProjectJournalConnection
+            {
+                Site = Site, SiteId = SiteId, UserId = UserId, PlanId = PlanId, ProfileId = ProfileId,
+            };
+            return (binding, binding.BindIssuedFile(project, path, server, source, contentSha256));
+        }
+
+        private ManagedPlanSnapshot BindIssuedFile(MSP.Project project, string path, ProjectJournalServer server,
+            WorkingMppSource source, string contentSha256)
+        {
+            InitialArtifactSha256 = source.ArtifactSha256;
+            InitialContentSha256 = contentSha256;
+            RequireInitialContent(path);
+            ProjectId = source.ProjectId;
+            InitialScheduleRevisionId = source.ScheduleRevisionId;
+            if (PlanId == Guid.Empty)
+                PlanId = server.Run(() => server.Client.BindPlanAsync(source.ProjectId)).PlanId;
+            var authorization = server.GetSnapshot(this);
+            RequireInitialRevision(source, authorization);
+            ProfileId = authorization.EffectiveProfile.ProfileId;
             var savedState = ManagedMppDocument.ReadSavedPlan(project.Application, path, saved =>
             {
                 var tasks = saved.Tasks.Cast<MSP.Task>().Where(task => task != null).OrderBy(task => task.ID).ToArray();
                 if (tasks.Length != source.TaskIds.Count)
                     throw new InvalidDataException("Состав задач MPP отличается от проверенной выдачи.");
-                connection.TaskIds = tasks.Select((task, row) => new { task.UniqueID, TaskId = source.TaskIds[row] })
+                TaskIds = tasks.Select((task, row) => new { task.UniqueID, TaskId = source.TaskIds[row] })
                     .ToDictionary(pair => pair.UniqueID, pair => pair.TaskId);
                 var resourceUids = saved.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                     .OrderBy(resource => resource.ID).Select(resource => resource.UniqueID);
-                connection.AssignmentResourcesVerified = resourceUids.SequenceEqual(source.ResourceUids);
-                return connection.PinNewDocument(saved, authorization, fromVerifiedExport: true);
-            }, connection.InitialContentSha256);
-            var current = ManagedMppDocument.CaptureDraft(project, connection.TaskIds, protectSchedule: true);
+                AssignmentResourcesVerified = resourceUids.SequenceEqual(source.ResourceUids);
+                return PinNewDocument(saved, authorization, fromVerifiedExport: true);
+            }, InitialContentSha256);
+            var current = ManagedMppDocument.CaptureDraft(project, TaskIds, protectSchedule: true);
             ProjectJournalHost.VerifyTitles(current, authorization.Snapshot);
-            ManagedMppDocument.VerifyTaskText(connection.ProtectedTaskText, ManagedMppDocument.CaptureTaskText(project));
+            ManagedMppDocument.VerifyTaskText(ProtectedTaskText, ManagedMppDocument.CaptureTaskText(project));
             if (current.Fingerprint != savedState.Fingerprint ||
-                MppCalendarFingerprint.Capture(project) != connection.CalendarFingerprint ||
-                ManagedMppDocument.CaptureTaskLookup(project) != connection.TaskLookupFingerprint)
+                MppCalendarFingerprint.Capture(project) != CalendarFingerprint ||
+                ManagedMppDocument.CaptureTaskLookup(project) != TaskLookupFingerprint)
                 throw new InvalidDataException("Открытый график отличается от выданного MPP. Заново откройте скачанный файл.");
-            return connection;
+            return authorization;
         }
 
         internal void RequireInitialRevision(WorkingMppSource source, ManagedPlanSnapshot snapshot)
@@ -319,10 +345,28 @@ namespace Dinext.Project.AddIn
 
         internal string DurationCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".duration.mpp";
 
-        public ProjectJournalConnection Load()
+        internal string DurationCurrentPath(Guid resolutionId) => stem + "." + resolutionId.ToString("N") + ".current.mpp";
+
+        internal string DurationBindingPath(Guid resolutionId) => stem + "." + resolutionId.ToString("N") + ".current.connection";
+
+        public ProjectJournalConnection Load() => LoadBinding(ConnectionPath, pathBinding);
+
+        internal ProjectJournalConnection LoadDurationBinding(Guid resolutionId) =>
+            LoadBinding(DurationBindingPath(resolutionId), DurationBindingEntropy(resolutionId));
+
+        internal void SaveDurationBinding(Guid resolutionId, ProjectJournalConnection current)
+        {
+            if (current.OAuth != null)
+                throw new ArgumentException("The recovery binding must exclude OAuth tokens.", nameof(current));
+            SaveBinding(current, DurationBindingPath(resolutionId), DurationBindingEntropy(resolutionId), replace: false);
+        }
+
+        private byte[] DurationBindingEntropy(Guid resolutionId) => pathBinding.Concat(resolutionId.ToByteArray()).ToArray();
+
+        private ProjectJournalConnection LoadBinding(string path, byte[] entropy)
         {
             RequireOriginalPath();
-            var clear = ProtectedData.Unprotect(File.ReadAllBytes(ConnectionPath), pathBinding, DataProtectionScope.CurrentUser);
+            var clear = ProtectedData.Unprotect(File.ReadAllBytes(path), entropy, DataProtectionScope.CurrentUser);
             try { return JsonSerializer.Deserialize<ProjectJournalConnection>(clear); }
             finally { Array.Clear(clear, 0, clear.Length); }
         }
@@ -353,22 +397,29 @@ namespace Dinext.Project.AddIn
             return true;
         }
 
-        public void Save(ProjectJournalConnection connection, bool replace)
+        public void Save(ProjectJournalConnection connection, bool replace) =>
+            SaveBinding(connection, ConnectionPath, pathBinding, replace);
+
+        private void SaveBinding(ProjectJournalConnection connection, string path, byte[] entropy, bool replace)
         {
             RequireOriginalPath();
             var clear = JsonSerializer.SerializeToUtf8Bytes(connection);
             byte[] encrypted;
-            try { encrypted = ProtectedData.Protect(clear, pathBinding, DataProtectionScope.CurrentUser); }
+            try { encrypted = ProtectedData.Protect(clear, entropy, DataProtectionScope.CurrentUser); }
             finally { Array.Clear(clear, 0, clear.Length); }
             Directory.CreateDirectory(Path.GetDirectoryName(stem));
             var temporary = stem + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllBytes(temporary, encrypted);
+                using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    output.Write(encrypted, 0, encrypted.Length);
+                    output.Flush(flushToDisk: true);
+                }
                 if (replace)
-                    File.Replace(temporary, ConnectionPath, null);
+                    File.Replace(temporary, path, null);
                 else
-                    File.Move(temporary, ConnectionPath);
+                    File.Move(temporary, path);
             }
             finally { File.Delete(temporary); }
         }

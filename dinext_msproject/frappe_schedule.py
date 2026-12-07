@@ -129,15 +129,28 @@ def _assignment_versions(task_ids: dict[str, str], bindings: dict, *, lock: bool
     return {uid: binding["version"] for uid, binding in bindings.items()}
 
 
-def check_assignment_read(assignment_id: str) -> None:
+def check_assignment_read(assignment_id: str, *, expected_task_id: str | None = None, lock: bool = False) -> None:
     try:
-        frappe.get_doc(WORKLOAD_ASSIGNMENT, assignment_id).check_permission("read")
+        assignment = frappe.get_doc(WORKLOAD_ASSIGNMENT, assignment_id, for_update=lock)
+        assignment.check_permission("read")
         readable = set(get_permitted_fields(WORKLOAD_ASSIGNMENT, permission_type="read"))
-        if not {"task", "date_from", "date_to", "wl_value"} <= readable:
+        if ((expected_task_id is not None and assignment.task != expected_task_id)
+                or not {"task", "date_from", "date_to", "wl_value"} <= readable):
             raise frappe.PermissionError
     except (frappe.DoesNotExistError, frappe.PermissionError) as error:
         frappe.clear_messages()
         raise ExchangeError("assignment_not_accessible", 403) from error
+
+
+def _check_saved_assignment_access(task_ids: dict[str, str], bindings: dict, *, lock: bool) -> None:
+    if bindings and not frappe.db.exists("DocType", WORKLOAD_ASSIGNMENT):
+        raise ExchangeError("assignment_not_accessible", 403)
+    # A saved revision pins the old values, while its assignment records must still be readable.
+    for binding in sorted(bindings.values(), key=lambda entry: entry["assignmentId"]):
+        task_id = task_ids.get(str(binding["taskUid"]))
+        if task_id is None:
+            raise ExchangeError("assignment_not_accessible", 403)
+        check_assignment_read(binding["assignmentId"], expected_task_id=task_id, lock=lock)
 
 
 def insert_projected_tasks(project_id: str, tasks: dict[int, dict], links: list[dict], relation: dict | None) -> dict[str, str]:
@@ -413,10 +426,11 @@ def _append_unscheduled_root(snapshot: dict, uid: int, row_id: int, subject: str
 
 
 def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, require_task_export: bool = False,
-                      frozen_export: bool = False) -> dict:
+                      frozen_export: bool = False, explicit_saved_revision: bool = False) -> dict:
     """Read one frozen schedule, with current permissions for all records in that schedule."""
     schedule, _ = _read_revision(project_id, revision_id, lock=lock, require_task_export=require_task_export,
-                                 frozen_export=frozen_export)
+                                 frozen_export=frozen_export or explicit_saved_revision,
+                                 check_saved_assignments=frozen_export or explicit_saved_revision)
     schedule.pop("workerBindings")
     schedule.pop("assignmentBindings", None)
     schedule["nativeProjection"].pop("assignments", None)
@@ -424,7 +438,8 @@ def revision_schedule(project_id: str, revision_id: str, *, lock: bool = False, 
 
 
 def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_task_export: bool = False,
-                   frozen_export: bool = False, allow_untracked_assignments: bool = False) -> tuple[dict, str]:
+                   frozen_export: bool = False, allow_untracked_assignments: bool = False,
+                   check_saved_assignments: bool = False) -> tuple[dict, str]:
     store = FrappeExchangeStore()
     project = store.read_project(project_id)
     record = frappe.db.get_value(SCHEDULE_REVISION, {"name": _uuid(revision_id), "project": project.name},
@@ -451,6 +466,8 @@ def _read_revision(project_id: str, revision_id: str, *, lock: bool, require_tas
                               allow_untracked_assignments=allow_untracked_assignments)
         if not frozen_export and _digest(native) != record.native_fingerprint:
             raise ExchangeError("schedule_projection_changed", 409)
+        if check_saved_assignments:
+            _check_saved_assignment_access(schedule["taskIds"], schedule.get("assignmentBindings", {}), lock=lock)
     try:
         source = frappe.get_doc("File", record.source_file, for_update=lock)
         if (not source.is_private or source.attached_to_doctype != "Project" or source.attached_to_name != project.name

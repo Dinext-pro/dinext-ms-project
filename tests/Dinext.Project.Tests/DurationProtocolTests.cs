@@ -80,6 +80,75 @@ public sealed class DurationProtocolTests
         Assert.Throws<ExchangeException>(() => ExchangeClient.ValidateManagedSnapshot(plan, Project, PlanId));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DownloadsAConflictBaseOnlyForTheVerifiedCurrentSchedule(bool matches)
+    {
+        var frozen = ExchangeClient.PrepareManagedDuration(Plan(), BatchId, "T-1", 960, Start, Finish, Changes());
+        byte[] mpp = [11, 29, 47];
+        var digest = Convert.ToHexString(SHA256.HashData(mpp)).ToLowerInvariant();
+        var currentSchedule = Guid.NewGuid();
+        var exportId = new string('c', 64);
+        var downloaded = false;
+        using var http = new HttpClient(new Handler(async request =>
+        {
+            var route = request.RequestUri!.AbsolutePath.Split('/').Last();
+            switch (route)
+            {
+                case "dinext_msproject.api.managed_duration_conflict.preview":
+                    using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync()))
+                        Assert.Equal(frozen, body.RootElement.GetProperty("command").GetString());
+                    return Message(new
+                    {
+                        batchId = BatchId, taskId = "T-1", originalScheduleRevisionId = ScheduleRevision,
+                        currentScheduleRevisionId = currentSchedule, currentRevision = NewRevision,
+                        localMinutes = 960, currentMinutes = 720, canUseLocal = true,
+                    });
+                case "dinext_msproject.api.managed_duration_conflict.prepare":
+                    using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync()))
+                        Assert.Equal(currentSchedule, body.RootElement.GetProperty("schedule_revision_id").GetGuid());
+                    return Message(new { exportId, scheduleRevisionId = currentSchedule, sourceRevision = NewRevision });
+                case "dinext_msproject.api.managed_duration_conflict.status":
+                    Assert.Contains("plan_id=" + PlanId.ToString("D"), request.RequestUri.Query);
+                    Assert.Contains("export_id=" + exportId, request.RequestUri.Query);
+                    return Message(new { state = "ready", artifactSha256 = digest });
+                case "dinext_msproject.api.working_mpp.resolve":
+                    return Message(new
+                    {
+                        projectId = Project, taskIds = new[] { "T-1", "T-2" }, resourceUids = Array.Empty<int>(),
+                        sourceRevision = NewRevision, scheduleRevisionId = matches ? currentSchedule : ScheduleRevision,
+                        artifactSha256 = digest,
+                    });
+                case "dinext_msproject.api.working_mpp.reference":
+                    downloaded = true;
+                    var result = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(mpp) };
+                    result.Content.Headers.ContentType = new("application/octet-stream");
+                    return result;
+                default:
+                    throw new InvalidOperationException(route);
+            }
+        }));
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+        var conflict = await client.GetDurationConflictAsync(Project, PlanId, BatchId, frozen);
+        Assert.Equal(720, conflict.CurrentMinutes);
+        var prepared = await client.PrepareDurationConflictMppAsync(Project, PlanId, conflict, Guid.NewGuid(), frozen);
+        var status = await client.GetDurationConflictMppStatusAsync(Project, PlanId, prepared);
+        if (matches)
+        {
+            var (source, bytes) = await client.DownloadDurationConflictMppAsync(Project, prepared, status);
+            Assert.Equal(currentSchedule, source.ScheduleRevisionId);
+            Assert.Equal(mpp, bytes);
+        }
+        else
+        {
+            var invalid = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.DownloadDurationConflictMppAsync(Project, prepared, status));
+            Assert.Equal("duration_conflict_source_mismatch", invalid.Code);
+        }
+        Assert.Equal(matches, downloaded);
+    }
+
     private static DurationScheduleChange[] Changes() =>
     [
         new() { TaskId = "T-1", Start = Start, Finish = "2027-03-09T18:00:00", DurationMinutes = 960 },
@@ -125,6 +194,11 @@ public sealed class DurationProtocolTests
             message = new { batchId = BatchId, applied = 1, revision = NewRevision,
                 scheduleRevisionId = revision, requestSha256 = digest },
         }), Encoding.UTF8, "application/json"),
+    };
+
+    private static HttpResponseMessage Message(object payload) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new { message = payload }), Encoding.UTF8, "application/json"),
     };
 
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> reply) : HttpMessageHandler

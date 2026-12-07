@@ -1,6 +1,7 @@
 """Issue verified MPP files on behalf of the authenticated OAuth user."""
 
 import base64
+from time import monotonic, sleep
 
 import frappe
 from frappe.oauth import get_url_delimiter
@@ -62,20 +63,21 @@ def _busy_key(export_id: str) -> str:
     return "msp:project-2019-busy:" + export_id
 
 
-def _verification_state(export_id: str) -> str:
+def _verification_state(export_id: str, *, report_busy: bool = False) -> str:
     if get_job_status(_queue_id(export_id)) in (JobStatus.QUEUED, JobStatus.STARTED):
-        return "pending"
+        return "waiting_project" if report_busy and frappe.cache.get_value(_busy_key(export_id)) else "pending"
     # Use a current read after observing a terminal queue state. The previous transaction snapshot can predate the receipt.
     if frappe.db.get_value(mpp_export._EXPORT, export_id, "receipt_ciphertext", for_update=True):
         return "ready"
     return "waiting_project" if frappe.cache.get_value(_busy_key(export_id)) else "unavailable"
 
 
-def _enqueue_unfinished(export_id: str, purpose: mpp_export._ExportPurpose) -> None:
+def _enqueue_unfinished(export_id: str, purpose: mpp_export._ExportPurpose, *, wait_for_project: bool = False) -> None:
     if not frappe.db.get_value(mpp_export._EXPORT, export_id, "receipt_ciphertext"):
         queue = frappe.conf.get("ms_project_2019_queue") or "long"
         frappe.enqueue(verify_job, queue=queue, timeout=240, job_id=_queue_id(export_id),
-                       deduplicate=True, enqueue_after_commit=True, export_id=export_id, purpose=purpose)
+                       deduplicate=True, enqueue_after_commit=True, export_id=export_id, purpose=purpose,
+                       wait_for_project=wait_for_project)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -146,12 +148,32 @@ def download(export_id: str, purpose: str, part: str = "mpp") -> Response | dict
         return _error(error)
 
 
-def verify_job(export_id: str, purpose: str) -> None:
+def _render_verified_job(export_id: str, manifest: str, *, contractor: bool, max_bytes: int, wait_for_project: bool):
+    deadline = monotonic() + (50 if wait_for_project else 0)
+    frappe.cache.delete_value(_busy_key(export_id))
+    while True:
+        try:
+            verified = render_native_mpp(manifest, contractor=contractor, max_bytes=max_bytes)
+        except ExchangeError as error:
+            if error.code != "export_project_busy":
+                frappe.cache.delete_value(_busy_key(export_id))
+                raise
+            frappe.cache.set_value(_busy_key(export_id), True, expires_in_sec=600)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return None
+            sleep(min(3, remaining))
+        else:
+            frappe.cache.delete_value(_busy_key(export_id))
+            return verified
+
+
+def verify_job(export_id: str, purpose: str, wait_for_project: bool = False) -> None:
     """Only the site worker can submit the result of its native verifier."""
     purpose = _purpose(purpose)
     verifier = mpp_export._AUTOMATIC_VERIFIER
     owner = frappe.session.user
-    with frappe.cache.lock("dinext-msproject-2019", timeout=200, blocking_timeout=90):
+    with frappe.cache.lock("dinext-msproject-2019", timeout=200, blocking_timeout=45 if wait_for_project else 90):
         job = mpp_export._verified_job(export_id, verifier, purpose, lock=False)
         if frappe.db.get_value(mpp_export._EXPORT, export_id, "receipt_ciphertext"):
             return
@@ -160,14 +182,11 @@ def verify_job(export_id: str, purpose: str) -> None:
         frappe.db.commit()
         contractor = purpose == "contractor-export"
         max_bytes = min(get_max_file_size(), mpp_export._MAX_ARTIFACT_BYTES)
-        frappe.cache.delete_value(_busy_key(export_id))
-        try:
-            report, artifact, public_key = render_native_mpp(manifest, contractor=contractor, max_bytes=max_bytes)
-        except ExchangeError as error:
-            if error.code != "export_project_busy":
-                raise
-            frappe.cache.set_value(_busy_key(export_id), True, expires_in_sec=600)
+        rendered = _render_verified_job(export_id, manifest, contractor=contractor, max_bytes=max_bytes,
+                                        wait_for_project=wait_for_project)
+        if rendered is None:
             return
+        report, artifact, public_key = rendered
         # The local writer reports the canonical digest separately from its signed document report.
         content_sha256 = report.pop("workingContentSha256", None)
         verify = mpp_export.verify_contractor_output if contractor else mpp_export.verify_schedule_output

@@ -95,11 +95,76 @@ public sealed class ScopedDurationTests : IDisposable
         Assert.Null(Journal.ReadPendingDurationChange());
     }
 
-    private string Command(string user = User) => JsonSerializer.Serialize(new
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoversTheChosenCurrentCheckpointAndQueuesOnlyTheRecalculatedCommand(bool useLocal)
     {
-        schemaVersion = 1, batchId, siteId = "localhost", userId = user, planId,
+        var journal = Journal;
+        journal.Initialize(original);
+        journal.BeginDurationChange(batchId, original, OriginalSha);
+        journal.SaveDurationCandidate(batchId, candidate, CandidateSha, Command());
+        using var http = new HttpClient(new Transport(_ =>
+            Task.FromResult(Reply(HttpStatusCode.Conflict, new { code = "stale_revision" }))));
+        await Assert.ThrowsAsync<ExchangeException>(() =>
+            new ManagedDurationOutbox(journal, new ExchangeClient(http, Origin)).SendAsync());
+        var resolutionId = Guid.NewGuid();
+        var current = new PlanCheckpoint(Guid.NewGuid(), new string('9', 64));
+        var recalculated = new PlanCheckpoint(Guid.NewGuid(), new string('8', 64));
+        var revision = new string('3', 64);
+        var exportId = new string('4', 64);
+        var verifiedSha256 = new string('5', 64);
+        var currentHash = new string('7', 64);
+        var recalculatedHash = new string('6', 64);
+        var command = Command(batch: resolutionId, schedule: newSchedule, revision: revision);
+        var resolution = new DurationConflictResolution(resolutionId, newSchedule, revision, exportId, verifiedSha256, current, currentHash,
+            useLocal ? recalculated : null, useLocal ? recalculatedHash : null, useLocal ? command : null);
+
+        if (useLocal)
+        {
+            var stale = new DurationConflictResolution(resolutionId, newSchedule, revision, exportId, verifiedSha256, current, currentHash,
+                recalculated, recalculatedHash, Command(batch: resolutionId));
+            Assert.Throws<JournalException>(() => journal.StageDurationConflictResolution(batchId, stale));
+            Assert.Null(Journal.ReadPendingDurationChange()?.Resolution);
+        }
+        journal.StageDurationConflictResolution(batchId, resolution);
+        Assert.Equal(resolutionId, Journal.ReadPendingDurationChange()?.Resolution?.Id);
+        Assert.Throws<JournalException>(() => Journal.DiscardDurationChange(batchId));
+        Assert.Throws<JournalException>(() => Journal.CompleteDurationConflictResolution(batchId, resolutionId, candidate));
+        Assert.Throws<JournalException>(() => Journal.ResetDurationConflictResolution(batchId, resolutionId, current));
+        Assert.Equal(batchId, Journal.ReadPendingDurationChange()?.BatchId);
+        Assert.Equal(RecoveryResult.Unchanged, Journal.Recover(original));
+        Assert.Equal(RecoveryResult.ReconciliationRequired, Journal.Recover(current));
+        Journal.ResetDurationConflictResolution(batchId, resolutionId, original);
+        Assert.Equal(Command(), Journal.ReadPendingDurationChange()?.RequestJson);
+        Assert.Null(Journal.ReadPendingDurationChange()?.Resolution);
+        Journal.StageDurationConflictResolution(batchId, resolution);
+
+        Journal.CompleteDurationConflictResolution(batchId, resolutionId, current);
+        Journal.CompleteDurationConflictResolution(batchId, resolutionId, current);
+
+        var pending = Journal.ReadPendingDurationChange();
+        Assert.Equal(RecoveryResult.Unchanged, Journal.Recover(current));
+        if (useLocal)
+        {
+            Assert.Equal(resolutionId, pending?.BatchId);
+            Assert.Equal(DurationChangeState.CandidateSaved, pending?.State);
+            Assert.Equal(currentHash, pending?.OriginalSha256);
+            Assert.Equal(recalculatedHash, pending?.CandidateSha256);
+            Assert.Equal(command, pending?.RequestJson);
+            Assert.Null(pending?.Receipt);
+        }
+        else
+        {
+            Assert.Null(pending);
+        }
+    }
+
+    private string Command(string user = User, Guid? batch = null, Guid? schedule = null, string? revision = null) => JsonSerializer.Serialize(new
+    {
+        schemaVersion = 1, batchId = batch ?? batchId, siteId = "localhost", userId = user, planId,
         profileId = "operations", profileVersion = 1, profileHash = new string('f', 64),
-        baseRevision = new string('a', 64), scheduleRevisionId = sourceRevision, taskId = "TASK-001",
+        baseRevision = revision ?? new string('a', 64), scheduleRevisionId = schedule ?? sourceRevision, taskId = "TASK-001",
         durationMinutes = 960, projectStart = Start, projectFinish = Finish,
         changes = new[] { new { taskId = "TASK-001", start = Start, finish = "2027-03-09T18:00:00", durationMinutes = 960 } },
     });

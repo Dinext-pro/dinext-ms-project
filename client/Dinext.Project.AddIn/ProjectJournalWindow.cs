@@ -211,6 +211,11 @@ namespace Dinext.Project.AddIn
 
         private void Resolve()
         {
+            if (host.PendingDuration?.ConflictCode != null)
+            {
+                ResolveDuration();
+                return;
+            }
             var assignment = host.PendingAssignment;
             if (assignment?.ConflictCode != null)
             {
@@ -232,6 +237,36 @@ namespace Dinext.Project.AddIn
             status.Text = replacement == null
                 ? "Версия Dinext сохранена в MPP."
                 : "Решение сохранено в MPP. Новый пакет готов к отправке.";
+        }
+
+        private void ResolveDuration()
+        {
+            if (host.PendingDuration.Resolution != null)
+            {
+                host.Open(offline: false);
+                LoadTasks();
+                status.Text = host.PendingDuration == null
+                    ? "Выбранная редакция сохранена."
+                    : "Посмотрите новый конфликт длительности в журнале.";
+                return;
+            }
+            var preview = host.PreviewDurationConflict();
+            using var dialog = new ProjectJournalDurationConflictWindow(host.DurationConflictTaskTitle(preview), preview);
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+            var outcome = host.ResolveDurationConflict(preview, dialog.UseLocal);
+            if (outcome == "ready")
+                LoadTasks();
+            status.Text = outcome switch
+            {
+                "ready" when dialog.UseLocal => "Ваша длительность пересчитана и сохранена в MPP и Dinext.",
+                "ready" => "Текущая редакция Dinext сохранена в рабочем MPP.",
+                "pending" => "Dinext проверяет текущий MPP. Нажмите «Разрешить конфликт» после проверки.",
+                "waiting_project" => "Закройте Project, чтобы Dinext смог проверить MPP. Затем откройте журнал и повторите выбор.",
+                "unavailable" => "Текущая редакция пока недоступна. Черновик сохранён в журнале.",
+                "recalculated_pending" => "Редакция снова изменилась. Пересчитанный черновик сохранён в журнале.",
+                _ => status.Text,
+            };
         }
 
         private void Run(Action action)
@@ -256,8 +291,9 @@ namespace Dinext.Project.AddIn
                 var batch = host.Batch;
                 publish.Enabled = duration != null && duration.RequestJson != null && duration.ConflictCode == null ||
                     available && batch?.State != BatchState.Conflict;
-                resolve.Enabled = assignment?.ConflictCode != null || available && batch?.State == BatchState.Conflict;
-                discardDuration.Visible = duration?.ConflictCode != null;
+                resolve.Enabled = duration?.ConflictCode != null || assignment?.ConflictCode != null ||
+                    available && batch?.State == BatchState.Conflict;
+                discardDuration.Visible = duration?.ConflictCode != null && duration.Resolution == null;
                 var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
                 undo.Enabled = history == SavedTitleHistoryAction.Undo;
                 redo.Enabled = history == SavedTitleHistoryAction.Redo;
@@ -315,6 +351,8 @@ namespace Dinext.Project.AddIn
                     "Отправьте сохранённые правки перед изменением длительности.",
                 JournalException journal when journal.Code == "duration_change_pending" =>
                     "Завершите отправку изменения длительности в журнале.",
+                JournalException journal when journal.Code == "duration_resolution_pending" =>
+                    "Выбранная редакция сохранена в журнале. Завершите её установку.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
@@ -343,6 +381,9 @@ namespace Dinext.Project.AddIn
                     "Опубликованный профиль Dinext запрещает изменение длительности.",
                 ExchangeException exchange when exchange.Code == "duration_assignment_effect_unsupported" =>
                     "Пересчёт затронул назначение сотрудника. Черновик доступен в журнале.",
+                ExchangeException exchange when exchange.Code == "duration_conflict_changed" ||
+                    exchange.Code == "duration_conflict_source_mismatch" =>
+                    "Редакция снова изменилась. Откройте конфликт повторно, чтобы увидеть текущие значения.",
                 ExchangeException exchange when exchange.Code == "assignment_options_changed" ||
                     exchange.Code == "stale_schedule_revision" =>
                     "Минутная редакция или профиль изменились. Обновите снимок Dinext и повторите выбор ресурса.",

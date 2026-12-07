@@ -736,6 +736,23 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             self.assertEqual(automatic_mpp_export.download(str(uuid4()), "internal-export"),
                              {"code": "mpp_oauth_required"})
 
+    def test_conflict_export_can_wait_for_the_project_session_to_close(self):
+        from dinext_msproject.api import automatic_mpp_export
+
+        export_id = str(uuid4())
+        rendered = ({}, b"MPP", "public key")
+        with (patch.object(automatic_mpp_export, "get_job_status", return_value=automatic_mpp_export.JobStatus.STARTED),
+              patch.object(automatic_mpp_export, "sleep") as sleep,
+              patch.object(automatic_mpp_export, "render_native_mpp",
+                           side_effect=[ExchangeError("export_project_busy", 409), rendered]) as render):
+            sleep.side_effect = lambda _delay: self.assertEqual(
+                automatic_mpp_export._verification_state(export_id, report_busy=True), "waiting_project")
+            self.assertEqual(automatic_mpp_export._render_verified_job(export_id, "manifest", contractor=False,
+                                                                      max_bytes=20, wait_for_project=True), rendered)
+        self.assertEqual(render.call_count, 2)
+        sleep.assert_called_once()
+        self.assertFalse(frappe.cache.get_value(automatic_mpp_export._busy_key(export_id)))
+
     def test_automatic_export_queues_one_owned_frozen_job_and_publishes_verified_bytes(self):
         from dinext_msproject.api import automatic_mpp_export
 
