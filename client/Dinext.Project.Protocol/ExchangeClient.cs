@@ -166,7 +166,8 @@ public sealed partial class ExchangeClient
             result.EditableTaskIds.Any(taskId => !visible.Contains(taskId)) ||
             result.EditableTaskIds.Distinct(StringComparer.Ordinal).Count() != result.EditableTaskIds.Count ||
             (result.TaskTypes is { } taskTypes && !ValidTaskTypes(taskTypes, result, visible)) ||
-            (result.AssignmentOptions is { } options && !ValidAssignmentOptions(options, result, visible)))
+            (result.AssignmentOptions is { } options && !ValidAssignmentOptions(options, result, visible)) ||
+            (result.DurationOptions is { } duration && !ValidDurationOptions(duration, result, visible)))
         {
             throw new ExchangeException(502, "invalid_managed_snapshot");
         }
@@ -229,7 +230,8 @@ public sealed partial class ExchangeClient
             throw new ExchangeException(409, "profile_schema_unsupported");
         if (result.TemplateVersion != 1 || result.Profile.Template.Version != result.TemplateVersion)
             throw new ExchangeException(409, "profile_template_unsupported");
-        if (((result.Profile.AllowTaskDeletion || result.Profile.AllowTaskCreation || result.Profile.AllowAssignments) &&
+        if (((result.Profile.AllowTaskDeletion || result.Profile.AllowTaskCreation || result.Profile.AllowAssignments ||
+            result.Profile.AllowDurationChanges) &&
             purpose != "managed-plan") ||
             result.Profile.Mappings is null || result.Profile.Mappings.Count > 256 ||
             result.Profile.Mappings.Any(mapping => !ValidMapping(mapping, purpose)) ||

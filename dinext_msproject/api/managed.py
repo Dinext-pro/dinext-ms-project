@@ -32,6 +32,7 @@ class TaskTypeSnapshot(TypedDict):
 class _ManagedSnapshotOptions(TypedDict, total=False):
     taskTypes: TaskTypeSnapshot
     assignmentOptions: list[dict]
+    durationOptions: dict
 
 
 class ManagedPlanSnapshot(_ManagedSnapshotOptions):
@@ -115,6 +116,11 @@ def plan_snapshot(
             options = assignment_snapshot_options(project.name, snapshot["revision"], profile["profileHash"])
             if options is not None:
                 result["assignmentOptions"] = options
+        if can_write and profile["profile"].get("allowDurationChanges") is True:
+            from dinext_msproject.api.managed_duration import duration_snapshot_options
+
+            if duration := duration_snapshot_options(store, project.name, snapshot["revision"]):
+                result["durationOptions"] = duration
         return result
     except exchange.ExchangeError as error:
         return _error(error)

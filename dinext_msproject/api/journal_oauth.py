@@ -37,6 +37,7 @@ _JOURNAL_METHODS = frozenset({
     "managed_creation.apply_task_creation",
     "managed_structure.preview_task_deletion",
     "managed_structure.apply_task_deletion",
+    "managed_duration.apply_duration",
     "managed_assignment.assignment_options",
     "managed_assignment.assignment_conflict",
     "managed_assignment.apply_assignment",

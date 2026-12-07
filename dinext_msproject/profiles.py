@@ -123,7 +123,7 @@ def _mapping_error(
 
 def draft_issues(profile: object) -> list[ProfileIssue]:
     required = {"schemaVersion", "template", "mappings"}
-    optional = {"rules", "allowTaskDeletion", "allowTaskCreation", "allowAssignments"}
+    optional = {"rules", "allowTaskDeletion", "allowTaskCreation", "allowAssignments", "allowDurationChanges"}
     if not isinstance(profile, dict) or not required <= profile.keys() or profile.keys() - (required | optional):
         return [{"key": "", "code": "invalid_profile"}]
     if type(profile["schemaVersion"]) is not int or profile["schemaVersion"] != 1:
@@ -149,6 +149,10 @@ def draft_issues(profile: object) -> list[ProfileIssue]:
         template["id"] != "managed-plan" or type(profile["allowAssignments"]) is not bool
     ):
         return [{"key": "", "code": "invalid_assignment_policy"}]
+    if "allowDurationChanges" in profile and (
+        template["id"] != "managed-plan" or type(profile["allowDurationChanges"]) is not bool
+    ):
+        return [{"key": "", "code": "invalid_duration_policy"}]
     mappings = profile["mappings"]
     if not isinstance(mappings, list) or len(mappings) > 256:
         return [{"key": "", "code": "invalid_mappings"}]

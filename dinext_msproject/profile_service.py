@@ -256,6 +256,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
     next_creation = profile.get("allowTaskCreation") is True
     previous_assignments = previous_profile.get("allowAssignments") is True
     next_assignments = profile.get("allowAssignments") is True
+    previous_duration = previous_profile.get("allowDurationChanges") is True
+    next_duration = profile.get("allowDurationChanges") is True
     return {
         **report, "previewToken": token, "activeRevision": active_revision, "activeVersion": row.active_version or None,
         "changes": _changes({item["key"]: item for item in previous_profile.get("mappings", [])},
@@ -269,6 +271,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
         if previous_creation != next_creation else None,
         "assignmentChange": {"before": previous_assignments, "after": next_assignments}
         if previous_assignments != next_assignments else None,
+        "durationChange": {"before": previous_duration, "after": next_duration}
+        if previous_duration != next_duration else None,
         "catalogVersions": catalog_versions,
         "previousScope": _scope(active) if active else None, "scope": _scope(payload), "sample": sample,
     }

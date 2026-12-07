@@ -34,6 +34,7 @@ public sealed class ManagedPlanSnapshot
     public EffectiveProfile EffectiveProfile { get; set; } = null!;
     public TaskTypeSnapshot? TaskTypes { get; set; }
     public IReadOnlyList<AssignmentOptions>? AssignmentOptions { get; set; }
+    public DurationOptions? DurationOptions { get; set; }
 }
 
 public sealed class TaskTypeSnapshot
