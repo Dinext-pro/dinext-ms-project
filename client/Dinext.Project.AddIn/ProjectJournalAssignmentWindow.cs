@@ -70,4 +70,45 @@ namespace Dinext.Project.AddIn
             window.ShowDialog(owner);
         }
     }
+
+    internal sealed class ProjectJournalAssignmentConflictWindow : Form
+    {
+        internal bool KeepCurrent { get; private set; }
+
+        internal ProjectJournalAssignmentConflictWindow(string title, AssignmentConflictPreview conflict)
+        {
+            Text = "Конфликт назначения";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(565, 155);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(12) };
+            layout.Controls.Add(new Label { Text = title, AutoSize = true, MaximumSize = new Size(520, 20), AutoEllipsis = true });
+            layout.Controls.Add(new Label { Text = "Исходная редакция — назначения нет", AutoSize = true });
+            layout.Controls.Add(new Label { Text = $"Ваш черновик — {conflict.LocalWorkMinutes} мин", AutoSize = true });
+            layout.Controls.Add(new Label
+            {
+                Text = conflict.CurrentAssignment == null
+                    ? "Dinext не вернул доступное назначение для этой пары"
+                    : $"Сохранено в Dinext — {conflict.CurrentAssignment.WorkMinutes} мин",
+                AutoSize = true,
+            });
+
+            var current = new Button { Text = "Взять минуты Dinext", Enabled = conflict.CanUseCurrent, AutoSize = true,
+                DialogResult = DialogResult.OK };
+            current.Click += (sender, args) => KeepCurrent = true;
+            var local = new Button { Text = "Сохранить мои минуты", Enabled = conflict.CanUseLocal, AutoSize = true,
+                DialogResult = DialogResult.OK };
+            local.Click += (sender, args) => KeepCurrent = false;
+            var close = new Button { Text = "Закрыть", AutoSize = true, DialogResult = DialogResult.Cancel };
+            var commands = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+            commands.Controls.AddRange(new Control[] { current, local, close });
+            layout.Controls.Add(commands);
+            Controls.Add(layout);
+            CancelButton = close;
+        }
+    }
 }

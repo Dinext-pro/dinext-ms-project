@@ -27,6 +27,7 @@ namespace Dinext.Project.AddIn
         private readonly Button save;
         private readonly Button publish;
         private readonly Button resolve;
+        private readonly Button discardAssignment;
         private readonly Button discardDuration;
         private readonly Button undo;
         private readonly Button redo;
@@ -95,9 +96,11 @@ namespace Dinext.Project.AddIn
             });
             publish = Button("Отправить в Dinext", Publish);
             resolve = Button("Разрешить конфликт", Resolve);
+            discardAssignment = Button("Отменить черновик назначения", DiscardAssignment);
+            discardAssignment.Visible = false;
             discardDuration = Button("Отменить правку длительности", DiscardDuration);
             discardDuration.Visible = false;
-            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve, discardDuration });
+            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve, discardAssignment, discardDuration });
             layout.Controls.Add(commands);
 
             var history = Buttons();
@@ -216,16 +219,17 @@ namespace Dinext.Project.AddIn
                 ResolveDuration();
                 return;
             }
-            var assignment = host.PendingAssignment;
-            if (assignment?.ConflictCode != null)
+            if (host.PendingAssignment?.ConflictCode != null)
             {
-                if (MessageBox.Show(this,
-                    "Dinext отклонил черновик назначения. Отменить черновик и оставить подтверждённый MPP?",
-                    "Конфликт назначения", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                    return;
-                host.DiscardAssignmentConflict(assignment.BatchId);
-                status.Text = "Черновик назначения отменён.";
+                var preview = host.PreviewAssignmentConflict();
+                var task = host.Tasks().Single(item => item.Key == preview.TaskUid);
+                using var assignmentDialog = new ProjectJournalAssignmentConflictWindow(task.Value, preview);
+                if (assignmentDialog.ShowDialog(this) == DialogResult.OK &&
+                    host.ResolveAssignmentConflict(preview, assignmentDialog.KeepCurrent) != null)
+                {
+                    status.Text = "Сверенное назначение сохранено в MPP и Dinext.";
+                    CheckAssignmentCapacities();
+                }
                 return;
             }
             var conflict = host.PreviewConflict();
@@ -269,6 +273,17 @@ namespace Dinext.Project.AddIn
             };
         }
 
+        private void DiscardAssignment()
+        {
+            var assignment = host.PendingAssignment;
+            if (assignment?.ConflictCode == null || MessageBox.Show(this, "Отменить отклонённый черновик назначения?",
+                "Конфликт назначения", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            host.DiscardAssignmentConflict(assignment.BatchId);
+            status.Text = "Черновик назначения отменён.";
+        }
+
         private void Run(Action action)
         {
             try
@@ -293,6 +308,7 @@ namespace Dinext.Project.AddIn
                     available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = duration?.ConflictCode != null || assignment?.ConflictCode != null ||
                     available && batch?.State == BatchState.Conflict;
+                discardAssignment.Visible = assignment?.ConflictCode != null;
                 discardDuration.Visible = duration?.ConflictCode != null && duration.Resolution == null;
                 var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
                 undo.Enabled = history == SavedTitleHistoryAction.Undo;

@@ -24,13 +24,15 @@ param(
     [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
     [string] $OwnedSchedule,
     [switch] $VerifiedExport,
+    [switch] $ProtectedInputs,
     [switch] $DurationRoundTrip,
     [ValidateSet('Seed', 'KeepCurrent', 'RecalculateAfterRestart')][string] $DurationConflict,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
     [string] $TaskCreation,
-    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'OfflineDraft', 'OfflineConflict')]
+    [ValidateSet('Normal', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'OfflineDraft',
+        'OfflineConflict', 'OfflineConflictKeepCurrent', 'OfflineConflictKeepLocal')]
     [string] $TaskAssignment,
     [switch] $ResumeTaskAssignment
 )
@@ -40,6 +42,9 @@ if ($VerifiedExport -and (!$Working -or !$OwnedSchedule)) {
     throw 'VerifiedExport requires Working and the unchanged downloaded MPP as OwnedSchedule.'
 }
 if ($DurationRoundTrip -and !$VerifiedExport) { throw 'DurationRoundTrip requires a verified download.' }
+if ($ProtectedInputs -and (!$VerifiedExport -or $DurationRoundTrip -or $DurationConflict -or $TaskAssignment -or $TaskCreation -or $TaskDeletion)) {
+    throw 'ProtectedInputs requires a separate verified download.'
+}
 if ($DurationConflict -eq 'Seed' -and !$VerifiedExport) { throw 'The duration conflict starts with a verified download.' }
 if ($DurationConflict -and $DurationRoundTrip) { throw 'Run each duration acceptance case separately.' }
 if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached diagnostic host.' }
@@ -203,7 +208,8 @@ if ($BaselineRibbon) {
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
 $durationSource = Join-Path $PSScriptRoot 'ManagedJournalDurationSmoke.cs'
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource $durationSource
+$protectedInputSource = Join-Path $PSScriptRoot 'ManagedJournalProtectedInputsSmoke.cs'
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource $durationSource $protectedInputSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -433,11 +439,11 @@ try {
         $managedExit = Invoke-NativeProbe "working-assignment-start-$TaskAssignment" $draft
         if ($managedExit -ne 0) { throw 'The assignment phase failed.' }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
-        if ($TaskAssignment -in 'OfflineDraft', 'OfflineConflict') {
+        if ($TaskAssignment -like 'Offline*') {
             $managedExit = Invoke-NativeProbe "working-assignment-draft-$TaskAssignment" $draft
             if ($managedExit -ne 0) { throw 'Project could not save the offline assignment draft.' }
         }
-        if ($TaskAssignment -ne 'OfflineConflict') {
+        if ($TaskAssignment -notlike 'OfflineConflict*') {
             $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
             if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
         }
@@ -460,6 +466,9 @@ try {
             $conflictExit = Invoke-NativeProbe 'working-duration-deliver' $draft
             if ($conflictExit -ne 0) { throw 'Project could not deliver the duration after restarting.' }
         }
+    } elseif ($ProtectedInputs) {
+        $managedExit = Invoke-NativeProbe 'working-protected-inputs' $draft
+        if ($managedExit -ne 0) { throw 'The protected input probe failed.' }
     } elseif ($VerifiedExport) {
         $managedExit = Invoke-NativeProbe 'working-verified-export' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind and exchange the verified download.' }

@@ -107,6 +107,7 @@ public sealed class ScopedJournalTests : IDisposable
     [InlineData(10)]
     [InlineData(11)]
     [InlineData(12)]
+    [InlineData(13)]
     public void UpgradingLegacyJournalPreservesSnapshotEditsAndFrozenReceipt(int version)
     {
         var journal = Journal;
@@ -124,19 +125,27 @@ public sealed class ScopedJournalTests : IDisposable
             using var command = connection.CreateCommand();
             command.CommandText = $"PRAGMA user_version = {version}";
             command.ExecuteNonQuery();
-            command.CommandText = version == 12
-                ? "ALTER TABLE duration_changes DROP COLUMN resolution_json"
-                : "DROP TABLE duration_changes";
-            command.ExecuteNonQuery();
+            if (version < 13)
+            {
+                command.CommandText = version == 12
+                    ? "ALTER TABLE duration_changes DROP COLUMN resolution_json"
+                    : "DROP TABLE duration_changes";
+                command.ExecuteNonQuery();
+            }
             if (version < 8)
             {
                 command.CommandText = "DROP TABLE assignment_changes";
                 command.ExecuteNonQuery();
             }
-            else if (version < 11)
+            else
             {
-                command.CommandText = "ALTER TABLE assignment_changes DROP COLUMN conflict_code";
+                command.CommandText = "ALTER TABLE assignment_changes DROP COLUMN source_conflict_batch_id";
                 command.ExecuteNonQuery();
+                if (version < 11)
+                {
+                    command.CommandText = "ALTER TABLE assignment_changes DROP COLUMN conflict_code";
+                    command.ExecuteNonQuery();
+                }
                 if (version < 10)
                 {
                     command.CommandText = "ALTER TABLE assignment_changes DROP COLUMN queued_offline";
@@ -198,7 +207,7 @@ public sealed class ScopedJournalTests : IDisposable
         reopened.Open();
         using var takeVersion = reopened.CreateCommand();
         takeVersion.CommandText = "PRAGMA user_version";
-        Assert.Equal(13L, takeVersion.ExecuteScalar());
+        Assert.Equal(14L, takeVersion.ExecuteScalar());
     }
 
     [Fact]

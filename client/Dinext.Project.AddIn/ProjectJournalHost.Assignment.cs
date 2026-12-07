@@ -112,7 +112,14 @@ namespace Dinext.Project.AddIn
                 return;
             foreach (var receipt in journal.ReadAssignmentsAwaitingCapacity())
             {
-                var capacity = server.Run(() => server.Client.GetAssignmentCapacityAsync(receipt.Assignment.AssignmentId));
+                AssignmentCapacity capacity;
+                try { capacity = server.Run(() => server.Client.GetAssignmentCapacityAsync(receipt.Assignment.AssignmentId)); }
+                catch (ExchangeException error) when (error.StatusCode == 403 && error.HasServerCode &&
+                    error.Code == "assignment_not_accessible")
+                {
+                    journal.CompleteAssignmentCapacityCheck(receipt.BatchId);
+                    continue;
+                }
                 report(receipt, capacity);
                 journal.CompleteAssignmentCapacityCheck(receipt.BatchId);
             }
@@ -120,16 +127,86 @@ namespace Dinext.Project.AddIn
 
         internal void DiscardAssignmentConflict(Guid batchId)
         {
+            var pending = RequireAssignmentConflict(batchId);
+            journal.DiscardAssignment(batchId);
+            DeleteTemporaryFile(files.AssignmentCandidatePath(pending.BatchId));
+        }
+
+        internal AssignmentConflictPreview PreviewAssignmentConflict() =>
+            ReadAssignmentConflict(RequireAssignmentConflict());
+
+        internal BatchReceipt ResolveAssignmentConflict(AssignmentConflictPreview preview, bool keepCurrent,
+            Func<bool> confirmDirtySource = null)
+        {
+            var pending = RequireAssignmentConflict(preview.BatchId);
+            var current = ReadAssignmentConflict(pending);
+            var saved = current.CurrentAssignment;
+            if (saved == null || current.CurrentScheduleRevisionId != preview.CurrentScheduleRevisionId ||
+                current.CurrentRevision != preview.CurrentRevision ||
+                saved.AssignmentId != preview.CurrentAssignment?.AssignmentId || saved.Version != preview.CurrentAssignment?.Version ||
+                (keepCurrent ? !current.CanUseCurrent : !current.CanUseLocal))
+                throw new InvalidOperationException("Назначение или редакция Dinext изменились. Откройте конфликт заново.");
+
+            var snapshot = GetAuthorizedSnapshot();
+            VerifyTitles(document.Capture(), snapshot.Snapshot);
+            if (snapshot.Snapshot.Revision != current.CurrentRevision)
+                throw new InvalidOperationException("Редакция Dinext изменилась. Откройте конфликт заново.");
+            if (!ConfirmSourceClose(confirmDirtySource))
+                return null;
+            document.VerifyStructuralSource(pending.OriginalCheckpoint);
+            if (MppCheckpointStorage.ReadOpenContentDigest(planPath) != pending.OriginalSha256)
+                throw new InvalidDataException("Рабочий MPP изменился после создания черновика.");
+
+            var start = DateTime.ParseExact(saved.Start, "s", CultureInfo.InvariantCulture);
+            var finish = DateTime.ParseExact(saved.Finish, "s", CultureInfo.InvariantCulture);
+            var minutes = keepCurrent ? saved.WorkMinutes : current.LocalWorkMinutes;
+            var batchId = Guid.NewGuid();
+            var path = files.AssignmentCandidatePath(batchId);
+            processingStructureChange = true;
+            try
+            {
+                CloseLinkedPlan();
+                DisableEditing();
+                try
+                {
+                    var (candidate, native) = CreateAssignmentCandidate(path, pending.OriginalCheckpoint, pending.OriginalSha256,
+                        saved.TaskUid, saved.ResourceUid, start, finish, minutes);
+                    var command = ExchangeClient.PrepareManagedAssignmentResolution(snapshot, current, pending.RequestJson,
+                        batchId, Guid.NewGuid(), keepCurrent, native);
+                    journal.ResolveAssignmentConflict(pending.BatchId, batchId, candidate,
+                        MppCheckpointStorage.ReadContentDigest(path), command);
+                }
+                catch
+                {
+                    DeleteTemporaryFile(path);
+                    throw;
+                }
+                var receipt = ConfirmAssignment(journal.ReadPendingAssignment());
+                Offline = false;
+                return receipt;
+            }
+            finally
+            {
+                try { ReopenLinkedPlan(); }
+                finally { processingStructureChange = false; }
+            }
+        }
+
+        private AssignmentConflictPreview ReadAssignmentConflict(AssignmentEntry pending) =>
+            server.Run(() => server.Client.GetAssignmentConflictAsync(connection.ProjectId, connection.PlanId,
+                pending.BatchId, pending.RequestJson));
+
+        private AssignmentEntry RequireAssignmentConflict(Guid? batchId = null)
+        {
             if (files == null || processingStructureChange || !HasPath(application.ActiveProject, planPath))
                 throw new InvalidOperationException("Откройте рабочий MPP, к которому относится черновик назначения.");
             OpenLocal();
             AttachDocument();
             var pending = PendingAssignment;
-            if (pending?.BatchId != batchId || pending.ConflictCode == null)
+            if (pending?.ConflictCode == null || (batchId.HasValue && pending.BatchId != batchId.Value))
                 throw new InvalidOperationException("В журнале нет отклонённого черновика назначения.");
             document.VerifyStructuralSource(pending.OriginalCheckpoint);
-            journal.DiscardAssignment(batchId);
-            DeleteTemporaryFile(files.AssignmentCandidatePath(batchId));
+            return pending;
         }
 
         private void RecoverAssignment(bool offline, Func<bool> confirmDirtySource)
@@ -219,6 +296,8 @@ namespace Dinext.Project.AddIn
             journal.CompleteAssignment(pending.BatchId, verified.ReadCheckpoint());
             DeleteTemporaryFile(path);
             DeleteTemporaryFile(backup);
+            if (pending.SourceConflictBatchId is Guid sourceId)
+                DeleteTemporaryFile(files.AssignmentCandidatePath(sourceId));
             return receipt;
         }
 

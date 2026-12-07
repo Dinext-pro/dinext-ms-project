@@ -106,9 +106,50 @@ class TestManagedAssignment(FrappeTestCase):
             self.assertIn(updated, refreshed["assignmentOptions"])
             self.assertEqual(managed_assignment.apply_assignment(project, command), applied)
             self.assertEqual(managed.receipt(project, plan_id, intent["batchId"]), applied)
-            stale = json.dumps({**intent, "batchId": str(uuid4()), "opId": str(uuid4())})
+            stale_intent = {
+                **intent, "batchId": str(uuid4()), "opId": str(uuid4()),
+                "assignment": {**intent["assignment"], "units": 0.125, "workMinutes": 60},
+            }
+            stale = json.dumps(stale_intent)
             self.assertEqual(managed_assignment.apply_assignment(project, stale),
                              {"code": "stale_schedule_revision", "rejectedWithoutWrite": True})
+            preview = managed_assignment.assignment_conflict(project, stale)
+            self.assertEqual(preview, {
+                "batchId": stale_intent["batchId"], "taskId": intent["taskId"], "taskUid": 2, "resourceUid": 1,
+                "originalScheduleRevisionId": schedule_id,
+                "currentScheduleRevisionId": applied["scheduleRevisionId"], "currentRevision": applied["revision"],
+                "originalWorkMinutes": None, "localWorkMinutes": 60, "currentAssignment": created,
+                "canUseCurrent": True, "canUseLocal": True,
+            })
+            frappe.set_user("Administrator")
+            frappe.db.set_value("Worker", worker, "wuser", alternate, update_modified=False)
+            frappe.set_user(manager)
+            try:
+                changed_worker = managed_assignment.assignment_conflict(project, stale)
+                self.assertEqual(changed_worker, {
+                    **preview, "currentAssignment": None, "canUseCurrent": False, "canUseLocal": False,
+                })
+            finally:
+                frappe.set_user("Administrator")
+                frappe.db.set_value("Worker", worker, "wuser", manager, update_modified=False)
+                frappe.set_user(manager)
+            resolution = {
+                "scheduleRevisionId": applied["scheduleRevisionId"], "assignmentId": created["assignmentId"],
+                "expectedVersion": created["version"], "keepCurrent": True,
+            }
+            current_choice = {
+                **intent, "batchId": str(uuid4()), "opId": str(uuid4()), "resolution": resolution,
+            }
+            changed_version = json.dumps({
+                **current_choice, "resolution": {**resolution, "expectedVersion": "2030-06-10 18:00:00"},
+            })
+            self.assertEqual(managed_assignment.apply_assignment(project, changed_version),
+                             {"code": "assignment_conflict_changed", "rejectedWithoutWrite": True})
+            keep_current = json.dumps(current_choice)
+            kept = managed_assignment.apply_assignment(project, keep_current)
+            self.assertEqual(kept.get("assignment"), created, kept)
+            self.assertEqual(kept["scheduleRevisionId"], applied["scheduleRevisionId"])
+            self.assertEqual(managed_assignment.apply_assignment(project, keep_current), kept)
             self.assertEqual(managed_assignment.apply_assignment(project, json.dumps({**intent, "start": f"{day}T10:00:00"})),
                              {"code": "batch_id_reused"})
             expected = {"days": [{"date": str(day), "capacityHours": 8, "assignedHours": 10, "excessHours": 2}]}
@@ -127,6 +168,32 @@ class TestManagedAssignment(FrappeTestCase):
             self.assertEqual(archive[phase]["model"]["assignments"], [intent["assignment"]])
             self.assertEqual(archive[phase]["model"]["tasks"][1]["progress"]["workMinutes"], 240)
         self.assertNotIn("assignmentBindings", revision_schedule(project, applied["scheduleRevisionId"]))
+        frappe.set_user(manager)
+        try:
+            keep_local = json.dumps({
+                **stale_intent, "batchId": str(uuid4()), "opId": str(uuid4()),
+                "resolution": {**resolution, "keepCurrent": False},
+            })
+            adjusted = managed_assignment.apply_assignment(project, keep_local)
+            self.assertEqual(adjusted["assignment"]["assignmentId"], created["assignmentId"], adjusted)
+            self.assertEqual(adjusted["assignment"]["workMinutes"], 60)
+            self.assertNotEqual(adjusted["assignment"]["version"], created["version"])
+            self.assertNotEqual(adjusted["scheduleRevisionId"], applied["scheduleRevisionId"])
+            self.assertEqual(managed_assignment.apply_assignment(project, keep_local), adjusted)
+            stale_choice = {**current_choice, "batchId": str(uuid4()), "opId": str(uuid4())}
+            self.assertEqual(managed_assignment.apply_assignment(project, json.dumps(stale_choice)),
+                             {"code": "stale_schedule_revision", "rejectedWithoutWrite": True})
+            self.assertEqual(managed.receipt(project, plan_id, stale_choice["batchId"]), {"code": "receipt_missing"})
+            reopened = managed_assignment.assignment_conflict(project, stale)
+            self.assertEqual(reopened["currentAssignment"], adjusted["assignment"])
+            self.assertEqual(reopened["localWorkMinutes"], 60)
+        finally:
+            frappe.set_user("Administrator")
+        updated, _ = _read_revision(project, adjusted["scheduleRevisionId"], lock=False)
+        self.assertEqual(frappe.db.count("Project Workload Assignment", {"task": ("in", tasks)}), 1)
+        for phase in ("stored", "recalculated"):
+            self.assertEqual(updated[phase]["model"]["assignments"], [stale_intent["assignment"]])
+            self.assertEqual(updated[phase]["model"]["tasks"][1]["progress"]["workMinutes"], 60)
 
     def _publish_profile(self, *, allow_assignments=True):
         from dinext_msproject.api import profiles

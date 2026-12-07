@@ -354,6 +354,90 @@ public sealed class ExchangeClientTests
         Assert.Equal(new string('e', 64), choice.ResourceBinding);
     }
 
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task AssignmentConflictPreviewBelongsToTheFrozenPair(int currentResourceUid, bool keepCurrent)
+    {
+        const string projectId = "P / 001";
+        var batchId = Guid.NewGuid();
+        var scheduleId = Guid.NewGuid();
+        var currentScheduleId = Guid.NewGuid();
+        var revision = new string('b', 64);
+        var profile = PublishedProfile.Replace("\"mappings\":[", "\"allowAssignments\":true,\"mappings\":[")
+            .Replace("\"profile\":", $"\"rulesVersion\":\"{new string('a', 64)}\",\"profile\":");
+        var payload = ManagedSnapshotResponse(profile).Replace("\"r17\"", $"\"{revision}\"");
+        var transport = new Transport(_ => Reply(HttpStatusCode.OK, payload));
+        using var http = new HttpClient(transport);
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        var plan = await client.GetManagedSnapshotAsync(projectId, ManagedPlanId);
+        var native = new NativeAssignment { UniqueId = 23, TaskUniqueId = 17, ResourceUniqueId = 1, Units = 0.25, WorkMinutes = 120 };
+        var start = new DateTime(2030, 6, 10, 9, 0, 0);
+        var finish = new DateTime(2030, 6, 10, 17, 0, 0);
+        var command = ExchangeClient.PrepareManagedAssignment(plan, scheduleId, batchId, Guid.NewGuid(), "T-1", "Role",
+            start, finish, native, new string('d', 64));
+        payload = $$"""
+            {"message":{"batchId":"{{batchId}}","taskId":"T-1","taskUid":17,"resourceUid":1,
+              "originalScheduleRevisionId":"{{scheduleId}}","currentScheduleRevisionId":"{{currentScheduleId}}",
+              "currentRevision":"{{revision}}","originalWorkMinutes":null,"localWorkMinutes":120,
+              "currentAssignment":{"assignmentId":"A-1","version":"2030-06-10 18:00:00.123456","assignmentUid":23,
+                "taskUid":17,"resourceUid":{{currentResourceUid}},"start":"2030-06-10T09:00:00","finish":"2030-06-10T17:00:00",
+                "dateFrom":"2030-06-10","dateTo":"2030-06-10","workMinutes":180},"canUseCurrent":true,"canUseLocal":true } }
+            """;
+
+        if (currentResourceUid != native.ResourceUniqueId)
+        {
+            var error = await Assert.ThrowsAsync<ExchangeException>(() =>
+                client.GetAssignmentConflictAsync(projectId, ManagedPlanId, batchId, command));
+            Assert.Equal("invalid_assignment_conflict", error.Code);
+            return;
+        }
+        var preview = await client.GetAssignmentConflictAsync(projectId, ManagedPlanId, batchId, command);
+        Assert.Equal("/api/method/dinext_msproject.api.managed_assignment.assignment_conflict", transport.Uri!.AbsolutePath);
+        using var sent = JsonDocument.Parse(transport.Body!);
+        Assert.Equal(command, sent.RootElement.GetProperty("command").GetString());
+        Assert.Null(preview.OriginalWorkMinutes);
+        Assert.Equal(120, preview.LocalWorkMinutes);
+        Assert.Equal(180, preview.CurrentAssignment?.WorkMinutes);
+        Assert.True(preview.CanUseLocal);
+
+        var resolutionBatch = Guid.NewGuid();
+        var chosen = new NativeAssignment
+        {
+            UniqueId = native.UniqueId, TaskUniqueId = native.TaskUniqueId, ResourceUniqueId = native.ResourceUniqueId,
+            Units = keepCurrent ? 0.375 : 0.25, WorkMinutes = keepCurrent ? 180 : 120,
+        };
+        var resolved = ExchangeClient.PrepareManagedAssignmentResolution(plan, preview, command, resolutionBatch,
+            Guid.NewGuid(), keepCurrent, chosen);
+        using var resolutionJson = JsonDocument.Parse(resolved);
+        Assert.Equal(scheduleId, resolutionJson.RootElement.GetProperty("scheduleRevisionId").GetGuid());
+        var pinned = resolutionJson.RootElement.GetProperty("resolution");
+        Assert.Equal(currentScheduleId, pinned.GetProperty("scheduleRevisionId").GetGuid());
+        Assert.Equal(keepCurrent, pinned.GetProperty("keepCurrent").GetBoolean());
+        Assert.Equal(preview.CurrentAssignment!.Version, pinned.GetProperty("expectedVersion").GetString());
+
+        var installedVersion = keepCurrent ? preview.CurrentAssignment.Version : "2030-06-10 18:01:00.123456";
+        var installedSchedule = keepCurrent ? currentScheduleId : Guid.NewGuid();
+        payload = JsonSerializer.Serialize(new
+        {
+            message = new
+            {
+                batchId = resolutionBatch, revision, applied = 1, scheduleRevisionId = installedSchedule,
+                requestSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(resolved))).ToLowerInvariant(),
+                assignment = new
+                {
+                    assignmentId = "A-1", version = installedVersion, assignmentUid = 23, taskUid = 17, resourceUid = 1,
+                    start = "2030-06-10T09:00:00", finish = "2030-06-10T17:00:00", dateFrom = "2030-06-10",
+                    dateTo = "2030-06-10", workMinutes = chosen.WorkMinutes,
+                },
+            },
+        });
+        var receipt = await client.ApplyManagedAssignmentAsync(projectId, ManagedPlanId, resolutionBatch, resolved);
+        Assert.Equal(chosen.WorkMinutes, receipt.Assignment?.WorkMinutes);
+        Assert.Equal(installedSchedule, receipt.ScheduleRevisionId);
+    }
+
     [Fact]
     public async Task ReadsTheBoundTaskTypeSlotAndItsIndependentGrant()
     {

@@ -17,7 +17,7 @@ internal static partial class ManagedJournalSmoke
         var phase = phases[2];
         var restarting = phase == "resume";
         var stage = phases[3];
-        var offlineDraft = stage == "OfflineDraft" || stage == "OfflineConflict";
+        var offlineDraft = stage.StartsWith("Offline", StringComparison.Ordinal);
         var taskUid = (int)config["AssignmentTaskUid"];
         var resourceUid = (int)config["AssignmentResourceUid"];
         var directory = Path.GetDirectoryName(path);
@@ -40,7 +40,7 @@ internal static partial class ManagedJournalSmoke
             CheckCapacity((string)Call(service, "AssignSelectedTask", resourceUid, minutes, true, ""));
         }
 
-        void CheckCapacity(string result)
+        Dictionary<string, object> CheckCapacity(string result)
         {
             var response = serializer.Deserialize<Dictionary<string, object>>(result);
             var receipt = (Dictionary<string, object>)response["Receipt"];
@@ -60,6 +60,7 @@ internal static partial class ManagedJournalSmoke
             else
                 Check(!days.Any(), "Project confirmed the assignment at capacity without a warning", proof);
             File.WriteAllText(proofPath, result);
+            return assignment;
         }
 
         if (phase == "draft")
@@ -123,7 +124,7 @@ internal static partial class ManagedJournalSmoke
                     "Project installed the matching candidate using its stored receipt offline", proof);
             Check((string)Call(service, recoverOffline || offlineDraft ? "RefreshOnline" : "Open") == "Unchanged",
                 "reopened the working MPP in a new Project process", proof);
-            if (stage == "OfflineConflict")
+            if (stage.StartsWith("OfflineConflict", StringComparison.Ordinal))
             {
                 Check((string)Call(service, "PendingAssignmentConflict") == "stale_schedule_revision" && Count() == 0 &&
                     Shape() == File.ReadAllText(shapePath),
@@ -131,11 +132,28 @@ internal static partial class ManagedJournalSmoke
                 Check((string)Call(service, "RefreshOnline") == "Unchanged" &&
                     (string)Call(service, "PendingAssignmentConflict") == "stale_schedule_revision",
                     "refresh kept the conflict pending for an explicit decision", proof);
-                Call(service, "DiscardAssignmentConflict");
-                Check((string)Call(service, "PendingAssignmentState") == "" && Count() == 0 &&
-                    Shape() == File.ReadAllText(shapePath) && (string)Call(service, "CheckRecoveredAssignmentCapacity") == "",
-                    "explicit cancellation retired the draft without saving a duplicate assignment", proof);
-                return;
+                if (stage == "OfflineConflict")
+                {
+                    Call(service, "DiscardAssignmentConflict");
+                    Check((string)Call(service, "PendingAssignmentState") == "" && Count() == 0 &&
+                        Shape() == File.ReadAllText(shapePath) && (string)Call(service, "CheckRecoveredAssignmentCapacity") == "",
+                        "explicit cancellation retired the draft without saving a duplicate assignment", proof);
+                    return;
+                }
+
+                var preview = serializer.Deserialize<Dictionary<string, object>>((string)Call(service, "PreviewAssignmentConflict"));
+                var current = (Dictionary<string, object>)preview["CurrentAssignment"];
+                var serverMinutes = Convert.ToInt32(current["WorkMinutes"]);
+                Check(preview["OriginalWorkMinutes"] == null && Convert.ToInt32(preview["LocalWorkMinutes"]) == minutes &&
+                    serverMinutes == 180 && (bool)preview["CanUseCurrent"] && (bool)preview["CanUseLocal"],
+                    "compared the original, offline and current assignment in Project", proof);
+                var keepCurrent = stage == "OfflineConflictKeepCurrent";
+                if (keepCurrent)
+                    minutes = serverMinutes;
+                var resolved = CheckCapacity((string)Call(service, "ResolveAssignmentConflict", keepCurrent));
+                Check(Equals(resolved["AssignmentId"], current["AssignmentId"]) &&
+                    Equals(resolved["Version"], current["Version"]) == keepCurrent,
+                    "the decision used the existing assignment and applied the selected version", proof);
             }
             if (stage == "Prepared")
             {

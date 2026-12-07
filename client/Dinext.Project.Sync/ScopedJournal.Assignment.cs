@@ -19,10 +19,11 @@ public sealed class AssignmentEntry
     public BatchReceipt? Receipt { get; }
     public bool QueuedOffline { get; }
     public string? ConflictCode { get; }
+    public Guid? SourceConflictBatchId { get; }
 
     internal AssignmentEntry(Guid batchId, AssignmentState state, PlanCheckpoint originalCheckpoint,
         string originalSha256, PlanCheckpoint? candidateCheckpoint, string? candidateSha256, string? requestJson,
-        BatchReceipt? receipt, bool queuedOffline, string? conflictCode)
+        BatchReceipt? receipt, bool queuedOffline, string? conflictCode, Guid? sourceConflictBatchId)
     {
         BatchId = batchId;
         State = state;
@@ -34,6 +35,7 @@ public sealed class AssignmentEntry
         Receipt = receipt;
         QueuedOffline = queuedOffline;
         ConflictCode = conflictCode;
+        SourceConflictBatchId = sourceConflictBatchId;
     }
 }
 
@@ -151,8 +153,65 @@ public sealed partial class ScopedJournal
         Execute(connection, transaction, """
             UPDATE assignment_changes SET conflict_code = $code WHERE scope = $scope AND batch_id = $id
             """, ("$id", Id(batchId)), ("$code", code));
+        if (pending.SourceConflictBatchId is { } sourceId)
+        {
+            SetAssignmentState(connection, transaction, batchId, AssignmentState.Discarded);
+            var restored = Execute(connection, transaction, """
+                UPDATE assignment_changes SET conflict_code = $code, state = $submitted
+                WHERE scope = $scope AND batch_id = $id AND state = $discarded AND conflict_code IS NOT NULL
+                    AND receipt_json IS NULL
+                """, ("$id", Id(sourceId)), ("$code", code), ("$submitted", AssignmentState.Submitted),
+                ("$discarded", AssignmentState.Discarded));
+            if (restored != 1)
+                throw new JournalException("assignment_conflict_changed");
+        }
         return true;
     });
+
+    public void ResolveAssignmentConflict(Guid rejectedBatchId, Guid batchId, PlanCheckpoint candidate,
+        string candidateSha256, string frozenRequest)
+    {
+        RequireSha256(candidateSha256);
+        var resolved = ExchangeClient.ReadAssignmentIntent(Scope.ProjectId, ManagedPlanId, batchId, frozenRequest);
+        var decision = resolved.Resolution;
+        if (decision is null || resolved.SiteId != Scope.Site || resolved.UserId != Scope.User || batchId == rejectedBatchId)
+            throw new ArgumentException("The resolution must be a new command in the original scope.", nameof(frozenRequest));
+
+        Write((connection, transaction) =>
+        {
+            var rejected = RequireAssignment(connection, transaction, rejectedBatchId);
+            if (!rejected.QueuedOffline || rejected.ConflictCode is null || rejected.State != AssignmentState.Submitted ||
+                rejected.RequestJson is null)
+                throw new JournalException("assignment_conflict_changed");
+            var original = ExchangeClient.ReadAssignmentIntent(Scope.ProjectId, ManagedPlanId, rejectedBatchId, rejected.RequestJson);
+            if (resolved.TaskId != original.TaskId || resolved.RoleId != original.RoleId || resolved.OpId == original.OpId ||
+                resolved.ResourceBinding != original.ResourceBinding || resolved.ScheduleRevisionId != original.ScheduleRevisionId ||
+                resolved.Assignment.TaskUniqueId != original.Assignment.TaskUniqueId ||
+                resolved.Assignment.ResourceUniqueId != original.Assignment.ResourceUniqueId ||
+                (!decision.KeepCurrent && resolved.Assignment.WorkMinutes != original.Assignment.WorkMinutes))
+                throw new JournalException("assignment_conflict_changed");
+
+            var plan = ReadPlan(connection, transaction);
+            EnsureNoPendingSave(plan);
+            if (!plan.Checkpoint.Matches(rejected.OriginalCheckpoint) || candidate.Id == plan.Checkpoint.Id ||
+                candidate.Fingerprint == plan.Checkpoint.Fingerprint || candidateSha256 == rejected.OriginalSha256)
+                throw new JournalException("checkpoint_mismatch");
+
+            SetAssignmentState(connection, transaction, rejectedBatchId, AssignmentState.Discarded);
+            var inserted = Execute(connection, transaction, """
+                INSERT INTO assignment_changes
+                    (scope, batch_id, state, original_checkpoint, original_sha256, candidate_checkpoint,
+                    candidate_sha256, request_json, queued_offline, source_conflict_batch_id)
+                VALUES ($scope, $id, $state, $original, $originalSha, $candidate, $candidateSha, $request, 1, $source)
+                ON CONFLICT DO NOTHING
+                """, ("$id", Id(batchId)), ("$state", AssignmentState.CandidateSaved), ("$original", Pack(plan.Checkpoint)),
+                ("$originalSha", rejected.OriginalSha256), ("$candidate", Pack(candidate)), ("$candidateSha", candidateSha256),
+                ("$request", frozenRequest), ("$source", Id(rejectedBatchId)));
+            if (inserted != 1)
+                throw new JournalException("batch_key_conflict");
+            return true;
+        });
+    }
 
     public void RecordAssignmentReceipt(Guid batchId, BatchReceipt receipt) => Write((connection, transaction) =>
     {
@@ -207,8 +266,8 @@ public sealed partial class ScopedJournal
     {
         using var command = Command(connection, transaction, """
             SELECT batch_id, state, original_checkpoint, original_sha256, candidate_checkpoint, candidate_sha256,
-                request_json, receipt_json, queued_offline, conflict_code FROM assignment_changes WHERE scope = $scope AND
-                (($id IS NULL AND state < $completed) OR batch_id = $id)
+                request_json, receipt_json, queued_offline, conflict_code, source_conflict_batch_id
+            FROM assignment_changes WHERE scope = $scope AND (($id IS NULL AND state < $completed) OR batch_id = $id)
             """, ("$id", batchId is { } id ? Id(id) : null), ("$completed", AssignmentState.Completed));
         using var reader = command.ExecuteReader();
         if (!reader.Read())
@@ -218,7 +277,8 @@ public sealed partial class ScopedJournal
             reader.IsDBNull(4) ? null : Unpack<PlanCheckpoint>(reader.GetString(4)),
             reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.IsDBNull(7) ? null : Unpack<BatchReceipt>(reader.GetString(7)), reader.GetBoolean(8),
-            reader.IsDBNull(9) ? null : reader.GetString(9));
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.IsDBNull(10) ? null : Guid.Parse(reader.GetString(10)));
     }
 
     private void SetAssignmentState(SqliteConnection connection, SqliteTransaction transaction, Guid batchId,
@@ -256,5 +316,10 @@ public sealed partial class ScopedJournal
     private const string AssignmentConflictMigration = """
         ALTER TABLE assignment_changes ADD COLUMN conflict_code TEXT;
         PRAGMA user_version = 11;
+        """;
+
+    private const string AssignmentResolutionSourceMigration = """
+        ALTER TABLE assignment_changes ADD COLUMN source_conflict_batch_id TEXT;
+        PRAGMA user_version = 14;
         """;
 }

@@ -184,15 +184,7 @@ namespace Dinext.Project.AddIn
                 if (state == interruptAfter)
                     throw new IOException("Simulated interruption after assignment stage " + state);
             }, ConfirmSyntheticSource);
-            if (receipt == null)
-                return "";
-            string processed = "";
-            current.CheckAssignmentCapacities((confirmed, capacity) =>
-            {
-                if (confirmed.BatchId == receipt.BatchId)
-                    processed = SerializeAssignment(confirmed, capacity);
-            });
-            return processed;
+            return ReportAssignment(current, receipt);
         }
 
         public string CheckRecoveredAssignmentCapacity()
@@ -240,13 +232,41 @@ namespace Dinext.Project.AddIn
 
         public string PendingAssignmentConflict() => RequireHost().PendingAssignment?.ConflictCode ?? "";
 
+        public string PreviewAssignmentConflict() =>
+            new JavaScriptSerializer().Serialize(RequireAssignmentHost().PreviewAssignmentConflict());
+
+        public string ResolveAssignmentConflict(bool keepCurrent)
+        {
+            var current = RequireAssignmentHost();
+            var preview = current.PreviewAssignmentConflict();
+            return ReportAssignment(current, current.ResolveAssignmentConflict(preview, keepCurrent, ConfirmSyntheticSource));
+        }
+
         public void DiscardAssignmentConflict()
+        {
+            var current = RequireAssignmentHost();
+            var pending = current.PendingAssignment ?? throw new InvalidOperationException("There is no pending assignment.");
+            current.DiscardAssignmentConflict(pending.BatchId);
+        }
+
+        private ProjectJournalHost RequireAssignmentHost()
         {
             if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
                 throw new InvalidOperationException("Open the synthetic working MPP to resolve the assignment conflict.");
-            var current = RequireHost();
-            var pending = current.PendingAssignment ?? throw new InvalidOperationException("There is no pending assignment.");
-            current.DiscardAssignmentConflict(pending.BatchId);
+            return RequireHost();
+        }
+
+        private static string ReportAssignment(ProjectJournalHost current, Dinext.Project.Protocol.BatchReceipt receipt)
+        {
+            if (receipt == null)
+                return "";
+            string processed = "";
+            current.CheckAssignmentCapacities((confirmed, capacity) =>
+            {
+                if (confirmed.BatchId == receipt.BatchId)
+                    processed = SerializeAssignment(confirmed, capacity);
+            });
+            return processed;
         }
 
         private static string SerializeAssignment(Dinext.Project.Protocol.BatchReceipt receipt,

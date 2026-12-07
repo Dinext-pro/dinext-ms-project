@@ -4,9 +4,11 @@ import hashlib
 import hmac
 import json
 from collections import defaultdict
+from typing import TypedDict
 
 import frappe
 from frappe.model import get_permitted_fields
+from frappe.model.document import Document
 from frappe.utils import getdate
 
 from dinext_msproject import exchange, frappe_schedule, mpp_import, profile_service
@@ -20,7 +22,23 @@ _COMMAND_FIELDS = {
     "taskId", "roleId", "start", "finish", "assignment",
 }
 _ASSIGNMENT_FIELDS = {"uniqueId", "taskUniqueId", "resourceUniqueId", "units", "workMinutes", "actualWorkMinutes"}
+_RESOLUTION_FIELDS = {"scheduleRevisionId", "assignmentId", "expectedVersion", "keepCurrent"}
 _DOCTYPE = frappe_schedule.WORKLOAD_ASSIGNMENT
+
+
+class AssignmentConflictPreview(TypedDict):
+    batchId: str
+    taskId: str
+    taskUid: int
+    resourceUid: int
+    originalScheduleRevisionId: str
+    currentScheduleRevisionId: str
+    currentRevision: str
+    originalWorkMinutes: None
+    localWorkMinutes: int
+    currentAssignment: exchange.SavedAssignment | None
+    canUseCurrent: bool
+    canUseLocal: bool
 
 
 @frappe.whitelist(methods=["GET"])
@@ -131,8 +149,102 @@ def _assignment_options(project_id: str, revision: str, profile_hash: str, task_
 
 
 @frappe.whitelist(methods=["POST"])
+def assignment_conflict(project_id: str, command: str) -> AssignmentConflictPreview | dict[str, str]:
+    """Compare an authorized frozen addition with a saved assignment for the same pair."""
+    try:
+        intent, _ = _read_command(command)
+        _require_assignment_app()
+        store = _bound_store(project_id, intent["planId"])
+        project = store.read_project(project_id)
+        revision = store.revision(project.name)
+        current_id = frappe_schedule.current_schedule_revision_id(project.name, revision)
+        if current_id is None:
+            raise exchange.ExchangeError("stale_schedule_revision", 409)
+        base, _ = frappe_schedule._read_revision(
+            project.name, intent["scheduleRevisionId"], lock=False, frozen_export=True,
+        )
+        current, _ = frappe_schedule._read_revision(project.name, current_id, lock=False, allow_untracked_assignments=True)
+        native = intent["assignment"]
+        task_uid, resource_uid = native["taskUniqueId"], native["resourceUniqueId"]
+        if base["sourceRevision"] != intent["baseRevision"] or base["taskIds"].get(str(task_uid)) != intent["taskId"]:
+            raise exchange.ExchangeError("assignment_task_mismatch", 409)
+        if _native_assignment(base, task_uid, resource_uid) is not None:
+            raise exchange.ExchangeError("assignment_already_present", 409)
+
+        competing = _native_assignment(current, task_uid, resource_uid)
+        saved = current.get("assignmentBindings", {}).get(str(competing["uniqueId"])) if competing else None
+        document = _assignment_conflict_record(current, intent, saved) if saved else None
+        apply_current = apply_local = False
+        if (saved and competing is not None and document is not None and project.has_permission("write")
+                and _only_assignment_added(base, current, competing, saved)):
+            apply_current, apply_local = _assignment_conflict_permissions(project.name, intent, document, saved)
+        return {
+            "batchId": intent["batchId"], "taskId": intent["taskId"], "taskUid": task_uid, "resourceUid": resource_uid,
+            "originalScheduleRevisionId": intent["scheduleRevisionId"], "currentScheduleRevisionId": current_id,
+            "currentRevision": revision, "originalWorkMinutes": None, "localWorkMinutes": native["workMinutes"],
+            "currentAssignment": saved if document is not None else None,
+            "canUseCurrent": apply_current, "canUseLocal": apply_local,
+        }
+    except exchange.ExchangeError as error:
+        return _error(error)
+    except (frappe.PermissionError, frappe.DoesNotExistError):
+        frappe.clear_messages()
+        return _error(exchange.ExchangeError("assignment_not_accessible", 403))
+
+
+def _native_assignment(schedule: dict, task_uid: int, resource_uid: int) -> dict | None:
+    rows = schedule["stored"]["model"]["assignments"]
+    matches = [row for row in rows if row["taskUniqueId"] == task_uid and row["resourceUniqueId"] == resource_uid]
+    if len(matches) > 1:
+        raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
+    return matches[0] if matches else None
+
+
+def _only_assignment_added(base: dict, current: dict, native: dict, saved: exchange.SavedAssignment) -> bool:
+    if base["revisionId"] == current["revisionId"] or base["nativeProjection"]["tasks"] != current["nativeProjection"]["tasks"]:
+        return False
+    if saved["workMinutes"] != native["workMinutes"] or native["actualWorkMinutes"]:
+        return False
+    try:
+        _append_to_plan(base, {"assignment": native, "start": saved["start"], "finish": saved["finish"]})
+    except exchange.ExchangeError:
+        return False
+    bindings = {**base.get("assignmentBindings", {}), str(native["uniqueId"]): saved}
+    stable = ("projectId", "sourceSha256", "taskIds", "workerBindings", "profile", "manualSummaryProjection", "stored", "recalculated")
+    return bindings == current.get("assignmentBindings") and all(base.get(key) == current.get(key) for key in stable)
+
+
+def _assignment_conflict_record(schedule: dict, intent: dict, saved: exchange.SavedAssignment) -> Document | None:
+    try:
+        user = _assigned_user(schedule, intent, lock=False)
+    except (exchange.ExchangeError, frappe.PermissionError, frappe.DoesNotExistError):
+        frappe.clear_messages()
+        return None
+    document = frappe.get_doc(_DOCTYPE, saved["assignmentId"])
+    if (document.user == user and document.task == intent["taskId"] and str(document.modified) == saved["version"]):
+        return document
+    return None
+
+
+def _assignment_conflict_permissions(project_id: str, intent: dict, document: Document,
+                                     saved: exchange.SavedAssignment) -> tuple[bool, bool]:
+    from project_workload_assignment.project_workload_assignment.project_workload.core.types import WORKLOAD_FIXED_HOURS
+
+    try:
+        _require_assignment_profile(profile_service.resolve(project_id, "managed-plan", intent["profileId"]))
+    except exchange.ExchangeError:
+        return False, False
+    writable = set(get_permitted_fields(_DOCTYPE, permission_type="write"))
+    same_period = saved["start"] == intent["start"] and saved["finish"] == intent["finish"]
+    return True, bool(
+        same_period and document.role == intent["roleId"] and document.workload == WORKLOAD_FIXED_HOURS
+        and not document.task_dates and "wl_value" in writable and document.has_permission("write")
+    )
+
+
+@frappe.whitelist(methods=["POST"])
 def apply_assignment(project_id: str, command: str) -> exchange.Receipt | dict[str, str | bool]:
-    """Apply one approved addition produced by the managed MPP command."""
+    """Apply one approved addition or a versioned decision about an existing assignment."""
     writing = False
     receipt_checked = False
     try:
@@ -164,36 +276,36 @@ def apply_assignment(project_id: str, command: str) -> exchange.Receipt | dict[s
             if revision != intent["baseRevision"]:
                 raise exchange.ExchangeError("stale_revision", 409)
             project = _writable_project(store, project_id, intent, lock=True)
+            resolution = intent.get("resolution")
+            expected_schedule = resolution["scheduleRevisionId"] if resolution else intent["scheduleRevisionId"]
             current_id = frappe_schedule.current_schedule_revision_id(project_id, revision, lock=True)
-            if current_id != intent["scheduleRevisionId"]:
+            if current_id != expected_schedule:
                 raise exchange.ExchangeError("stale_schedule_revision", 409)
             schedule, source_file = frappe_schedule._read_revision(
                 project_id, current_id, lock=True, allow_untracked_assignments=True,
             )
-            native = intent["assignment"]
-            uid = str(native["uniqueId"])
             user = _assigned_user(schedule, intent)
-            _append_to_plan(schedule, intent)
-            assignment = _draft_assignment(intent, user)
-            workload = assignment.workload
-
-            writing = True
-            assignment.insert(ignore_permissions=False)
-            saved = _saved_assignment(assignment.name, intent, user, workload)
-            bindings = schedule.setdefault("assignmentBindings", {})
-            bindings[uid] = saved
-            projection = frappe_schedule._read_derived_projection(
-                store, project, schedule["taskIds"], bindings, allow_untracked_assignments=True,
-            )
-            if projection is None or projection["tasks"] != schedule["nativeProjection"]["tasks"]:
-                raise exchange.ExchangeError("schedule_projection_changed", 409)
-            if store.revision(project_id) != revision:
-                raise exchange.ExchangeError("schedule_projection_changed", 409)
-            archived = frappe_schedule._save_derived_revision(project_id, source_file, revision, projection, schedule)
+            if resolution:
+                assignment, saved = _prepare_assignment_resolution(project.name, schedule, intent, user)
+                if not resolution["keepCurrent"]:
+                    writing = True
+                    assignment.wl_value = intent["assignment"]["workMinutes"] / 60
+                    assignment.save(ignore_permissions=False)
+                    saved = _saved_assignment(assignment.name, intent, user, assignment.workload)
+                    current_id = _archive_assignment(store, project, schedule, source_file, revision, saved)
+            else:
+                _append_to_plan(schedule, intent)
+                assignment = _draft_assignment(intent, user)
+                workload = assignment.workload
+                writing = True
+                assignment.insert(ignore_permissions=False)
+                saved = _saved_assignment(assignment.name, intent, user, workload)
+                current_id = _archive_assignment(store, project, schedule, source_file, revision, saved)
             receipt: exchange.Receipt = {
                 "batchId": batch_id, "revision": revision, "applied": 1, "requestSha256": request_digest,
-                "assignment": saved, "scheduleRevisionId": archived["scheduleRevisionId"],
+                "assignment": saved, "scheduleRevisionId": current_id,
             }
+            writing = True
             store.save_receipt(project_id, batch_id, fingerprint, receipt, [op_id])
             return receipt
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
@@ -211,6 +323,54 @@ def apply_assignment(project_id: str, command: str) -> exchange.Receipt | dict[s
         if receipt_checked and 400 <= error.status < 500:
             response["rejectedWithoutWrite"] = True
         return response
+
+
+def _archive_assignment(store, project, schedule: dict, source_file: str, revision: str,
+                        saved: exchange.SavedAssignment) -> str:
+    bindings = schedule.setdefault("assignmentBindings", {})
+    bindings[str(saved["assignmentUid"])] = saved
+    projection = frappe_schedule._read_derived_projection(
+        store, project, schedule["taskIds"], bindings, allow_untracked_assignments=True,
+    )
+    if (projection is None or projection["tasks"] != schedule["nativeProjection"]["tasks"]
+            or store.revision(project.name) != revision):
+        raise exchange.ExchangeError("schedule_projection_changed", 409)
+    return frappe_schedule._save_derived_revision(project.name, source_file, revision, projection, schedule)["scheduleRevisionId"]
+
+
+def _prepare_assignment_resolution(project_id: str, schedule: dict, intent: dict, user: str):
+    from project_workload_assignment.project_workload_assignment.project_workload.core.types import WORKLOAD_FIXED_HOURS
+
+    resolution, native = intent["resolution"], intent["assignment"]
+    base, _ = frappe_schedule._read_revision(project_id, intent["scheduleRevisionId"], lock=False, frozen_export=True)
+    existing = _native_assignment(schedule, native["taskUniqueId"], native["resourceUniqueId"])
+    saved = schedule.get("assignmentBindings", {}).get(str(native["uniqueId"]))
+    if (not existing or not saved or saved["assignmentId"] != resolution["assignmentId"]
+            or saved["version"] != resolution["expectedVersion"]
+            or existing["uniqueId"] != native["uniqueId"]
+            or saved["start"] != intent["start"] or saved["finish"] != intent["finish"]
+            or not _only_assignment_added(base, schedule, existing, saved)):
+        raise exchange.ExchangeError("assignment_conflict_changed", 409)
+    document = frappe.get_doc(_DOCTYPE, saved["assignmentId"], for_update=True)
+    if str(document.modified) != saved["version"] or document.task != intent["taskId"] or document.user != user:
+        raise exchange.ExchangeError("assignment_conflict_changed", 409)
+    if resolution["keepCurrent"]:
+        if native != existing:
+            raise exchange.ExchangeError("assignment_conflict_changed", 409)
+        return document, saved
+
+    if not document.has_permission("write") or "wl_value" not in get_permitted_fields(_DOCTYPE, permission_type="write"):
+        raise exchange.ExchangeError("native_write_forbidden", 403)
+    if document.role != intent["roleId"] or document.workload != WORKLOAD_FIXED_HOURS or document.task_dates:
+        raise exchange.ExchangeError("assignment_conflict_changed", 409)
+    delta = native["workMinutes"] - existing["workMinutes"]
+    for phase in ("stored", "recalculated"):
+        model, tasks, positions = mpp_import._model(schedule[phase])
+        for progress, work in _planned_work_updates(tasks, positions, native["taskUniqueId"], delta):
+            progress["workMinutes"] = work
+        index = model["assignments"].index(existing)
+        model["assignments"][index] = native
+    return document, saved
 
 
 def _matched_assignment_receipt(store, project_id, batch_id, fingerprint) -> exchange.Receipt | None:
@@ -236,7 +396,7 @@ def _read_command(command: str) -> tuple[dict, str]:
         digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
     except (ValueError, TypeError, RecursionError) as error:
         raise exchange.ExchangeError("invalid_assignment_command", 422) from error
-    if (not isinstance(intent, dict) or set(intent) - {"resourceBinding"} != _COMMAND_FIELDS
+    if (not isinstance(intent, dict) or set(intent) - {"resourceBinding", "resolution"} != _COMMAND_FIELDS
             or type(intent["schemaVersion"]) is not int or intent["schemaVersion"] != 1
             or type(intent["profileVersion"]) is not int or intent["profileVersion"] < 1
             or ("resourceBinding" in intent and not _is_digest(intent["resourceBinding"]))
@@ -244,6 +404,16 @@ def _read_command(command: str) -> tuple[dict, str]:
         raise exchange.ExchangeError("invalid_assignment_command", 422)
     for key in ("planId", "batchId", "opId", "scheduleRevisionId"):
         exchange._uuid(intent[key])
+    if "resolution" in intent:
+        resolution = intent["resolution"]
+        if (not isinstance(resolution, dict) or set(resolution) != _RESOLUTION_FIELDS
+                or type(resolution["keepCurrent"]) is not bool or "resourceBinding" not in intent):
+            raise exchange.ExchangeError("invalid_assignment_command", 422)
+        exchange._uuid(resolution["scheduleRevisionId"])
+        exchange._identifier(resolution["assignmentId"], "invalid_assignment_id")
+        exchange._identifier(resolution["expectedVersion"], "invalid_assignment_version")
+        if resolution["scheduleRevisionId"] == intent["scheduleRevisionId"]:
+            raise exchange.ExchangeError("invalid_assignment_command", 422)
     profile_service._validate_id(intent["profileId"])
     exchange._identifier(intent["taskId"], "invalid_task_id")
     exchange._identifier(intent["roleId"], "invalid_assignment_role")
@@ -262,14 +432,14 @@ def _read_command(command: str) -> tuple[dict, str]:
     return intent, digest
 
 
-def _assigned_user(schedule: dict, intent: dict) -> str:
+def _assigned_user(schedule: dict, intent: dict, *, lock: bool = True) -> str:
     native = intent["assignment"]
     if schedule["taskIds"].get(str(native["taskUniqueId"])) != intent["taskId"]:
         raise exchange.ExchangeError("assignment_task_mismatch", 409)
     binding = schedule["workerBindings"].get(str(native["resourceUniqueId"]))
     if not binding or binding["kind"] != "worker":
         raise exchange.ExchangeError("assignment_worker_unbound", 409)
-    worker = frappe.get_doc("Worker", binding["workerId"], for_update=True)
+    worker = frappe.get_doc("Worker", binding["workerId"], for_update=lock)
     worker.check_permission("read")
     if not worker.wuser:
         raise exchange.ExchangeError("assignment_worker_unbound", 409)
@@ -327,7 +497,7 @@ def _planned_work_updates(tasks: dict, positions: dict, uid: int, minutes: int) 
         visited.add(uid)
         progress = tasks[uid]["progress"]
         work = progress["workMinutes"]
-        if (work is None or work < 0 or work + minutes > 2**31 - 1
+        if (work is None or work < 0 or not 0 <= work + minutes <= 2**31 - 1
                 or progress["actualWorkMinutes"] not in (None, 0) or progress["percentWorkComplete"] not in (None, 0)):
             raise exchange.ExchangeError("assignment_schedule_unsupported", 422)
         updates.append((progress, work + minutes))

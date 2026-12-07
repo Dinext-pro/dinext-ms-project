@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
 using Xunit;
@@ -202,6 +203,69 @@ public sealed class ScopedAssignmentTests : IDisposable
         Assert.Equal(AssignmentState.Submitted, Journal.ReadPendingAssignment()?.State);
         Assert.Null(Journal.ReadPendingAssignment()?.ConflictCode);
         Assert.Throws<JournalException>(() => Journal.DiscardAssignment(batchId));
+    }
+
+    [Fact]
+    public async Task KeepCurrentPreservesTheOfflineDraftIfTheServerChangesAgainAfterRestart()
+    {
+        var journal = Journal;
+        journal.Initialize(original);
+        journal.BeginAssignment(batchId, original, OriginalSha, queuedOffline: true);
+        journal.SaveAssignmentCandidate(batchId, candidate, CandidateSha, Command());
+        var postStatus = HttpStatusCode.Conflict;
+        var postCode = "stale_schedule_revision";
+        using var http = new HttpClient(new Transport(request => Task.FromResult(request.Method == HttpMethod.Get
+            ? ServerError(HttpStatusCode.NotFound, "receipt_missing")
+            : ServerError(postStatus, postCode))));
+        var client = new ExchangeClient(http, new Uri("http://localhost:8000/"));
+        await Assert.ThrowsAsync<ExchangeException>(() => new ManagedAssignmentOutbox(journal, client).SendAsync());
+
+        var replacementBatch = Guid.NewGuid();
+        var replacementCheckpoint = new PlanCheckpoint(Guid.NewGuid(), new string('8', 64));
+        var replacementSha = new string('9', 64);
+        var request = JsonNode.Parse(Command())!.AsObject();
+        request["batchId"] = replacementBatch;
+        request["opId"] = Guid.NewGuid();
+        request["resolution"] = new JsonObject
+        {
+            ["scheduleRevisionId"] = nextScheduleId, ["assignmentId"] = "PWA-001",
+            ["expectedVersion"] = "2027-02-22 13:01:00", ["keepCurrent"] = true,
+        };
+        request["assignment"]!["resourceUniqueId"] = 9;
+        Assert.Throws<JournalException>(() => journal.ResolveAssignmentConflict(batchId, replacementBatch,
+            replacementCheckpoint, replacementSha, request.ToJsonString()));
+        Assert.Equal("stale_schedule_revision", Journal.ReadPendingAssignment()?.ConflictCode);
+
+        request["assignment"]!["resourceUniqueId"] = 8;
+        request["assignment"]!["workMinutes"] = 180;
+        journal.ResolveAssignmentConflict(batchId, replacementBatch, replacementCheckpoint, replacementSha, request.ToJsonString());
+        var reopened = Journal;
+        var pending = Assert.IsType<AssignmentEntry>(reopened.ReadPendingAssignment());
+        Assert.Equal(replacementBatch, pending.BatchId);
+        Assert.Equal(AssignmentState.CandidateSaved, pending.State);
+        Assert.Equal(replacementCheckpoint.Id, pending.CandidateCheckpoint?.Id);
+        Assert.Equal(replacementSha, pending.CandidateSha256);
+        Assert.True(pending.QueuedOffline);
+        Assert.Equal(AssignmentState.Discarded, reopened.ReadAssignment(batchId)?.State);
+        Assert.Equal(RecoveryResult.Unchanged, reopened.Recover(original));
+        Assert.Empty(reopened.ReadAssignmentsAwaitingCapacity());
+
+        postStatus = HttpStatusCode.ServiceUnavailable;
+        postCode = "exchange_busy";
+        await Assert.ThrowsAsync<ExchangeException>(() => new ManagedAssignmentOutbox(reopened, client).SendAsync());
+        Assert.Equal(replacementBatch, Journal.ReadPendingAssignment()?.BatchId);
+        Assert.Equal(AssignmentState.Submitted, Journal.ReadPendingAssignment()?.State);
+
+        postStatus = HttpStatusCode.Conflict;
+        postCode = "stale_revision";
+        await Assert.ThrowsAsync<ExchangeException>(() => new ManagedAssignmentOutbox(Journal, client).SendAsync());
+        var restored = Assert.IsType<AssignmentEntry>(Journal.ReadPendingAssignment());
+        Assert.Equal(batchId, restored.BatchId);
+        Assert.Equal(candidate.Id, restored.CandidateCheckpoint?.Id);
+        Assert.Equal(Command(), restored.RequestJson);
+        Assert.Equal("stale_revision", restored.ConflictCode);
+        Assert.Equal(AssignmentState.Discarded, Journal.ReadAssignment(replacementBatch)?.State);
+        Assert.Equal(RecoveryResult.Unchanged, Journal.Recover(original));
     }
 
     private static HttpResponseMessage ServerError(HttpStatusCode status, string code, bool rejectedWithoutWrite = false) => new(status)

@@ -46,6 +46,22 @@ public sealed class AssignmentChoice
     public string? ResourceBinding { get; set; }
 }
 
+public sealed class AssignmentConflictPreview
+{
+    public Guid BatchId { get; set; }
+    public string TaskId { get; set; } = "";
+    public int TaskUid { get; set; }
+    public int ResourceUid { get; set; }
+    public Guid OriginalScheduleRevisionId { get; set; }
+    public Guid CurrentScheduleRevisionId { get; set; }
+    public string CurrentRevision { get; set; } = "";
+    public int? OriginalWorkMinutes { get; set; }
+    public int LocalWorkMinutes { get; set; }
+    public SavedAssignment? CurrentAssignment { get; set; }
+    public bool CanUseCurrent { get; set; }
+    public bool CanUseLocal { get; set; }
+}
+
 public sealed class AssignmentCapacityDay
 {
     public string Date { get; set; } = "";
@@ -151,6 +167,73 @@ public sealed partial class ExchangeClient
         return ConfirmAssignmentReceipt(receipt, intent, frozenCommand);
     }
 
+    public async Task<AssignmentConflictPreview> GetAssignmentConflictAsync(string projectId, Guid planId, Guid batchId,
+        string frozenCommand, CancellationToken token = default)
+    {
+        var intent = ReadAssignmentIntent(projectId, planId, batchId, frozenCommand);
+        var body = new Dictionary<string, string> { ["project_id"] = projectId, ["command"] = frozenCommand };
+        var result = await SendAsync<AssignmentConflictPreview>(HttpMethod.Post, "managed_assignment.assignment_conflict",
+            body, token).ConfigureAwait(false);
+        if (!MatchesAssignmentConflict(result, intent))
+            throw new ExchangeException(502, "invalid_assignment_conflict");
+        return result;
+    }
+
+    public static string PrepareManagedAssignmentResolution(ManagedPlanSnapshot plan, AssignmentConflictPreview preview,
+        string rejectedCommand, Guid batchId, Guid operationId, bool keepCurrent, NativeAssignment candidate)
+    {
+        if (plan?.Snapshot is null || preview is null || candidate is null)
+            throw new ArgumentException("A current plan, a conflict preview and a candidate are required.");
+        var intent = ReadAssignmentIntent(plan.Snapshot.ProjectId, plan.PlanId, preview.BatchId, rejectedCommand);
+        ValidateManagedSnapshot(plan, plan.Snapshot.ProjectId, plan.PlanId);
+        var profile = plan.EffectiveProfile;
+        if (!MatchesAssignmentConflict(preview, intent) || preview.CurrentAssignment is not { } saved ||
+            (keepCurrent ? !preview.CanUseCurrent : !preview.CanUseLocal) ||
+            plan.Snapshot.Revision != preview.CurrentRevision || !plan.CanWriteProject || !profile.Profile.AllowAssignments ||
+            intent.SiteId != plan.SiteId || intent.UserId != plan.UserId || intent.ProfileId != profile.ProfileId ||
+            intent.ResourceBinding is null || batchId == intent.BatchId || operationId == intent.OpId ||
+            candidate.TaskUniqueId != saved.TaskUid || candidate.ResourceUniqueId != saved.ResourceUid ||
+            candidate.UniqueId != saved.AssignmentUid ||
+            candidate.WorkMinutes != (keepCurrent ? saved.WorkMinutes : preview.LocalWorkMinutes) ||
+            !plan.Snapshot.Tasks.Any(task => task.TaskId == intent.TaskId))
+            throw new ArgumentException("The choice or candidate does not match the assignment conflict.");
+
+        intent.BatchId = batchId;
+        intent.OpId = operationId;
+        intent.ProfileVersion = profile.ProfileVersion;
+        intent.ProfileHash = profile.ProfileHash;
+        intent.BaseRevision = preview.CurrentRevision;
+        intent.Start = saved.Start;
+        intent.Finish = saved.Finish;
+        intent.Assignment = candidate;
+        intent.Resolution = new AssignmentResolution
+        {
+            ScheduleRevisionId = preview.CurrentScheduleRevisionId, AssignmentId = saved.AssignmentId,
+            ExpectedVersion = saved.Version, KeepCurrent = keepCurrent,
+        };
+        ValidateAssignmentIntent(intent, plan.PlanId, batchId);
+        return JsonSerializer.Serialize(intent, Json);
+    }
+
+    private static bool MatchesAssignmentConflict(AssignmentConflictPreview result, AssignmentIntent intent)
+    {
+        var native = intent.Assignment;
+        var current = result.CurrentAssignment;
+        return result.BatchId == intent.BatchId && result.TaskId == intent.TaskId && result.TaskUid == native.TaskUniqueId &&
+            result.ResourceUid == native.ResourceUniqueId && result.OriginalScheduleRevisionId == intent.ScheduleRevisionId &&
+            result.CurrentScheduleRevisionId != Guid.Empty && ProfileDigest.IsMatch(result.CurrentRevision ?? "") &&
+            result.OriginalWorkMinutes is null && result.LocalWorkMinutes == native.WorkMinutes &&
+            (current is null || ComparableAssignment(current, native)) &&
+            (!result.CanUseCurrent || current is not null && result.CurrentScheduleRevisionId != intent.ScheduleRevisionId) &&
+            (!result.CanUseLocal || result.CanUseCurrent && current?.Start == intent.Start && current?.Finish == intent.Finish);
+    }
+
+    private static bool ComparableAssignment(SavedAssignment saved, NativeAssignment local) =>
+        CatalogSnapshot.ValidValue(saved.AssignmentId) && CatalogSnapshot.ValidValue(saved.Version) && saved.AssignmentUid > 0 &&
+        saved.TaskUid == local.TaskUniqueId && saved.ResourceUid == local.ResourceUniqueId && saved.WorkMinutes > 0 &&
+        ReadAssignmentTime(saved.Start, out var start) && ReadAssignmentTime(saved.Finish, out var finish) && start < finish &&
+        saved.DateFrom == saved.Start.Substring(0, 10) && saved.DateTo == saved.Finish.Substring(0, 10);
+
     public async Task<BatchReceipt?> GetManagedAssignmentReceiptAsync(string projectId, Guid planId, Guid batchId,
         string frozenCommand, CancellationToken token = default)
     {
@@ -197,6 +280,10 @@ public sealed partial class ExchangeClient
             native.ResourceUniqueId <= 0 || native.WorkMinutes <= 0 || native.ActualWorkMinutes != 0 ||
             !(native.Units > 0 && native.Units <= int.MaxValue))
             throw new ArgumentException("The frozen assignment does not match the managed plan and batch.");
+        if (intent.Resolution is { } resolution && (intent.ResourceBinding is null ||
+            resolution.ScheduleRevisionId == Guid.Empty || resolution.ScheduleRevisionId == intent.ScheduleRevisionId ||
+            !CatalogSnapshot.ValidValue(resolution.AssignmentId) || !CatalogSnapshot.ValidValue(resolution.ExpectedVersion)))
+            throw new ArgumentException("The frozen decision does not identify the current assignment.");
     }
 
     private static bool ReadAssignmentTime(string value, out DateTime date) =>
@@ -214,6 +301,11 @@ public sealed partial class ExchangeClient
             assignment.ResourceUid != native.ResourceUniqueId || assignment.WorkMinutes != native.WorkMinutes ||
             assignment.Start != intent.Start || assignment.Finish != intent.Finish ||
             assignment.DateFrom != intent.Start.Substring(0, 10) || assignment.DateTo != intent.Finish.Substring(0, 10))
+            throw new ExchangeException(409, "assignment_receipt_mismatch");
+        if (intent.Resolution is { } resolution && (assignment.AssignmentId != resolution.AssignmentId ||
+            (resolution.KeepCurrent
+                ? revision != resolution.ScheduleRevisionId || assignment.Version != resolution.ExpectedVersion
+                : revision == resolution.ScheduleRevisionId || assignment.Version == resolution.ExpectedVersion)))
             throw new ExchangeException(409, "assignment_receipt_mismatch");
         return receipt;
     }
@@ -239,5 +331,16 @@ public sealed partial class ExchangeClient
         public string Start { get; set; } = "";
         public string Finish { get; set; } = "";
         public NativeAssignment Assignment { get; set; } = null!;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public AssignmentResolution? Resolution { get; set; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed class AssignmentResolution
+    {
+        public Guid ScheduleRevisionId { get; set; }
+        public string AssignmentId { get; set; } = "";
+        public string ExpectedVersion { get; set; } = "";
+        public bool KeepCurrent { get; set; }
     }
 }
