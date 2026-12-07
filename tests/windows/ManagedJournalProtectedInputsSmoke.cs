@@ -12,6 +12,75 @@ using MSP = Microsoft.Office.Interop.MSProject;
 
 internal static partial class ManagedJournalSmoke
 {
+    private const string ExternalExportTitle = "U10 standalone title";
+    private const string ExternalCheckpointText = "U10 outside the journal";
+
+    private static void ChangeExternalVerifiedFile(MSP.Application app, string path, Dictionary<string, object> config,
+        List<string> proof, bool afterCheckpoint)
+    {
+        Check(!app.ActiveProject.ReadOnly && File.Exists(JournalConnectionPath(path)) == afterCheckpoint &&
+            string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")),
+            "U10 the writable synthetic MPP had the expected binding and no process OAuth token", proof);
+        var titleKey = afterCheckpoint ? "EditedTaskTitle" : "FixtureTaskTitle";
+        var title = (string)config[titleKey];
+        var row = app.ActiveProject.Tasks.Cast<MSP.Task>().Single(task => task?.Name == title);
+        var uid = row.UniqueID;
+        var saved = ReadSavedBytes(path);
+        if (afterCheckpoint)
+            row.Text19 = ExternalCheckpointText;
+        else
+            row.Name = ExternalExportTitle;
+        Check(app.FileSave() && !ReadSavedBytes(path).SequenceEqual(saved) &&
+            app.FileCloseEx(Save: Discard) &&
+            app.FileOpenEx(Name: path, ReadOnly: true, NoAuto: true, DoNotLoadFromEnterprise: true),
+            "U10 saved the standalone change and reopened it from disk", proof);
+        row = Ready(() => app.ActiveProject.Tasks.get_UniqueID(uid));
+        Check(row != null && (afterCheckpoint ? row.Text19 == ExternalCheckpointText : row.Name == ExternalExportTitle),
+            "U10 read the externally saved value with Dinext unloaded", proof);
+    }
+
+    private static void CheckExternalVerifiedFile(MSP.Application app, string path, object service,
+        Dictionary<string, object> config, List<string> proof, bool afterCheckpoint)
+    {
+        var title = afterCheckpoint ? (string)config["EditedTaskTitle"] : ExternalExportTitle;
+        var row = app.ActiveProject.Tasks.Cast<MSP.Task>().Single(task => task?.Name == title);
+        var uid = row.UniqueID;
+        var binding = JournalConnectionPath(path);
+        var originalBinding = afterCheckpoint ? File.ReadAllBytes(binding) : null;
+        Check(!app.ActiveProject.ReadOnly && (afterCheckpoint ? row.Text19 == ExternalCheckpointText : !File.Exists(binding)),
+            "U10 Project opened the writable copy containing the change saved outside Dinext", proof);
+        Call(service, "ShowGantt");
+        var saved = ReadSavedBytes(path);
+        bool BindingPreserved() => afterCheckpoint ? File.ReadAllBytes(binding).SequenceEqual(originalBinding) : !File.Exists(binding);
+        var reason = afterCheckpoint ? $"Текстовые поля задач MPP изменились вне журнала. UID {uid}." :
+            Path.GetFileName(path).StartsWith("internal-schedule-", StringComparison.OrdinalIgnoreCase)
+                ? "Сохранённый график отличается от выданного MPP"
+                : "working_mpp_not_found";
+        Reject(reason, () => Call(service, afterCheckpoint ? "OpenOffline" : "Open"));
+        proof.Add("U10 the changed copy was denied managed admission: " + reason);
+        foreach (var command in new[] { "Save", "Freeze", "Deliver" })
+            Reject("Open the synthetic MPP journal first.", () => Call(service, command));
+        Check(ReadSavedBytes(path).SequenceEqual(saved) && BindingPreserved(),
+            "U10 admission and journal commands left the file and binding as they were", proof);
+
+        if (afterCheckpoint)
+        {
+            var copy = Path.Combine(Path.GetDirectoryName(path), "u10-unverified-save-as.mpp");
+            Check(!File.Exists(copy), "U10 started with a fresh Save As path", proof);
+            bool? nativeSave = null;
+            TryNative(() => nativeSave = app.FileSave());
+            TryNative(() => app.FileSaveAs(Name: copy, Format: MSP.PjFileFormat.pjMPP));
+            Check(nativeSave != true && !File.Exists(copy) && IsActive(app, path) && ReadSavedBytes(path).SequenceEqual(saved),
+                "U10 native Save and Save As were refused for the externally modified linked MPP", proof);
+        }
+        Check(app.FileCloseEx(Save: Discard) &&
+            app.FileOpenEx(Name: path, ReadOnly: true, NoAuto: true, DoNotLoadFromEnterprise: true),
+            "U10 closed without saving and reopened the external file", proof);
+        row = Ready(() => app.ActiveProject.Tasks.get_UniqueID(uid));
+        Check(row?.Name == title && (!afterCheckpoint || row.Text19 == ExternalCheckpointText) && BindingPreserved(),
+            "U10 reopened the standalone value with the same journal binding state", proof);
+    }
+
     private static void CheckProtectedInputs(MSP.Application app, string path, object service,
         Dictionary<string, object> config, List<string> proof, int processId)
     {

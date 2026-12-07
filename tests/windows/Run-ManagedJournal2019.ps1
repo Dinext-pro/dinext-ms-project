@@ -286,12 +286,18 @@ function Invoke-ExternalFileProbe([string] $change) {
     if ((Test-Path $registration) -or (Test-Path $machine) -or (Test-Path $machine32)) {
         throw 'The probe must edit the external file without a registered Dinext add-in.'
     }
-    if ((Invoke-NativeProbe "external-$change" $draft) -ne 0) {
-        throw "The isolated $change edit did not persist."
+    $workingToken = $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN
+    try {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        if ((Invoke-NativeProbe "external-$change" $draft) -ne 0) {
+            throw "The isolated $change edit did not persist."
+        }
+    } finally {
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $workingToken
     }
     Register-TestAddIn
     if ((Invoke-NativeProbe "working-external-$change" $draft) -ne 0) {
-        throw "The journal admitted an external $change edit."
+        throw "Could not verify rejection of the external $change edit."
     }
 }
 function Set-U12ConcurrentTitle {
@@ -475,9 +481,15 @@ try {
         $managedExit = Invoke-NativeProbe 'working-protected-inputs' $draft
         if ($managedExit -ne 0) { throw 'The protected input probe failed.' }
     } elseif ($VerifiedExport) {
+        Invoke-ExternalFileProbe 'verified-export'
+        Copy-Item -LiteralPath $OwnedSchedule -Destination $draft -Force
         $managedExit = Invoke-NativeProbe 'working-verified-export' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind and exchange the verified download.' }
         $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $checkpointCopy = Join-Path $out 'verified-checkpoint.mpp'
+        Copy-Item -LiteralPath $draft -Destination $checkpointCopy
+        Invoke-ExternalFileProbe 'verified-checkpoint'
+        Copy-Item -LiteralPath $checkpointCopy -Destination $draft -Force
         $offlineExit = Invoke-NativeProbe 'working-verified-export-offline' $draft
         if ($offlineExit -ne 0) { throw 'The verified download did not reopen with its journal.' }
     } elseif ($OwnedSchedule) {

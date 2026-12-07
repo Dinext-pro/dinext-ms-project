@@ -58,6 +58,9 @@ internal static partial class ManagedJournalSmoke
             }
             else if (args[0] == "standalone")
                 RunStandalone(app, planPath, proof);
+            else if (args[0] == "external-verified-export" || args[0] == "external-verified-checkpoint")
+                ChangeExternalVerifiedFile(app, planPath, ReadProbeConfiguration(), proof,
+                    afterCheckpoint: args[0] == "external-verified-checkpoint");
             else if (args[0] == "external-text" || args[0] == "external-scope" || args[0] == "external-lookup")
                 ChangeExternalFile(app, args[0], proof);
             else if (args[0].StartsWith("working-", StringComparison.Ordinal))
@@ -322,8 +325,13 @@ internal static partial class ManagedJournalSmoke
             CheckExternalFileRejection(path, service, mode, proof);
             return;
         }
-        var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
-            File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        var config = ReadProbeConfiguration();
+        if (mode == "working-external-verified-export" || mode == "working-external-verified-checkpoint")
+        {
+            CheckExternalVerifiedFile(app, path, service, config, proof,
+                afterCheckpoint: mode == "working-external-verified-checkpoint");
+            return;
+        }
         if (mode == "working-protected-inputs")
         {
             CheckProtectedInputs(app, path, service, config, proof, processId);
@@ -784,8 +792,8 @@ internal static partial class ManagedJournalSmoke
         {
             Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
                 (string)Call(service, "OpenOfflineWithoutTransport") == "Unchanged" &&
-                app.ActiveProject.Tasks.Cast<MSP.Task>().Any(task => task?.Name == editedTitle &&
-                    (expectedType == null || task.Text12 == expectedType)),
+                Ready(() => app.ActiveProject.Tasks.Cast<MSP.Task>().Any(task => task?.Name == editedTitle &&
+                    (expectedType == null || task.Text12 == expectedType))),
                 "the cold Project process reopened the saved file and its journal with HTTP transport disabled", proof);
             return;
         }
@@ -810,8 +818,8 @@ internal static partial class ManagedJournalSmoke
         Check(app.FileCloseEx(Save: Discard) && app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true),
             "reopened the verified download after discarding the unsaved edit", proof);
         Call(service, "ShowGantt");
-        target = app.ActiveProject.Tasks.get_UniqueID(uid);
-        Check((string)Call(service, "Open") == "Unchanged" && !app.ActiveProject.RemoveFileProperties &&
+        target = Ready(() => app.ActiveProject.Tasks.get_UniqueID(uid));
+        Check((string)Call(service, "Open") == "Unchanged" && Ready(() => !app.ActiveProject.RemoveFileProperties) &&
             File.Exists(JournalConnectionPath(path)) && !ReadSavedBytes(path).SequenceEqual(original),
             "personal OAuth resolved the project and tasks and wrote the first native checkpoint", proof);
         if (expectedType != null)
@@ -1461,6 +1469,10 @@ internal static partial class ManagedJournalSmoke
 
     private static object Call(object instance, string name, params object[] args) =>
         Ready(() => instance.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, instance, args));
+
+    private static Dictionary<string, object> ReadProbeConfiguration() =>
+        new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+            File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
 
     private static MSP.Task Task(MSP.Application app) => app.ActiveProject.Tasks.get_UniqueID(Uid);
 
