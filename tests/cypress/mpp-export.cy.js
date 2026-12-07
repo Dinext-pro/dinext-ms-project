@@ -44,9 +44,16 @@ describe('OAuth MPP export from the task tree', () => {
     cy.contains('button', 'Export MPP', {timeout: 90000}).should('be.visible');
   }
 
-  function openExport(options = false) {
+  function openExport({options = false, slowOpening = false} = {}) {
     configureOAuth();
     visitTaskTree();
+    if (slowOpening) {
+      cy.document().then(document => {
+        const style = document.createElement('style');
+        style.textContent = '.modal-backdrop.fade { transition-duration: 2s !important; }';
+        document.head.append(style);
+      });
+    }
     if (options) {
       const group = '.inner-group-button[data-label="Actions"]';
       cy.get(group).find('button').click();
@@ -91,7 +98,7 @@ describe('OAuth MPP export from the task tree', () => {
       expect(req.query).to.deep.eq({export_id: exportId, purpose: 'internal-export', part: 'mpp'});
       req.reply({headers: {'content-disposition': 'attachment; filename="schedule.mpp"', 'content-type': 'application/octet-stream'}, body: 'mpp'});
     }).as('download');
-    openExport();
+    openExport({slowOpening: true});
     cy.wait('@start');
     cy.wait('@status');
     dialog().should('contain.text', 'Awaiting Project verification');
@@ -140,7 +147,7 @@ describe('OAuth MPP export from the task tree', () => {
       verified = true;
       req.reply({body: {message: {state: 'ready'}}});
     }).as('archivedStatus');
-    openExport();
+    openExport({slowOpening: true});
     cy.wait('@archivedStatus');
     dialog().find(`[data-export-id="${exportId}"]`).contains('button', 'Download MPP').should('be.visible');
     dialog().contains('button', 'Download verification report').should('not.exist');
@@ -162,7 +169,7 @@ describe('OAuth MPP export from the task tree', () => {
     cy.intercept('POST', '**' + api('start'), {body: {message: {exportId}}}).as('start');
     cy.intercept('POST', '**' + api('retry'), {body: {message: {exportId}}}).as('retry');
     cy.intercept({method: 'GET', pathname: api('status')}, {body: {message: {state: 'unavailable'}}});
-    openExport(true);
+    openExport({options: true});
     cy.wait('@choices');
     footer().contains('button', 'Export contractor MPP').should('exist');
     dialog().contains('label', 'Schedule revision').find('select').select(saved.id);
@@ -183,7 +190,7 @@ describe('OAuth MPP export from the task tree', () => {
     cy.intercept('POST', '**' + api('start'), {
       statusCode: 403, body: {message: {code: 'forbidden'}},
     }).as('start');
-    openExport(true);
+    openExport({options: true});
     cy.wait('@choices');
     footer().contains('button', 'Export internal MPP').should('not.exist');
     footer().contains('button', 'Export contractor MPP').click();

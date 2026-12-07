@@ -145,6 +145,7 @@
     let savedRevisionId = "";
     let pendingStart = null;
     let busy = false;
+    let closed = false;
     const dialog = new frappe.ui.Dialog({
       title: __("Export MPP"),
       fields: [
@@ -157,6 +158,7 @@
       secondary_action_label: __("Refresh"),
       secondary_action: () => run(load),
     });
+    dialog.$wrapper.one("hide.bs.modal", () => { closed = true; });
     const field = name => dialog.fields_dict[name].$wrapper;
     const status = $("<p role='status' aria-live='polite'>").appendTo(field("status"));
 
@@ -265,16 +267,18 @@
 
     async function afterDownload() {
       status.empty();
-      if (issueCurrent) dialog.hide();
-      else await load();
+      if (!issueCurrent) await load();
+      else if (dialog.display) dialog.hide();
+      else if (!closed) dialog.$wrapper.one("shown.bs.modal", () => dialog.hide());
     }
 
     async function follow(exportId, purpose, downloadWhenReady = false) {
       const expires = Date.now() + 150_000;
       let retryAfter = 0;
       let retriedFailure = false;
-      while (Date.now() < expires && dialog.$wrapper.is(":visible")) {
+      while (Date.now() < expires && !closed) {
         const result = await request("status", {export_id: exportId, purpose});
+        if (closed) return;
         if (result.state === "pending") {
           status.text(__("Awaiting Project verification"));
         } else if (result.state === "waiting_project") {
@@ -299,7 +303,7 @@
         }
         await new Promise(resolve => setTimeout(resolve, 1200));
       }
-      if (dialog.$wrapper.is(":visible")) await load();
+      if (!closed) await load();
     }
 
     async function open() {
