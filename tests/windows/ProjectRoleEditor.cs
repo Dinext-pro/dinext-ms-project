@@ -171,6 +171,14 @@ internal sealed class ProjectWindowInput
         return text.ToString();
     }
 
+    public void SetText(IntPtr window, string value)
+    {
+        const uint setText = 0x000C;
+        if (!Owns(window) || SendWindowText(window, setText, UIntPtr.Zero, value, AbortIfHung, 750, out var result) == IntPtr.Zero ||
+            result == UIntPtr.Zero)
+            throw new InvalidOperationException("Project did not accept the text for the synthetic control.");
+    }
+
     public void Post(IntPtr window, uint message, uint value = 0, IntPtr data = default)
     {
         if (!Owns(window) || !PostMessage(window, message, new UIntPtr(value), data))
@@ -210,4 +218,6 @@ internal sealed class ProjectWindowInput
         uint message, UIntPtr value, IntPtr data, uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] private static extern IntPtr ReadWindowText(IntPtr window,
         uint message, UIntPtr value, StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] private static extern IntPtr SendWindowText(IntPtr window,
+        uint message, UIntPtr value, string text, uint flags, uint timeout, out UIntPtr result);
 }

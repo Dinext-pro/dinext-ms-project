@@ -209,7 +209,12 @@ if ($BaselineRibbon) {
 }
 $durationSource = Join-Path $PSScriptRoot 'ManagedJournalDurationSmoke.cs'
 $protectedInputSource = Join-Path $PSScriptRoot 'ManagedJournalProtectedInputsSmoke.cs'
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource $durationSource $protectedInputSource
+$windowInputSource = Join-Path $PSScriptRoot 'ProjectRoleEditor.cs'
+$xmlWizardSource = Join-Path $PSScriptRoot 'ProjectXmlImportWizard.cs'
+$uiAutomation = Join-Path $env:windir 'Microsoft.NET/Framework/v4.0.30319/WPF'
+& $Compiler /nologo /langversion:8.0 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.dll `
+    "/reference:$uiAutomation/UIAutomationClient.dll" "/reference:$uiAutomation/UIAutomationTypes.dll" @baselineSearchArguments `
+    $source $deletionSource $creationSource $assignmentSource $durationSource $protectedInputSource $windowInputSource $xmlWizardSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'

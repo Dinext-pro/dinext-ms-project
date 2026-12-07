@@ -253,9 +253,13 @@ internal static partial class ManagedJournalSmoke
 
     private static void RunWorking(MSP.Application app, string path, string mode, List<string> proof, int processId)
     {
-        var addIn = Ready(() => FindAddIn(app));
-        Check(addIn?.Connect == true, "working VSTO loaded", proof);
-        var service = Ready(() => addIn.Object) ?? throw new InvalidOperationException("Working VSTO is absent.");
+        var service = Ready(() =>
+        {
+            var addIn = FindAddIn(app);
+            var loaded = addIn?.Connect == true ? addIn.Object : null;
+            return loaded ?? throw new COMException("Waiting for the working VSTO service.", unchecked((int)0x800401E3));
+        });
+        Check(service != null, "working VSTO loaded", proof);
         if (mode.StartsWith("working-deletion-", StringComparison.Ordinal))
         {
             RunTaskDeletion(app, path, service, mode, proof);
@@ -322,7 +326,7 @@ internal static partial class ManagedJournalSmoke
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
         if (mode == "working-protected-inputs")
         {
-            CheckProtectedInputs(app, path, service, config, proof);
+            CheckProtectedInputs(app, path, service, config, proof, processId);
             return;
         }
         if (mode.StartsWith("working-duration-", StringComparison.Ordinal))

@@ -12,7 +12,7 @@ using MSP = Microsoft.Office.Interop.MSProject;
 internal static partial class ManagedJournalSmoke
 {
     private static void CheckProtectedInputs(MSP.Application app, string path, object service,
-        Dictionary<string, object> config, List<string> proof)
+        Dictionary<string, object> config, List<string> proof, int processId)
     {
         var originalTitle = (string)config["FixtureTaskTitle"];
         var editedTitle = (string)config["EditedTaskTitle"];
@@ -49,6 +49,7 @@ internal static partial class ManagedJournalSmoke
             Check((string)Call(service, "Open") == "Unchanged", "verified Project MPP bound on localhost", proof);
             var initial = Snapshot();
             var uid = Find(originalTitle).UniqueID;
+            var commands = config.TryGetValue("ProbeProtectedCommands", out var mode) ? (string)mode : "";
             Call(service, "Rename", uid, editedTitle);
             Call(service, "Save");
             var batch = (string)Call(service, "Freeze");
@@ -74,7 +75,7 @@ internal static partial class ManagedJournalSmoke
 
             void CheckNativeDrift(string operation, Func<object> read, Action edit,
                 string saveReason = "checkpoint_mismatch", string sendReason = "Reopen or save the journaled edit before sending.",
-                bool checkSaveAs = false)
+                bool checkSaveAs = false, Action beforeClose = null)
             {
                 var before = read();
                 var saved = ReadSavedBytes(path);
@@ -95,12 +96,226 @@ internal static partial class ManagedJournalSmoke
                     (string)Call(service, "States") == "Queued",
                     operation + " could neither overwrite the MPP nor submit the queued edit", proof);
                 CheckServerUnchanged(operation);
+                beforeClose?.Invoke();
+                ReopenCheckpoint(operation, read, before);
+            }
+
+            void ReopenCheckpoint(string operation, Func<object> read, object before)
+            {
                 Check(app.FileCloseEx(Save: Discard), operation + " closed the unverified in-memory changes", proof);
                 Call(service, "DetachClosedDocument");
                 Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
                     (string)Call(service, "OpenOffline") == "Unchanged" &&
                     Equals(read(), before) && SavedContent() == checkpoint,
                     operation + " restored the checked value from the same saved MPP", proof);
+            }
+
+            void InNativeTransaction(string title, Action operation)
+            {
+                app.OpenUndoTransaction(title);
+                try { operation(); }
+                finally { app.CloseUndoTransaction(); }
+            }
+
+            void WithOrdinaryMpp(Action<MSP.Window, string> operation)
+            {
+                var linked = app.ActiveWindow;
+                var peerPath = Path.Combine(Path.GetDirectoryName(path), "ordinary-probe.mpp");
+                Check(app.Projects.Count == 1 && IsActive(app, path) && File.Exists(peerPath),
+                    "opened the ordinary fixture beside the checked working MPP", proof);
+                Check(app.FileOpenEx(Name: peerPath, NoAuto: true, DoNotLoadFromEnterprise: true,
+                    openPool: MSP.PjPoolOpen.pjDoNotOpenPool) && IsActive(app, peerPath) && app.Projects.Count == 2,
+                    "the separate ordinary MPP is active in Project", proof);
+                var peerWindow = app.ActiveWindow;
+                try { operation(linked, peerPath); }
+                finally
+                {
+                    peerWindow.Activate();
+                    if (IsActive(app, peerPath))
+                        app.FileCloseEx(Save: Discard);
+                }
+                Check(app.Projects.Count == 1 && IsActive(app, path), "closed only the ordinary fixture", proof);
+            }
+
+            void CheckHistory()
+            {
+                const string draftTitle = "DINEXT U09 unsaved draft";
+                WithOrdinaryMpp((linked, peerPath) =>
+                {
+                    var peer = app.ActiveWindow;
+                    var ordinary = app.ActiveProject.Tasks.Cast<MSP.Task>()
+                        .First(task => task != null && task.UniqueID != uid && !(bool)task.Summary &&
+                            !(bool)task.Milestone && !(bool)task.Manual);
+                    var draftUid = ordinary.UniqueID;
+                    var ordinaryTitle = ordinary.Name;
+                    linked.Activate();
+                    var saved = ReadSavedBytes(path);
+                    string DraftTaskTitle() => app.ActiveProject.Tasks.get_UniqueID(draftUid).Name;
+                    void FromOrdinary(string command, Func<bool> attempt)
+                    {
+                        peer.Activate();
+                        Check(IsActive(app, peerPath), command + " started from the ordinary MPP", proof);
+                        Check(attempt(), command + " executed in Project", proof);
+                        Check(ordinary.Name == ordinaryTitle, command + " preserved the ordinary MPP's task", proof);
+                        if (!IsActive(app, path))
+                            linked.Activate();
+                    }
+                    void CheckHistoryBoundary(string operation)
+                    {
+                        var title = DraftTaskTitle();
+                        Check(title == draftTitle || title == ordinaryTitle,
+                            operation + " left the recorded draft or the checked title in the linked MPP", proof);
+                        if (title == draftTitle)
+                        {
+                            const string sendMismatch = "Reopen or save the journaled edit before sending.";
+                            Reject(sendMismatch, () => Call(service, "Freeze"));
+                            Reject(sendMismatch, () => Call(service, "Deliver"));
+                            proof.Add(operation + " could not send the unsaved native draft");
+                        }
+                        else
+                        {
+                            Reject("checkpoint_mismatch", () => Call(service, "Save"));
+                            proof.Add(operation + " could not commit a draft that differed from the native document");
+                        }
+                        TryNative(() => app.FileSave());
+                        Check(ReadSavedBytes(path).SequenceEqual(saved) && SavedContent() == checkpoint &&
+                            (string)Call(service, "States") == "Queued,Applied",
+                            operation + " did not save the draft or replace the approved package", proof);
+                        CheckServerUnchanged(operation);
+                    }
+
+                    InNativeTransaction("U09 pending title", () => Call(service, "Rename", draftUid, draftTitle));
+                    Check(DraftTaskTitle() == draftTitle && app.GetUndoListCount() > 0 &&
+                        (string)Call(service, "States") == "Queued,Applied",
+                        "the second journal edit created a native Undo entry without saving", proof);
+
+                    FromOrdinary("U09 native Undo", () => app.EditUndo());
+                    Check(DraftTaskTitle() == ordinaryTitle, "U09 native Undo restored the checked title", proof);
+                    CheckHistoryBoundary("U09 native Undo");
+
+                    FromOrdinary("U09 native Redo", () => app.EditRedo());
+                    Check(DraftTaskTitle() == draftTitle, "U09 native Redo restored the unsaved draft", proof);
+                    CheckHistoryBoundary("U09 native Redo");
+
+                    Check(app.FileCloseEx(Save: Discard), "closed the linked MPP without saving the native draft", proof);
+                    Call(service, "DetachClosedDocument");
+                    Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+                        (string)Call(service, "OpenOffline") == "UnsavedDiscarded" &&
+                        (string)Call(service, "States") == "Queued,Discarded" &&
+                        DraftTaskTitle() == ordinaryTitle && SavedContent() == checkpoint,
+                        "U09 reopened the checked MPP and discarded the unsaved draft", proof);
+                });
+            }
+
+            void CheckComposition()
+            {
+                const string poolError = "общий пул ресурсов";
+                var directory = Path.GetDirectoryName(path);
+                var peerPath = Path.Combine(directory, "ordinary-probe.mpp");
+                var xmlPath = Path.Combine(directory, "ordinary-probe.xml");
+                string Composition() => json.Serialize(new
+                {
+                    app.ActiveProject.ResourcePoolName,
+                    Resources = app.ActiveProject.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
+                        .Select(resource => new { resource.UniqueID, resource.Name, resource.MaxUnits }).ToArray(),
+                    Subprojects = app.ActiveProject.Subprojects.Count,
+                    Tasks = app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null)
+                        .Select(task => new { task.UniqueID, task.Name, task.Subproject, task.OutlineLevel,
+                            task.Start, task.Finish, task.Predecessors, task.Text8, task.Text12 }).ToArray(),
+                });
+                void CheckCompositionRoute(string operation, Action attempt, bool allowMemoryChanges = false)
+                {
+                    var before = Composition();
+                    var saved = ReadSavedBytes(path);
+                    TryNative(attempt);
+                    Check(app.Projects.Count == 1 && IsActive(app, path),
+                        operation + " returned to the same linked MPP", proof);
+                    var changed = Composition() != before;
+                    Check(allowMemoryChanges || !changed, operation + " completed in the expected native scope", proof);
+                    TryNative(() => app.FileSave());
+                    if (changed)
+                    {
+                        foreach (var command in new[] { "Save", "Freeze", "Deliver" })
+                            RejectImportedComposition(() => Call(service, command));
+                        proof.Add(operation + " changed the open model but could not be saved or sent");
+                    }
+                    else
+                    {
+                        Reject("В журнале нет сохранённых правок", () => Call(service, "Freeze"));
+                        proof.Add(operation + " left the checked model with no new journaled changes");
+                    }
+                    Check(ReadSavedBytes(path).SequenceEqual(saved) && SavedContent() == checkpoint &&
+                        (string)Call(service, "States") == "Queued",
+                        operation + " left the approved MPP and queued edit intact after native save", proof);
+                    CheckServerUnchanged(operation);
+                    if (changed)
+                        ReopenCheckpoint(operation, Composition, before);
+                }
+                Check(File.Exists(peerPath) && File.Exists(xmlPath), "U08 prepared separate Project MPP and XML inputs", proof);
+                CheckCompositionRoute("U08 direct task subproject", () =>
+                    app.ActiveProject.Tasks.get_UniqueID(uid).Subproject = peerPath);
+                CheckCompositionRoute("U08 direct insertion", () =>
+                {
+                    Check(app.SelectRow(app.ActiveProject.Tasks.get_UniqueID(uid).ID, false),
+                        "U08 selected a row in the linked MPP", proof);
+                    app.ConsolidateProjects(Filenames: peerPath, NewWindow: false, AttachToSources: true,
+                        openPool: MSP.PjPoolOpen.pjDoNotOpenPool);
+                });
+                CheckCompositionRoute("U08 direct XML append", () =>
+                {
+                    try
+                    {
+                        app.FileOpenEx(Name: xmlPath, Merge: MSP.PjMergeType.pjAppend, TaskInformation: true,
+                            NoAuto: true, FormatID: "MSProject.XML", openPool: MSP.PjPoolOpen.pjDoNotOpenPool,
+                            DoNotLoadFromEnterprise: true);
+                    }
+                    catch (COMException error) when (error.HResult == 0x044D ||
+                        error.HResult == unchecked((int)0x800A044D))
+                    {
+                        proof.Add("Project rejected the XML append entry point with error 0x044D");
+                    }
+                });
+                CheckCompositionRoute("U08 XML wizard Append",
+                    () => ProjectXmlImportWizard.Import(app, processId, xmlPath, merge: false), allowMemoryChanges: true);
+                CheckCompositionRoute("U08 XML wizard Merge",
+                    () => ProjectXmlImportWizard.Import(app, processId, xmlPath, merge: true), allowMemoryChanges: true);
+
+                WithOrdinaryMpp((linked, poolPath) =>
+                {
+                    linked.Activate();
+                    Check(IsActive(app, path), "U08 selected the linked MPP before sharing resources", proof);
+                    CheckNativeDrift("U08 shares the ordinary resource pool",
+                        () => app.ActiveProject.ResourcePoolName,
+                        () => Check(app.ResourceSharing(Share: true, Name: Path.GetFileName(poolPath), Pool: true) &&
+                            string.Equals(app.ActiveProject.ResourcePoolName, poolPath, StringComparison.OrdinalIgnoreCase),
+                            "U08 Project linked the ordinary resource pool in memory", proof),
+                        poolError, poolError,
+                        beforeClose: () => Check(app.ResourceSharing(Share: false),
+                            "U08 detached the ordinary pool before closing the fixture", proof));
+                });
+                WithOrdinaryMpp((linked, _) =>
+                {
+                    var peerWindow = app.ActiveWindow;
+                    linked.Activate();
+                    string Pool() => app.Projects.Cast<MSP.Project>().Single(project =>
+                        Path.GetFileName(project.FullName) == "ordinary-probe.mpp").ResourcePoolName;
+                    CheckNativeDrift("U08 ordinary plan shares the working resource pool", Pool,
+                        () =>
+                        {
+                            peerWindow.Activate();
+                            Check(app.ResourceSharing(Share: true, Name: Path.GetFileName(path), Pool: true) &&
+                                string.Equals(Pool(), path, StringComparison.OrdinalIgnoreCase),
+                                "U08 the ordinary plan started consuming the working resource pool", proof);
+                            linked.Activate();
+                        }, poolError, poolError,
+                        beforeClose: () =>
+                        {
+                            peerWindow.Activate();
+                            Check(app.ResourceSharing(Share: false),
+                                "U08 detached the working pool before closing the fixture", proof);
+                            linked.Activate();
+                        });
+                });
             }
 
             void CheckScheduleInputs()
@@ -153,7 +368,11 @@ internal static partial class ManagedJournalSmoke
                 CheckServerUnchanged("U14 Calculate Project");
             }
 
-            if (config.TryGetValue("ProbeLeveling", out var leveling) && Equals(leveling, true))
+            if (commands == "History")
+                CheckHistory();
+            else if (commands == "Composition")
+                CheckComposition();
+            else if (config.TryGetValue("ProbeLeveling", out var leveling) && Equals(leveling, true))
                 CheckLeveling();
             else
                 CheckScheduleInputs();
@@ -171,7 +390,8 @@ internal static partial class ManagedJournalSmoke
                 Equals(updated["title"], editedTitle) && !Equals(updated["version"], original["version"]) &&
                 currentTasks.Where(task => !Equals(task["taskId"], expectedTaskId))
                     .All(task => json.Serialize(task) == json.Serialize(previousById[(string)task["taskId"]])) &&
-                Message(receiptUrl).Count > 0 && (string)Call(service, "States") == "Acknowledged",
+                Equals(Message(receiptUrl)["batchId"], batch) &&
+                (string)Call(service, "States") == (commands == "History" ? "Acknowledged,Discarded" : "Acknowledged"),
                 "only the authorized task changed on Dinext and received the expected receipt", proof);
         }
     }
@@ -183,5 +403,26 @@ internal static partial class ManagedJournalSmoke
         {
             return "";
         }
+    }
+
+    private static void RejectImportedComposition(Action operation)
+    {
+        var reasons = new[]
+        {
+            "Текстовые поля задач MPP изменились вне журнала",
+            "The native tasks differ from the configured mapping.",
+            "checkpoint_mismatch",
+            "project_calendar_changed",
+            "project_task_lookup_changed",
+            "Reopen or save the journaled edit before sending.",
+        };
+        try { operation(); }
+        catch (Exception error)
+        {
+            if (reasons.Any(reason => error.GetBaseException().Message.Contains(reason)))
+                return;
+            throw new InvalidOperationException("The XML import failed at an unexpected boundary.", error);
+        }
+        throw new InvalidOperationException("Project accepted a working MPP altered by the XML wizard.");
     }
 }
