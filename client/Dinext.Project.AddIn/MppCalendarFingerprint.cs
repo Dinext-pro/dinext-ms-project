@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -11,7 +12,10 @@ namespace Dinext.Project.AddIn
     {
         public static string Capture(MSP.Project project) => Capture(project, excludedUid: null);
 
-        internal static string Capture(MSP.Project project, int? excludedUid)
+        internal static string Capture(MSP.Project project, int? excludedUid) =>
+            Capture(project, project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != excludedUid));
+
+        internal static string Capture(MSP.Project project, IEnumerable<MSP.Task> calendarTasks)
         {
             using var stream = new MemoryStream();
             using var writer = new BinaryWriter(stream);
@@ -27,7 +31,7 @@ namespace Dinext.Project.AddIn
             foreach (var calendar in calendars)
                 WriteCalendar(writer, calendar);
 
-            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != excludedUid).ToArray();
+            var tasks = calendarTasks.ToArray();
             writer.Write(tasks.Length);
             foreach (var task in tasks)
             {

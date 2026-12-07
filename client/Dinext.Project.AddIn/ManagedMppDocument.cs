@@ -34,6 +34,7 @@ namespace Dinext.Project.AddIn
         private readonly string planPath;
         private readonly PlanScope scope;
         private readonly string scopeFingerprint;
+        private readonly IReadOnlyDictionary<int, int> calendarTaskOrder;
         internal string CalendarFingerprint { get; }
         internal IReadOnlyDictionary<int, string> ProtectedTaskText { private get; set; }
         internal string TaskLookupFingerprint { get; set; }
@@ -89,7 +90,10 @@ namespace Dinext.Project.AddIn
             TaskTypes = usesTypes ? taskTypes : null;
             if (taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
                 throw new ArgumentException("The journal requires a one-to-one native task mapping.", nameof(taskIds));
-            CalendarFingerprint = MppCalendarFingerprint.Capture(project);
+            var calendarTasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+            calendarTaskOrder = calendarTasks.Select((task, index) => (Uid: task.UniqueID, Index: index))
+                .ToDictionary(task => task.Uid, task => task.Index);
+            CalendarFingerprint = MppCalendarFingerprint.Capture(project, calendarTasks);
             if (expectedCalendar != null && CalendarFingerprint != expectedCalendar)
                 throw new MppCalendarChangedException();
             calendarVerified = expectedCalendar != null || project.Saved;
@@ -513,7 +517,11 @@ namespace Dinext.Project.AddIn
 
         private void VerifyCalendar()
         {
-            if (MppCalendarFingerprint.Capture(project) != CalendarFingerprint)
+            // Keep the saved fingerprint format. Compare live task calendars in their order at open.
+            // The separate schedule fingerprint checks row IDs and outline changes.
+            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null)
+                .OrderBy(task => calendarTaskOrder.TryGetValue(task.UniqueID, out var index) ? index : int.MaxValue);
+            if (MppCalendarFingerprint.Capture(project, tasks) != CalendarFingerprint)
                 throw new MppCalendarChangedException();
         }
 

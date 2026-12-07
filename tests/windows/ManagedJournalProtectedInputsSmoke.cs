@@ -409,6 +409,44 @@ internal static partial class ManagedJournalSmoke
                     app.ProjectSummaryInfo(StatusDate: new DateTime(2028, 3, 5)));
             }
 
+            void CheckTaskOrder()
+            {
+                MSP.Task[] Tasks() => app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+                string TaskOrder() => json.Serialize(Tasks().OrderBy(task => task.ID)
+                    .Select(task => new { task.ID, task.UniqueID, task.WBS }).ToArray());
+                string Hierarchy() => json.Serialize(Tasks().OrderBy(task => task.UniqueID).Select(task => new
+                {
+                    task.UniqueID,
+                    task.OutlineLevel,
+                    Parent = task.OutlineLevel > 1 ? task.OutlineParent?.UniqueID : null,
+                }).ToArray());
+                string TaskCalendars() => json.Serialize(Tasks().OrderBy(task => task.UniqueID)
+                    .Select(task => new { task.UniqueID, task.Calendar, task.IgnoreResourceCalendar }).ToArray());
+
+                var nameField = app.FieldConstantToFieldName(MSP.PjField.pjTaskName);
+                bool SortByName(bool renumber) =>
+                    app.Sort(Key1: nameField, Ascending1: true, Renumber: renumber, Outline: true);
+
+                var originalOrder = TaskOrder();
+                var originalHierarchy = Hierarchy();
+                var originalCalendars = TaskCalendars();
+                Check(SortByName(renumber: false) && TaskOrder() == originalOrder && Hierarchy() == originalHierarchy,
+                    "U03 view sort kept the physical row IDs, WBS and hierarchy", proof);
+                Reject("В журнале нет сохранённых правок", () => Call(service, "Freeze"));
+                CheckServerUnchanged("U03 sort without renumbering");
+
+                var originalEnumeration = Tasks().Select(task => task.UniqueID).ToArray();
+                CheckNativeDrift("U03 sort with renumbering", TaskOrder, () =>
+                {
+                    Check(SortByName(renumber: true) && Hierarchy() == originalHierarchy,
+                        "U03 native sort kept the same task UIDs and parents", proof);
+                    Check(!Tasks().Select(task => task.UniqueID).SequenceEqual(originalEnumeration) &&
+                        TaskCalendars() == originalCalendars,
+                        "U03 reordered the native task collection while keeping task calendar settings", proof);
+                }, checkSaveAs: true);
+                Check(Hierarchy() == originalHierarchy, "U03 reopened the original hierarchy after renumbering", proof);
+            }
+
             void CheckLeveling()
             {
                 var resource = app.ActiveProject.Resources[1];
@@ -427,6 +465,8 @@ internal static partial class ManagedJournalSmoke
                 CheckHistory();
             else if (commands == "Composition")
                 CheckComposition();
+            else if (commands == "Structure")
+                CheckTaskOrder();
             else if (config.TryGetValue("ProbeLeveling", out var leveling) && Equals(leveling, true))
                 CheckLeveling();
             else
