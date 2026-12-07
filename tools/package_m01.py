@@ -3,24 +3,23 @@
 import argparse
 import hashlib
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-PROBE = ROOT / "client" / "Dinext.Project.DesktopProbe"
+PROBE = ROOT / "client" / "Dinext.Project.DesktopProbe" / "Dinext.Project.DesktopProbe.csproj"
 FILES = ROOT / "tools" / "m01"
 ARCHITECTURES = ("x64", "x86")
 
 
-def package(architecture: str, source: Path, stage: Path, destination: Path, dotnet: str, revision: str) -> Path:
+def package(architecture: str, stage: Path, destination: Path, dotnet: str, revision: str) -> Path:
     runtime = f"win-{architecture}"
     build = stage / runtime
     cache = stage / "nuget"
     subprocess.run([
-        dotnet, "publish", str(source / "Dinext.Project.DesktopProbe.csproj"),
+        dotnet, "publish", str(PROBE), "--artifacts-path", str(stage / "artifacts"),
         "--configuration", "Release", "--runtime", runtime, "--self-contained", "true",
         "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true",
         "-p:EnableCompressionInSingleFile=true", "-p:DebugType=none", "--output", str(build),
@@ -55,9 +54,8 @@ def main() -> None:
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with TemporaryDirectory(prefix="m01-", dir=destination) as temp:
         stage = Path(temp)
-        source = shutil.copytree(PROBE, stage / "probe", ignore=shutil.ignore_patterns("obj", "bin"))
         for architecture in ARCHITECTURES:
-            print(package(architecture, source, stage, destination, args.dotnet, revision))
+            print(package(architecture, stage, destination, args.dotnet, revision))
 
 
 if __name__ == "__main__":
