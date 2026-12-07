@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -23,7 +24,8 @@ namespace Dinext.Project.AddIn
                 "pjAssignmentTimescaled" + name + "Work")).ToArray();
 
         internal static void Write(BinaryWriter writer, MSP.Project project, MSP.Task[] tasks,
-            bool compareAfterDeletion, int? removedRow, MppAssignmentAddition addition = null, MppDurationProjection duration = null)
+            bool compareAfterDeletion, int? removedRow, MppAssignmentAddition addition = null,
+            MppDurationProjection duration = null, ISet<int> moveSummaries = null)
         {
             if (project.Subprojects.Count != 0 || tasks.Any(task => Convert.ToBoolean(task.ExternalTask, CultureInfo.InvariantCulture)))
                 throw new InvalidDataException("Журнал не поддерживает вложенные проекты и внешние задачи в связанном MPP.");
@@ -35,7 +37,7 @@ namespace Dinext.Project.AddIn
                 project.StatusDate);
             writer.Write(tasks.Length);
             foreach (var task in tasks)
-                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS, addition, duration);
+                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS, addition, duration, moveSummaries);
 
             var resources = project.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                 .OrderBy(resource => resource.UniqueID).ToArray();
@@ -56,12 +58,15 @@ namespace Dinext.Project.AddIn
         }
 
         private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs, MppAssignmentAddition addition,
-            MppDurationProjection duration)
+            MppDurationProjection duration, ISet<int> moveSummaries)
         {
-            var datesMove = duration?.IncludesDates(task.UniqueID) == true;
-            var durationChanges = duration?.IncludesDuration(task.UniqueID) == true;
-            var summaryRollsUp = duration?.IncludesSummary(task.UniqueID) == true;
-            WriteValues(writer, task.UniqueID, task.OutlineLevel, wbs, task.Manual, task.Summary,
+            var summaryMoved = moveSummaries?.Contains(task.UniqueID) == true;
+            var datesMove = summaryMoved || duration?.IncludesDates(task.UniqueID) == true;
+            var durationChanges = summaryMoved || duration?.IncludesDuration(task.UniqueID) == true;
+            var summaryRollsUp = summaryMoved || duration?.IncludesSummary(task.UniqueID) == true;
+            var moving = moveSummaries != null;
+            WriteValues(writer, task.UniqueID, moving ? null : (object)task.OutlineLevel, moving ? null : wbs,
+                task.Manual, moving ? null : (object)task.Summary,
                 task.Milestone, task.Active, task.Type, task.EffortDriven,
                 datesMove ? null : task.StartText, datesMove ? null : task.FinishText,
                 durationChanges ? null : task.DurationText,

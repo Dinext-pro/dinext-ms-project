@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Dinext.Project.Protocol;
@@ -42,8 +43,11 @@ namespace Dinext.Project.AddIn
         public string InitialArtifactSha256 { get; set; }
         public string InitialContentSha256 { get; set; }
         public Guid? InitialScheduleRevisionId { get; set; }
-        public Guid? DurationScheduleRevisionId { get; set; }
+        [JsonPropertyName("DurationScheduleRevisionId")]
+        public Guid? AppliedScheduleRevisionId { get; set; }
         public bool AssignmentResourcesVerified { get; set; }
+
+        internal Guid? CurrentScheduleRevisionId => AppliedScheduleRevisionId ?? InitialScheduleRevisionId;
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
@@ -344,6 +348,8 @@ namespace Dinext.Project.AddIn
         internal string AssignmentCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".assignment.mpp";
 
         internal string DurationCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".duration.mpp";
+
+        internal string TaskMoveCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".move.mpp";
 
         internal string DurationCurrentPath(Guid resolutionId) => stem + "." + resolutionId.ToString("N") + ".current.mpp";
 

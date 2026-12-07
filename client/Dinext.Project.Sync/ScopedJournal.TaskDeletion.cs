@@ -194,6 +194,8 @@ public sealed partial class ScopedJournal
             throw new JournalException("assignment_pending");
         if (ReadDurationChange(connection, transaction, null) is not null)
             throw new JournalException("duration_change_pending");
+        if (ReadTaskMove(connection, transaction, null) is not null)
+            throw new JournalException("task_move_pending");
     }
 
     private TaskDeletionEntry RequireTaskDeletion(SqliteConnection connection, SqliteTransaction transaction, Guid batchId) =>

@@ -29,6 +29,7 @@ namespace Dinext.Project.AddIn
         private readonly Button resolve;
         private readonly Button discardAssignment;
         private readonly Button discardDuration;
+        private readonly Button discardTaskMove;
         private readonly Button undo;
         private readonly Button redo;
 
@@ -100,7 +101,10 @@ namespace Dinext.Project.AddIn
             discardAssignment.Visible = false;
             discardDuration = Button("Отменить правку длительности", DiscardDuration);
             discardDuration.Visible = false;
-            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve, discardAssignment, discardDuration });
+            discardTaskMove = Button("Отменить перенос", DiscardTaskMove);
+            discardTaskMove.Visible = false;
+            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve,
+                discardAssignment, discardDuration, discardTaskMove });
             layout.Controls.Add(commands);
 
             var history = Buttons();
@@ -175,6 +179,15 @@ namespace Dinext.Project.AddIn
 
         private void Publish()
         {
+            if (host.PendingTaskMove != null)
+            {
+                if (host.Open(offline: false) && host.PendingTaskMove == null)
+                {
+                    LoadTasks();
+                    status.Text = "Задача перенесена в рабочем MPP и Dinext.";
+                }
+                return;
+            }
             if (host.PendingDuration != null)
             {
                 if (host.Open(offline: false) && host.PendingDuration == null)
@@ -210,6 +223,15 @@ namespace Dinext.Project.AddIn
                 return;
             host.DiscardDurationConflict();
             status.Text = "Черновик длительности отменён.";
+        }
+
+        private void DiscardTaskMove()
+        {
+            if (MessageBox.Show(this, "Отменить перенос, который отклонил Dinext?", "Dinext", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            host.DiscardRejectedTaskMove();
+            status.Text = "Черновик переноса отменён.";
         }
 
         private void Resolve()
@@ -300,16 +322,19 @@ namespace Dinext.Project.AddIn
                 UseWaitCursor = false;
                 var assignment = host.PendingAssignment;
                 var duration = host.PendingDuration;
-                var available = host.CanEdit && assignment == null && duration == null;
+                var move = host.PendingTaskMove;
+                var available = host.CanEdit && assignment == null && duration == null && move == null;
                 tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
                 taskType.Enabled = available;
                 var batch = host.Batch;
                 publish.Enabled = duration != null && duration.RequestJson != null && duration.ConflictCode == null ||
+                    move != null && move.RequestJson != null && move.ConflictCode == null ||
                     available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = duration?.ConflictCode != null || assignment?.ConflictCode != null ||
                     available && batch?.State == BatchState.Conflict;
                 discardAssignment.Visible = assignment?.ConflictCode != null;
                 discardDuration.Visible = duration?.ConflictCode != null && duration.Resolution == null;
+                discardTaskMove.Visible = move?.ConflictCode != null;
                 var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
                 undo.Enabled = history == SavedTitleHistoryAction.Undo;
                 redo.Enabled = history == SavedTitleHistoryAction.Redo;
@@ -327,6 +352,10 @@ namespace Dinext.Project.AddIn
                         ? $"\nДлительность {details.Minutes} мин ожидает отправки в Dinext."
                         : $"\nDinext отклонил правку длительности {details.Minutes} мин. Черновик сохранён в журнале.";
                 }
+                if (move?.RequestJson != null)
+                    queue.Text += move.ConflictCode == null
+                        ? "\nПеренос задачи ждёт подтверждения Dinext."
+                        : "\nDinext отклонил перенос. Черновик доступен в журнале.";
             }
         }
 
@@ -359,6 +388,10 @@ namespace Dinext.Project.AddIn
                     "Завершите обмен сохранёнными правками перед удалением задачи.",
                 JournalException journal when journal.Code == "task_creation_edits_pending" =>
                     "Завершите обмен сохранёнными правками перед созданием задачи.",
+                JournalException journal when journal.Code == "task_move_edits_pending" =>
+                    "Отправьте сохранённые правки перед переносом задачи.",
+                JournalException journal when journal.Code == "task_move_pending" =>
+                    "Откройте журнал, чтобы завершить перенос задачи.",
                 JournalException journal when journal.Code == "assignment_edits_pending" =>
                     "Завершите обмен сохранёнными правками перед назначением ресурса.",
                 JournalException journal when journal.Code == "assignment_pending" =>
@@ -391,6 +424,14 @@ namespace Dinext.Project.AddIn
                     "Опубликованный профиль Dinext запрещает удаление задач.",
                 ExchangeException exchange when exchange.Code == "task_creation_disabled" =>
                     "Опубликованный профиль Dinext запрещает создание задач.",
+                ExchangeException exchange when exchange.Code == "task_move_disabled" =>
+                    "Опубликованный профиль Dinext запрещает перенос задач.",
+                ExchangeException exchange when exchange.Code == "task_move_unchanged" =>
+                    "Задача уже на выбранной позиции.",
+                ExchangeException exchange when exchange.Code == "task_move_invalid_parent" =>
+                    "Выберите группу задач или верхний уровень.",
+                ExchangeException exchange when exchange.Code == "stale_tree_order" =>
+                    "Порядок задач в Dinext расходится с минутной редакцией рабочего MPP.",
                 ExchangeException exchange when exchange.Code == "assignment_command_disabled" =>
                     "Опубликованный профиль Dinext запрещает назначение ресурсов.",
                 ExchangeException exchange when exchange.Code == "duration_change_disabled" =>

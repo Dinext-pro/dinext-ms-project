@@ -54,6 +54,7 @@ namespace Dinext.Project.AddIn
                     <button id=""dinextLink"" label=""Привязать MPP"" onAction=""LinkPlan""/>
                     <button id=""dinextJournal"" label=""Журнал правок"" onAction=""ShowJournal""/>
                     <button id=""dinextCreateTask"" label=""Создать задачу"" onAction=""CreateTask""/>
+                    <button id=""dinextMoveTask"" label=""Перенести выбранную задачу"" onAction=""MoveSelectedTask""/>
                     <button id=""dinextDeleteTask"" label=""Удалить выбранную задачу"" onAction=""DeleteSelectedTask""/>
                     <button id=""dinextAssignResource"" label=""Назначить ресурс"" onAction=""AssignResource""/>
                     <button id=""dinextDuration"" label=""Изменить длительность"" onAction=""ChangeDuration""/>
@@ -218,6 +219,21 @@ namespace Dinext.Project.AddIn
             using var form = new ProjectJournalTaskCreationWindow();
             if (form.ShowDialog() == DialogResult.OK && host.CreateTask(form.TaskTitle) != null)
                 Application.StatusBar = "Задача создана в рабочем MPP и Dinext.";
+        });
+
+        public void MoveSelectedTask(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var host = GetHost(files);
+            var receipt = host.MoveSelectedTask((title, targets) =>
+            {
+                using var window = new ProjectJournalTaskMoveWindow(title, targets);
+                return window.ShowDialog() == DialogResult.OK ? window.Selection : null;
+            });
+            if (receipt != null)
+                Application.StatusBar = "Задача перенесена в рабочем MPP и Dinext.";
+            else if (host.PendingTaskMove != null)
+                Application.StatusBar = "Перенос сохранён в журнале для отправки.";
         });
 
         public void DeleteSelectedTask(Office.IRibbonControl control) => Run(() =>

@@ -145,7 +145,7 @@ namespace Dinext.Project.AddIn
             return affected;
         }
 
-        private static DurationScheduleChange ReadSchedule(MSP.Task task, IReadOnlyDictionary<int, string> binding) =>
+        internal static DurationScheduleChange ReadSchedule(MSP.Task task, IReadOnlyDictionary<int, string> binding) =>
             new DurationScheduleChange
             {
                 TaskId = binding[task.UniqueID], Start = ReadDate(task.Start), Finish = ReadDate(task.Finish),

@@ -31,7 +31,7 @@ namespace Dinext.Project.AddIn
             var options = snapshot.DurationOptions;
             if (options == null || !options.EditableTaskIds.Contains(taskId))
                 throw new InvalidOperationException("Снимок Dinext не разрешает менять длительность выбранной задачи.");
-            if (options.ScheduleRevisionId != (connection.DurationScheduleRevisionId ?? connection.InitialScheduleRevisionId))
+            if (options.ScheduleRevisionId != connection.CurrentScheduleRevisionId)
                 throw new InvalidOperationException("Минутная редакция в Dinext изменилась. Откройте актуальный рабочий MPP.");
 
             var fileHash = FileSha256(planPath);
@@ -232,7 +232,7 @@ namespace Dinext.Project.AddIn
             OpenPlan(planPath);
             using var verified = OpenStructuralDocument(planPath, CurrentTaskBinding(), connection.CalendarFingerprint);
             verified.VerifySavedCheckpoint(pending.CandidateCheckpoint);
-            connection.DurationScheduleRevisionId = receipt.ScheduleRevisionId;
+            connection.AppliedScheduleRevisionId = receipt.ScheduleRevisionId;
             files.Save(connection, replace: true);
             journal.CompleteDurationChange(pending.BatchId, verified.ReadCheckpoint());
             DeleteTemporaryFile(path);

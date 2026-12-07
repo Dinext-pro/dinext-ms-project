@@ -136,7 +136,8 @@ namespace Dinext.Project.AddIn
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
             ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false,
             bool compareAfterDeletion = false, MSP.Task removedTask = null, MppAssignmentAddition addition = null,
-            IReadOnlyDictionary<string, string> expectedTypes = null, MppDurationProjection duration = null)
+            IReadOnlyDictionary<string, string> expectedTypes = null, MppDurationProjection duration = null,
+            ISet<int> moveSummaries = null)
         {
             RequireOwnResourcePool(project);
             if (!protectSchedule && project.Resources.Count != 0)
@@ -146,7 +147,8 @@ namespace Dinext.Project.AddIn
             var typeIds = taskTypes == null ? null : new Dictionary<string, string>(StringComparer.Ordinal);
             var removedUid = removedTask?.UniqueID;
             var removedRow = removedTask?.ID;
-            var tasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != removedUid).ToArray();
+            var activeTasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null && task.UniqueID != removedUid);
+            var tasks = (moveSummaries == null ? activeTasks : activeTasks.OrderBy(task => task.UniqueID)).ToArray();
             using var digest = SHA256.Create();
             using var stream = new CryptoStream(Stream.Null, digest, CryptoStreamMode.Write);
             using var writer = new BinaryWriter(stream, new UTF8Encoding(false, true), leaveOpen: true);
@@ -161,12 +163,13 @@ namespace Dinext.Project.AddIn
 
                 titles.Add(id, task.Name);
                 writer.Write(uid);
-                writer.Write(task.ID > removedRow ? task.ID - 1 : task.ID);
+                writer.Write(moveSummaries != null ? 0 : task.ID > removedRow ? task.ID - 1 : task.ID);
                 writer.Write(id);
-                var dateChanges = duration?.IncludesDates(uid) == true;
+                var summaryMoved = moveSummaries?.Contains(uid) == true;
+                var dateChanges = summaryMoved || duration?.IncludesDates(uid) == true;
                 WriteValue(writer, dateChanges ? null : (object)task.Start);
                 WriteValue(writer, dateChanges ? null : (object)task.Finish);
-                WriteValue(writer, duration?.IncludesDuration(uid) == true ? null : (object)task.Duration);
+                WriteValue(writer, summaryMoved || duration?.IncludesDuration(uid) == true ? null : (object)task.Duration);
                 WriteValue(writer, addition == null ? task.Work : addition.NormalizeWork(task, remaining: false));
                 WriteValue(writer, task.ActualWork);
                 WriteValue(writer, task.BaselineStart);
@@ -181,7 +184,7 @@ namespace Dinext.Project.AddIn
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
             if (protectSchedule)
-                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow, addition, duration);
+                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow, addition, duration, moveSummaries);
             writer.Flush();
             stream.FlushFinalBlock();
             return new ManagedTitleDocumentState(BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant(), titles, typeIds);

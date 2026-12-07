@@ -16,6 +16,7 @@ namespace Dinext.Project.AddIn
         private readonly Func<MSP.Project, string, int?, object, bool> cancelCommand;
         private readonly bool guardViews;
         private readonly bool exactDurationField;
+        private readonly bool exactTaskMoveFields;
         private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         private (string Path, MSP.PjViewScreen Screen)? allowedPrimaryView;
 
@@ -29,14 +30,16 @@ namespace Dinext.Project.AddIn
         }
 
         public ProjectEventTrace(MSP.Application application, Func<MSP.Project, bool> matchesProject,
-            Func<MSP.Project, string, int?, object, bool> cancelCommand, bool exactDurationField = false)
-            : this(application, null, matchesProject, cancelCommand, guardViews: true, exactDurationField: exactDurationField)
+            Func<MSP.Project, string, int?, object, bool> cancelCommand, bool exactDurationField = false,
+            bool exactTaskMoveFields = false)
+            : this(application, null, matchesProject, cancelCommand, guardViews: true, exactDurationField: exactDurationField,
+                exactTaskMoveFields: exactTaskMoveFields)
         {
         }
 
         private ProjectEventTrace(MSP.Application application, TraceScenario scenario,
             Func<MSP.Project, bool> matchesProject, Func<MSP.Project, string, int?, object, bool> cancelCommand,
-            bool guardViews = false, bool exactDurationField = false)
+            bool guardViews = false, bool exactDurationField = false, bool exactTaskMoveFields = false)
         {
             this.application = application;
             events = application;
@@ -45,6 +48,7 @@ namespace Dinext.Project.AddIn
             this.cancelCommand = cancelCommand;
             this.guardViews = guardViews;
             this.exactDurationField = exactDurationField;
+            this.exactTaskMoveFields = exactTaskMoveFields;
             if (scenario != null)
                 Directory.CreateDirectory(Path.GetDirectoryName(scenario.TracePath));
             Record("AddIn.Startup");
@@ -173,9 +177,12 @@ namespace Dinext.Project.AddIn
 
         private void BeforeTaskChange(MSP.Task task, MSP.PjField field, object value, MSP.EventInfo info)
         {
-            var action = exactDurationField &&
-                (field == MSP.PjField.pjTaskDuration || field == MSP.PjField.pjTaskDurationText)
-                ? "Task.Duration" : ManagedMppDocument.TaskFieldAction(field);
+            var action = ManagedMppDocument.TaskFieldAction(field);
+            if (exactDurationField && (field == MSP.PjField.pjTaskDuration || field == MSP.PjField.pjTaskDurationText))
+                action = "Task.Duration";
+            if (exactTaskMoveFields && (field == MSP.PjField.pjTaskOutlineLevel || field == MSP.PjField.pjTaskOutlineNumber ||
+                field == MSP.PjField.pjTaskID || field == MSP.PjField.pjTaskWBS || field == MSP.PjField.pjTaskSummary))
+                action = "Task.Outline";
             if (Read(() => task?.UniqueID) is int uniqueId)
                 Before(TaskPlan(task, uniqueId), action, info, (int)field, uniqueId, value);
         }

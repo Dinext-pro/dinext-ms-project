@@ -342,6 +342,11 @@ internal static partial class ManagedJournalSmoke
             RunDurationChange(app, path, service, mode, config, proof);
             return;
         }
+        if (mode.StartsWith("working-move-", StringComparison.Ordinal))
+        {
+            RunTaskMove(app, path, service, mode, proof);
+            return;
+        }
         if (mode == "working-verified-export" || mode == "working-verified-export-offline")
         {
             CheckVerifiedExport(app, path, service, config, proof, offline: mode == "working-verified-export-offline");

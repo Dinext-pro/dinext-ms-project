@@ -266,6 +266,9 @@ Assignment saved with workload excess,Назначение сохранено с
 Assignment saved. Workload could not be refreshed.,Назначение сохранено. Не удалось обновить загрузку.
 Allow assignments in Project,Разрешить назначения в Project
 Allow duration changes in Project,Разрешить изменение длительности в Project
+Allow task moves in Project,Разрешить перенос задач в Project
+Task moves allowed,Перенос задач разрешён
+Task moves blocked,Перенос задач запрещён
 Duration changes allowed,Изменение длительности разрешено
 Duration changes blocked,Изменение длительности запрещено
 Assignments allowed,Назначения разрешены

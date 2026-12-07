@@ -100,7 +100,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, AssignmentResolutionSourceMigration);
             storedVersion = 14;
         }
-        if (storedVersion != 14)
+        if (storedVersion == 14)
+        {
+            Execute(connection, transaction, TaskMoveMigration);
+            storedVersion = 15;
+        }
+        if (storedVersion != 15)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -402,10 +407,12 @@ public sealed partial class ScopedJournal
     {
         var assignment = ReadAssignment(connection, transaction, null);
         var duration = ReadDurationChange(connection, transaction, null);
+        var move = ReadTaskMove(connection, transaction, null);
         var stagedSource = assignment is { QueuedOffline: true, State: AssignmentState.CandidateSaved or AssignmentState.Submitted }
             ? assignment.OriginalCheckpoint
             : duration is { State: DurationChangeState.CandidateSaved or DurationChangeState.Submitted }
-                ? duration.OriginalCheckpoint : null;
+                ? duration.OriginalCheckpoint
+                : move is { State: TaskMoveState.CandidateSaved or TaskMoveState.Submitted } ? move.OriginalCheckpoint : null;
         if (stagedSource is not null)
         {
             var saved = ReadPlan(connection, transaction);

@@ -254,6 +254,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
     next_deletion = profile.get("allowTaskDeletion") is True
     previous_creation = previous_profile.get("allowTaskCreation") is True
     next_creation = profile.get("allowTaskCreation") is True
+    previous_move = previous_profile.get("allowTaskMove") is True
+    next_move = profile.get("allowTaskMove") is True
     previous_assignments = previous_profile.get("allowAssignments") is True
     next_assignments = profile.get("allowAssignments") is True
     previous_duration = previous_profile.get("allowDurationChanges") is True
@@ -269,6 +271,8 @@ def _review(row, payload: dict, sample_project_id: str | None, rollback_version:
         if previous_deletion != next_deletion else None,
         "taskCreationChange": {"before": previous_creation, "after": next_creation}
         if previous_creation != next_creation else None,
+        "taskMoveChange": {"before": previous_move, "after": next_move}
+        if previous_move != next_move else None,
         "assignmentChange": {"before": previous_assignments, "after": next_assignments}
         if previous_assignments != next_assignments else None,
         "durationChange": {"before": previous_duration, "after": next_duration}

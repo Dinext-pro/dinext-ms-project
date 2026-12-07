@@ -179,6 +179,8 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
           default: config?.allowTaskDeletion ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'allow_task_creation', fieldtype: 'Check', label: __('Allow creation of standalone tasks'),
           default: config?.allowTaskCreation ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
+        {fieldname: 'allow_task_move', fieldtype: 'Check', label: __('Allow task moves in Project'),
+          default: config?.allowTaskMove ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'allow_assignments', fieldtype: 'Check', label: __('Allow assignments in Project'),
           default: config?.allowAssignments ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'allow_duration_changes', fieldtype: 'Check', label: __('Allow duration changes in Project'),
@@ -244,6 +246,7 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
         if (rules.length) profile.rules = rules;
         if (template.id === 'managed-plan' && values.allow_task_deletion) profile.allowTaskDeletion = true;
         if (template.id === 'managed-plan' && values.allow_task_creation) profile.allowTaskCreation = true;
+        if (template.id === 'managed-plan' && values.allow_task_move) profile.allowTaskMove = true;
         if (template.id === 'managed-plan' && values.allow_assignments) profile.allowAssignments = true;
         if (template.id === 'managed-plan' && values.allow_duration_changes) profile.allowDurationChanges = true;
         const payload = {
@@ -311,6 +314,11 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
       const describeCreation = allowed => allowed ? __('Creation allowed') : __('Creation blocked');
       const {before, after} = report.taskCreationChange;
       $('<p data-profile-creation>').text(`${describeCreation(before)} → ${describeCreation(after)}`).appendTo(body);
+    }
+    if (report.taskMoveChange) {
+      const describeMove = allowed => allowed ? __('Task moves allowed') : __('Task moves blocked');
+      const {before, after} = report.taskMoveChange;
+      $('<p data-profile-task-move>').text(`${describeMove(before)} → ${describeMove(after)}`).appendTo(body);
     }
     if (report.assignmentChange) {
       const describeAssignments = allowed => allowed ? __('Assignments allowed') : __('Assignments blocked');

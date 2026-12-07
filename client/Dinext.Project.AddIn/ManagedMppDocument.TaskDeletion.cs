@@ -38,7 +38,7 @@ namespace Dinext.Project.AddIn
         }
 
         internal static string CaptureStructuralMetadata(MSP.Project plan, int? excludedUid = null,
-            IReadOnlyDictionary<string, (string Before, string After)> linkedProjections = null)
+            IReadOnlyDictionary<string, (string Before, string After)> linkedProjections = null, bool compareMove = false)
         {
             using var buffer = new MemoryStream();
             using var writer = new BinaryWriter(buffer);
@@ -70,7 +70,8 @@ namespace Dinext.Project.AddIn
                 WriteValue(writer, value);
             }
 
-            foreach (var task in plan.Tasks.Cast<MSP.Task>().Where(item => item != null && item.UniqueID != excludedUid))
+            var tasks = plan.Tasks.Cast<MSP.Task>().Where(item => item != null && item.UniqueID != excludedUid);
+            foreach (var task in compareMove ? tasks.OrderBy(task => task.UniqueID) : tasks)
             {
                 writer.Write(task.UniqueID);
                 WriteValue(writer, task.Notes);

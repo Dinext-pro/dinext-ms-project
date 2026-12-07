@@ -198,6 +198,21 @@ namespace Dinext.Project.AddIn
 
         public string PendingAssignmentState() => RequireHost().PendingAssignment?.State.ToString() ?? "";
 
+        public string MoveSelectedTask(int parentUid, int beforeUid, string interruptAfter)
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to test a task move.");
+            var parent = parentUid > 0 ? configuration.TaskIds[parentUid.ToString(CultureInfo.InvariantCulture)] : null;
+            var before = beforeUid > 0 ? configuration.TaskIds[beforeUid.ToString(CultureInfo.InvariantCulture)] : null;
+            return RequireHost().MoveSelectedTask((_, __) => (parent, before), state =>
+            {
+                if (state == interruptAfter)
+                    throw new IOException("Simulated interruption after task move stage " + state);
+            }, ConfirmSyntheticSource)?.BatchId.ToString("D") ?? "";
+        }
+
+        public string PendingTaskMoveState() => RequireHost().PendingTaskMove?.State.ToString() ?? "";
+
         public string ChangeSelectedDuration(int minutes)
         {
             if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))

@@ -26,6 +26,7 @@ param(
     [switch] $VerifiedExport,
     [switch] $ProtectedInputs,
     [switch] $DurationRoundTrip,
+    [switch] $TaskMove,
     [ValidateSet('Seed', 'KeepCurrent', 'RecalculateAfterRestart')][string] $DurationConflict,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
@@ -42,6 +43,10 @@ if ($VerifiedExport -and (!$Working -or !$OwnedSchedule)) {
     throw 'VerifiedExport requires Working and the unchanged downloaded MPP as OwnedSchedule.'
 }
 if ($DurationRoundTrip -and !$VerifiedExport) { throw 'DurationRoundTrip requires a verified download.' }
+if ($TaskMove -and (!$VerifiedExport -or $DurationRoundTrip -or $DurationConflict -or $ProtectedInputs -or
+        $TaskAssignment -or $TaskCreation -or $TaskDeletion)) {
+    throw 'TaskMove requires a separate verified download.'
+}
 if ($ProtectedInputs -and (!$VerifiedExport -or $DurationRoundTrip -or $DurationConflict -or $TaskAssignment -or $TaskCreation -or $TaskDeletion)) {
     throw 'ProtectedInputs requires a separate verified download.'
 }
@@ -208,13 +213,14 @@ if ($BaselineRibbon) {
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
 $durationSource = Join-Path $PSScriptRoot 'ManagedJournalDurationSmoke.cs'
+$moveSource = Join-Path $PSScriptRoot 'ManagedJournalTaskMoveSmoke.cs'
 $protectedInputSource = Join-Path $PSScriptRoot 'ManagedJournalProtectedInputsSmoke.cs'
 $windowInputSource = Join-Path $PSScriptRoot 'ProjectRoleEditor.cs'
 $xmlWizardSource = Join-Path $PSScriptRoot 'ProjectXmlImportWizard.cs'
 $uiAutomation = Join-Path $env:windir 'Microsoft.NET/Framework/v4.0.30319/WPF'
 & $Compiler /nologo /langversion:8.0 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.dll `
     "/reference:$uiAutomation/UIAutomationClient.dll" "/reference:$uiAutomation/UIAutomationTypes.dll" @baselineSearchArguments `
-    $source $deletionSource $creationSource $assignmentSource $durationSource $protectedInputSource $windowInputSource $xmlWizardSource
+    $source $deletionSource $creationSource $assignmentSource $durationSource $moveSource $protectedInputSource $windowInputSource $xmlWizardSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -477,6 +483,14 @@ try {
             $conflictExit = Invoke-NativeProbe 'working-duration-deliver' $draft
             if ($conflictExit -ne 0) { throw 'Project could not deliver the duration after restarting.' }
         }
+    } elseif ($TaskMove) {
+        $managedExit = Invoke-NativeProbe 'working-move-stage' $draft
+        if ($managedExit -ne 0) { throw 'Project could not save the verified move candidate.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-move-resume' $draft
+        if ($offlineExit -ne 0) { throw 'Project could not deliver the move after its offline restart.' }
+        $conflictExit = Invoke-NativeProbe 'working-move-reopen' $draft
+        if ($conflictExit -ne 0) { throw 'Project could not finish the confirmed move after restarting.' }
     } elseif ($ProtectedInputs) {
         $managedExit = Invoke-NativeProbe 'working-protected-inputs' $draft
         if ($managedExit -ne 0) { throw 'The protected input probe failed.' }
