@@ -29,7 +29,7 @@ namespace Dinext.Project.AddIn
         public Guid PlanId { get; set; }
         public Dictionary<int, string> TaskIds { get; set; }
         public Dictionary<int, string> CreatedTaskGenerations { get; set; }
-        public string Token { get; set; }
+        public JournalOAuthTokens OAuth { get; set; }
         public string CalendarFingerprint { get; set; }
         public Dictionary<int, string> ProtectedTaskText { get; set; }
         public string TaskLookupFingerprint { get; set; }
@@ -40,25 +40,32 @@ namespace Dinext.Project.AddIn
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
         public static ProjectJournalConnection Bind(MSP.Project project, string path, string site, string projectId,
-            string profileId, string mapping, string token)
+            string profileId, string mapping, JournalOAuthTokens tokens, JournalOAuthAccount account)
         {
             RequireNewBinding(project, path);
             var taskIds = ParseMapping(mapping);
             var local = ManagedMppDocument.CaptureDraft(project, taskIds, protectSchedule: true);
-            using var server = new ProjectJournalServer(site, token);
+            var connection = new ProjectJournalConnection
+            {
+                Site = new Uri(site).AbsoluteUri, ProjectId = projectId, TaskIds = taskIds,
+                SiteId = account.SiteId, UserId = account.UserId, OAuth = tokens,
+            };
+            using var server = new ProjectJournalServer(connection);
             var current = server.Run(() => server.Client.GetSnapshotAsync(projectId));
             ProjectJournalHost.VerifyTitles(local, current);
             var profile = server.Run(() => server.Client.GetEffectiveProfileAsync(projectId, "managed-plan", profileId));
             var plan = server.Run(() => server.Client.BindPlanAsync(projectId));
-            var authorization = server.Run(() => server.Client.GetManagedSnapshotAsync(projectId, plan.PlanId, profile.ProfileId));
-            var connection = new ProjectJournalConnection
-            {
-                Site = new Uri(site).AbsoluteUri, ProjectId = projectId, ProfileId = profile.ProfileId,
-                SiteId = authorization.SiteId, UserId = authorization.UserId, PlanId = plan.PlanId,
-                TaskIds = taskIds, Token = token,
-            };
+            connection.ProfileId = profile.ProfileId;
+            connection.PlanId = plan.PlanId;
+            var authorization = server.GetSnapshot(connection);
             connection.PinNewDocument(project, authorization);
             return connection;
+        }
+
+        internal void RequireAccount(JournalOAuthAccount account)
+        {
+            if (account.SiteId != SiteId || account.UserId != UserId)
+                throw new InvalidDataException("Войдите в Dinext на том же сайте под учётной записью владельца журнала.");
         }
 
         internal void PinNewDocument(MSP.Project project, ManagedPlanSnapshot snapshot)
@@ -103,21 +110,22 @@ namespace Dinext.Project.AddIn
     internal sealed class ProjectJournalServer : IDisposable
     {
         private readonly HttpClient http;
+        private readonly ProjectJournalConnection connection;
+        private readonly ProjectJournalFiles files;
         private readonly Func<bool> probeBlocksTransport;
         public ExchangeClient Client { get; }
 
-        public ProjectJournalServer(string site, string token, TimeSpan? timeout = null, Func<bool> probeBlocksTransport = null)
+        public ProjectJournalServer(ProjectJournalConnection connection, ProjectJournalFiles files = null,
+            TimeSpan? timeout = null, Func<bool> probeBlocksTransport = null)
         {
+            this.connection = connection;
+            this.files = files;
             this.probeBlocksTransport = probeBlocksTransport;
-            var origin = new Uri(site, UriKind.Absolute);
+            var origin = new Uri(connection.Site, UriKind.Absolute);
             var local = origin == new Uri("http://localhost:8000/");
-            if (string.IsNullOrWhiteSpace(token))
-                throw new FormatException("Введите API-ключ и секрет Dinext.");
-            http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !origin.IsLoopback })
-                { Timeout = timeout ?? TimeSpan.FromSeconds(12) };
+            http = CreateHttp(origin, timeout);
             if (local)
                 http.DefaultRequestHeaders.Host = "localhost:8000";
-            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("token", token);
             try
             {
                 Client = new ExchangeClient(http, local ? new Uri("http://127.0.0.1:8000/") : origin);
@@ -129,12 +137,47 @@ namespace Dinext.Project.AddIn
             }
         }
 
+        internal static HttpClient CreateHttp(Uri site, TimeSpan? timeout = null) =>
+            new HttpClient(new HttpClientHandler
+                { AllowAutoRedirect = false, UseCookies = false, UseProxy = !site.IsLoopback })
+            { Timeout = timeout ?? TimeSpan.FromSeconds(12) };
+
         // Complete HTTP off the Project STA. Callers read and update the native MPP on the STA.
         public T Run<T>(Func<Task<T>> request)
         {
             if (probeBlocksTransport?.Invoke() == true)
                 throw new HttpRequestException("The acceptance probe has no network access.");
-            return Task.Run(request).GetAwaiter().GetResult();
+            return Task.Run(async () =>
+            {
+                await AuthorizeAsync().ConfigureAwait(false);
+                return await request().ConfigureAwait(false);
+            }).GetAwaiter().GetResult();
+        }
+
+        private async Task AuthorizeAsync()
+        {
+            var current = connection.OAuth;
+            if (current == null || string.IsNullOrWhiteSpace(current.AccessToken))
+                throw new ExchangeException(401, "journal_oauth_required");
+
+            if (current.ExpiresAtUtc <= DateTimeOffset.UtcNow.AddSeconds(30))
+            {
+                var origin = new Uri(connection.Site);
+                using var oauthHttp = CreateHttp(origin);
+                var oauth = new JournalOAuthClient(oauthHttp, origin);
+                var renewed = await oauth.RefreshAsync(current.RefreshToken).ConfigureAwait(false);
+                var account = await oauth.GetAccountAsync(renewed.AccessToken).ConfigureAwait(false);
+                connection.RequireAccount(account);
+                connection.OAuth = renewed;
+                try { files?.Save(connection, replace: true); }
+                catch
+                {
+                    connection.OAuth = current;
+                    throw;
+                }
+                current = renewed;
+            }
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", current.AccessToken);
         }
 
         public ManagedPlanSnapshot GetSnapshot(ProjectJournalConnection connection, bool includeAssignmentOptions = false)

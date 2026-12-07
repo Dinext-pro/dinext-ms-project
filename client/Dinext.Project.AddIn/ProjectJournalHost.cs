@@ -47,19 +47,19 @@ namespace Dinext.Project.AddIn
 
         public ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection, ProjectJournalFiles files)
             : this(application, connection, files.PlanPath, files.DatabasePath, files.LockPath,
-                new WindowsManagedAuthority(files.AuthorityPath), null)
+                new WindowsManagedAuthority(files.AuthorityPath), files, null)
         {
-            this.files = files;
         }
 
         public ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection, TraceScenario trace)
             : this(application, connection, trace.PlanPath, Path.ChangeExtension(trace.PlanPath, ".sqlite"),
-                Path.ChangeExtension(trace.PlanPath, ".lock"), null, trace)
+                Path.ChangeExtension(trace.PlanPath, ".lock"), null, null, trace)
         {
         }
 
         private ProjectJournalHost(MSP.Application application, ProjectJournalConnection connection,
-            string planPath, string databasePath, string lockPath, WindowsManagedAuthority authority, TraceScenario trace)
+            string planPath, string databasePath, string lockPath, WindowsManagedAuthority authority,
+            ProjectJournalFiles files, TraceScenario trace)
         {
             this.application = application;
             this.connection = connection;
@@ -67,12 +67,13 @@ namespace Dinext.Project.AddIn
             this.databasePath = databasePath;
             this.lockPath = lockPath;
             this.authority = authority;
+            this.files = files;
             this.trace = trace;
             server = CreateServer();
         }
 
         private ProjectJournalServer CreateServer(TimeSpan? timeout = null) =>
-            new ProjectJournalServer(connection.Site, connection.Token, timeout, () => ProbeBlocksTransport);
+            new ProjectJournalServer(connection, files, timeout, () => ProbeBlocksTransport);
 
         public bool Open(bool offline, Func<bool> confirmDirtySource = null)
         {
@@ -263,7 +264,6 @@ namespace Dinext.Project.AddIn
             var outbox = workflow.CreateOutbox(server.Client);
             var delivery = server.Run(() => outbox.SendAsync());
             if (delivery.Status == ManagedTitleDeliveryStatus.AccessDenied ||
-                delivery.Status == ManagedTitleDeliveryStatus.AuthenticationRequired ||
                 delivery.Status == ManagedTitleDeliveryStatus.Conflict && delivery.Code == "policy_changed")
                 InvalidateAuthority();
             return delivery;
@@ -468,7 +468,8 @@ namespace Dinext.Project.AddIn
                 VerifyCreatedTaskGenerations(snapshot.Snapshot);
                 return snapshot;
             }
-            catch (ExchangeException error) when (error.StatusCode == 401 || error.StatusCode == 403 || error.StatusCode == 404)
+            catch (ExchangeException error) when ((error.StatusCode == 403 || error.StatusCode == 404) &&
+                error.Code != "journal_oauth_required")
             {
                 InvalidateAuthority();
                 throw;

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)][string] $Manifest,
     [Parameter(Mandatory = $true)][string] $Configuration,
     [Parameter(Mandatory = $true)][string] $TokenFile,
+    [string] $DeskTokenFile,
     [switch] $Working,
     [switch] $CalendarBoundary,
     [switch] $ResumeConflict,
@@ -145,8 +146,20 @@ if ($resume) {
         if (Test-Path -LiteralPath $path) { throw 'Use a fresh synthetic probe directory.' }
     }
 }
-$token = (Get-Content -Raw -LiteralPath $TokenFile).Trim()
-if (!$token.StartsWith('token ') -or $token.Length -lt 7) { throw 'The probe credential is unavailable.' }
+function Read-PersonalBearer([string] $credentialPath) {
+    if (!$credentialPath) { throw 'Supply the personal OAuth credential for this test participant.' }
+    $authorization = (Get-Content -Raw -LiteralPath $credentialPath).Trim()
+    if ($authorization -notmatch '^Bearer [^\s:]+$') { throw 'A personal OAuth bearer credential is required.' }
+    return $authorization
+}
+$token = Read-PersonalBearer $TokenFile
+$specializedRun = $ResumeConflict -or $LegacyFixture -or $ViewAdmission -or $TitleRange -or
+    $CompositionBoundary -or $BaselineRibbon -or $LookupBoundary -or $TaskTypeContext -or $TaskTypeEdit -or
+    $ExternalFileDrift -or $TaskDeletion -or $TaskCreation -or $ResumeTaskAssignment -or $TaskAssignment -or $OwnedSchedule
+$deskToken = if (($Working -and !$specializedRun) -or $TaskTypeEdit -in @('Edit', 'Activate', 'ReceiptMismatch') -or
+        $TaskDeletion -eq 'ServerRejected' -or $TaskCreation -eq 'ServerRejected') {
+    Read-PersonalBearer $DeskTokenFile
+}
 
 $source = Join-Path $PSScriptRoot 'ManagedJournalSmoke.cs'
 $deletionSource = Join-Path $PSScriptRoot 'ManagedJournalTaskDeletionSmoke.cs'
@@ -246,7 +259,7 @@ function Set-U12ConcurrentTitle {
     $change = @{
         Uri = "http://127.0.0.1:8000/api/resource/Task/$taskId"
         Method = 'Put'
-        Headers = @{ Authorization = $token }
+        Headers = @{ Authorization = $deskToken }
         ContentType = 'application/json'
         Body = '{"subject":"Concurrent U12 server edit"}'
         TimeoutSec = 15
@@ -262,7 +275,7 @@ try {
 
     Register-TestAddIn
     $env:DINEXT_PROJECT_JOURNAL_PROBE_CONFIG = $configurationPath
-    $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $token.Substring(6)
+    $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $token.Substring(7)
     $env:VSTO_LOGALERTS = '1'
     $env:VSTO_SUPPRESSDISPLAYALERTS = '1'
     if ($ResumeConflict) {
@@ -331,7 +344,7 @@ try {
             }
             $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
             $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'1')
-            $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $token } -ContentType 'application/json' -Body '{"type":null}' -TimeoutSec 15
+            $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $deskToken } -ContentType 'application/json' -Body '{"type":null}' -TimeoutSec 15
             if ($modified.data.type) { throw 'The concurrent task type change did not persist.' }
             $followup = if ($TaskTypeEdit -eq 'ReceiptMismatch') { 'working-type-receipt-mismatch' } else { 'working-type-edit-conflict' }
             $conflictExit = Invoke-NativeProbe $followup $draft
@@ -413,7 +426,7 @@ try {
 
         $fixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
         $taskId = [Uri]::EscapeDataString($fixture.TaskIds.'1')
-        $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $token } -ContentType 'application/json' -Body '{"subject":"Server"}' -TimeoutSec 15
+        $modified = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/resource/Task/$taskId" -Method Put -Headers @{ Authorization = $deskToken } -ContentType 'application/json' -Body '{"subject":"Server"}' -TimeoutSec 15
         if ($modified.data.subject -ne 'Server') { throw 'The synthetic concurrent server change did not persist.' }
         $conflictExit = Invoke-NativeProbe 'working-conflict' $draft
         if ($conflictExit -ne 0) { throw 'Working journal conflict probe failed.' }

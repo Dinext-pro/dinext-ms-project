@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Dinext.Project.Protocol;
@@ -180,7 +183,8 @@ namespace Dinext.Project.AddIn
             {
                 status.Text = outcome switch
                 {
-                    ManagedTitleDeliveryStatus.AuthenticationRequired => "Обновите ключ в окне «Привязать MPP».",
+                    ManagedTitleDeliveryStatus.AuthenticationRequired =>
+                        "Войдите в Dinext через «Привязать MPP». Пакет сохранён в журнале.",
                     ManagedTitleDeliveryStatus.AccessDenied => "Dinext отклонил доступ. Пакет сохранён в журнале.",
                     _ => "Связь с Dinext пока недоступна. Пакет сохранён в журнале.",
                 };
@@ -283,6 +287,12 @@ namespace Dinext.Project.AddIn
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
                 MppTaskTypeCatalogChangedException _ => "Сопоставление типа задачи или код справочника изменились. Требуется сверка привязки MPP.",
+                ExchangeException exchange when exchange.Code == "journal_oauth_unconfigured" =>
+                    "На этом сайте Dinext пока недоступен вход из Microsoft Project.",
+                ExchangeException exchange when exchange.Code == "journal_oauth_declined" =>
+                    "Вход в Dinext отменён. Его можно начать снова.",
+                ExchangeException exchange when exchange.Code == "journal_oauth_required" || exchange.StatusCode == 401 =>
+                    "Войдите в Dinext через «Привязать MPP», чтобы подключить журнал.",
                 ExchangeException exchange when exchange.Code == "task_deletion_disabled" =>
                     "Опубликованный профиль Dinext запрещает удаление задач.",
                 ExchangeException exchange when exchange.Code == "task_creation_disabled" =>
@@ -323,19 +333,24 @@ namespace Dinext.Project.AddIn
         private readonly TextBox projectId = new TextBox();
         private readonly TextBox profileId = new TextBox();
         private readonly TextBox mapping = new TextBox { Multiline = true, Height = 100, ScrollBars = ScrollBars.Vertical };
-        private readonly TextBox token = new TextBox { UseSystemPasswordChar = true };
+        private readonly Button signIn = new Button { Text = "Войти через Dinext", AutoSize = true };
+        private readonly Label signInStatus = new Label { AutoSize = true, MaximumSize = new Size(470, 0) };
+        private CancellationTokenSource signInCancellation;
+
         public string SiteAddress => site.Text.Trim();
         public string ProjectId => projectId.Text.Trim();
         public string ProfileId => string.IsNullOrWhiteSpace(profileId.Text) ? null : profileId.Text.Trim();
         public string Mapping => mapping.Text;
-        public string Token => token.Text.Trim();
+        public JournalOAuthTokens Tokens { get; private set; }
+        public JournalOAuthAccount Account { get; private set; }
 
         public ProjectJournalSetup(ProjectJournalConnection previous)
         {
-            Text = previous == null ? "Привязать MPP к Dinext" : "Обновить API-ключ Dinext";
+            Text = previous == null ? "Привязать MPP к Dinext" : "Повторно войти в Dinext";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(515, previous == null ? 370 : 155);
+            ClientSize = new Size(515, previous == null ? 365 : 170);
             ShowInTaskbar = false;
+            site.Text = previous?.Site ?? "";
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(14) };
             Controls.Add(layout);
             if (previous == null)
@@ -347,14 +362,68 @@ namespace Dinext.Project.AddIn
             }
             else
                 layout.Controls.Add(new Label { Text = $"Пользователь {previous.UserId}", AutoSize = true });
-            Add(layout, "Ключ и секрет API через двоеточие", token);
+            layout.Controls.Add(signInStatus);
             var commands = new FlowLayoutPanel { AutoSize = true };
-            var apply = new Button { Text = previous == null ? "Привязать" : "Обновить", DialogResult = DialogResult.OK, AutoSize = true };
             var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel, AutoSize = true };
-            commands.Controls.AddRange(new Control[] { apply, cancel });
+            commands.Controls.AddRange(new Control[] { signIn, cancel });
             layout.Controls.Add(commands);
-            AcceptButton = apply;
+            signIn.Click += SignIn;
+            FormClosed += (_, __) => signInCancellation?.Cancel();
+            AcceptButton = signIn;
             CancelButton = cancel;
+        }
+
+        private async void SignIn(object sender, EventArgs args)
+        {
+            if (!Uri.TryCreate(SiteAddress, UriKind.Absolute, out var address))
+            {
+                signInStatus.Text = "Укажите полный адрес сайта Dinext.";
+                return;
+            }
+
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            signInCancellation = cancellation;
+            SetSignInBusy(true);
+            signInStatus.Text = "Подключение к Dinext…";
+            try
+            {
+                using var http = ProjectJournalServer.CreateHttp(address);
+                var client = new JournalOAuthClient(http, address);
+                var attempt = await client.StartAsync(cancellation.Token);
+                using var callback = new JournalOAuthLoopback(attempt);
+                signInStatus.Text = "Войдите в Dinext в открывшемся браузере.";
+                using var browser = Process.Start(new ProcessStartInfo(attempt.AuthorizationUri.AbsoluteUri)
+                    { UseShellExecute = true });
+                var result = await callback.ReceiveAsync(cancellation.Token);
+                Tokens = await client.CompleteAsync(attempt, result, cancellation.Token);
+                Account = await client.GetAccountAsync(Tokens.AccessToken, cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                DialogResult = DialogResult.OK;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                if (!IsDisposed)
+                    signInStatus.Text = "Вход завершён без подключения. Его можно начать снова.";
+            }
+            catch (Exception error)
+            {
+                if (!IsDisposed && !cancellation.IsCancellationRequested)
+                    signInStatus.Text = error is SocketException
+                        ? "Не удалось открыть окно возврата. Закройте другой вход в Dinext и повторите."
+                        : ProjectJournalWindow.Explain(error);
+            }
+            finally
+            {
+                signInCancellation = null;
+                if (!IsDisposed)
+                    SetSignInBusy(false);
+            }
+        }
+
+        private void SetSignInBusy(bool busy)
+        {
+            signIn.Enabled = !busy;
+            site.ReadOnly = projectId.ReadOnly = profileId.ReadOnly = mapping.ReadOnly = busy;
         }
 
         private static void Add(TableLayoutPanel layout, string label, TextBox input)

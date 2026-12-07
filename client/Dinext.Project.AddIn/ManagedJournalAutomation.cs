@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
+using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
 using MSP = Microsoft.Office.Interop.MSProject;
 
@@ -38,7 +39,9 @@ namespace Dinext.Project.AddIn
                 Site = "http://localhost:8000/",
                 SiteId = configuration.SiteId, UserId = configuration.UserId,
                 ProjectId = configuration.ProjectId, ProfileId = configuration.ProfileId,
-                PlanId = Guid.ParseExact(configuration.PlanId, "D"), Token = token,
+                PlanId = Guid.ParseExact(configuration.PlanId, "D"),
+                OAuth = string.IsNullOrWhiteSpace(token) ? null : new JournalOAuthTokens
+                    { AccessToken = token, ExpiresAtUtc = DateTimeOffset.MaxValue },
                 TaskIds = configuration.TaskIds.ToDictionary(item => int.Parse(item.Key, NumberStyles.None,
                     CultureInfo.InvariantCulture), item => item.Value),
             };
@@ -111,7 +114,7 @@ namespace Dinext.Project.AddIn
             var project = application.ActiveProject;
             ProjectJournalView.RequireSupportedLayout(project);
             ProjectJournalConnection.RequireNewBinding(project, files.PlanPath);
-            using var server = new ProjectJournalServer(connection.Site, connection.Token);
+            using var server = new ProjectJournalServer(connection);
             var authorized = server.GetSnapshot(connection);
             connection.PinNewDocument(project, authorized);
             files.Save(connection, replace: false);

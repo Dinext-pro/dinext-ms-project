@@ -179,12 +179,13 @@ namespace Dinext.Project.AddIn
             ProjectJournalView.RequireSupportedLayout(current);
             if (previous == null)
                 files.Save(ProjectJournalConnection.Bind(current, files.PlanPath, form.SiteAddress, form.ProjectId,
-                    form.ProfileId, form.Mapping, form.Token), replace: false);
+                    form.ProfileId, form.Mapping, form.Tokens, form.Account), replace: false);
             else
             {
-                using var server = new ProjectJournalServer(previous.Site, form.Token);
+                previous.RequireAccount(form.Account);
+                previous.OAuth = form.Tokens;
+                using var server = new ProjectJournalServer(previous);
                 server.GetSnapshot(previous);
-                previous.Token = form.Token;
                 files.Save(previous, replace: true);
                 ReleaseHost(files.PlanPath);
             }

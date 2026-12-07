@@ -7,12 +7,22 @@ app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
 
+after_install = "dinext_msproject.api.journal_oauth.ensure_client"
+after_migrate = "dinext_msproject.api.journal_oauth.ensure_client"
+auth_hooks = ["dinext_msproject.api.journal_oauth.limit_journal_bearer"]
+
 doctype_js = {
     "Project": ["public/js/project_mpp_import.js", "public/js/project_mpp_export.js"],
     "Project Workload Assignment": "public/js/assignment_capacity.js",
 }
 
 doc_events = {
+    "OAuth Authorization Code": {
+        "before_insert": "dinext_msproject.api.journal_oauth.require_pkce_on_code",
+    },
+    "OAuth Bearer Token": {
+        "before_insert": "dinext_msproject.api.journal_oauth.rotate_refresh_grant",
+    },
     "File": {
         "before_validate": "dinext_msproject.mpp_source.keep_source_private",
         "validate": "dinext_msproject.mpp_source.validate_source_alias",
