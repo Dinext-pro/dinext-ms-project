@@ -201,6 +201,57 @@ internal static partial class ManagedJournalSmoke
                     Check(DraftTaskTitle() == draftTitle, "U09 native Redo restored the unsaved draft", proof);
                     CheckHistoryBoundary("U09 native Redo");
 
+                    var linkedTask = app.ActiveProject.Tasks.get_UniqueID(draftUid);
+                    var nameField = app.FieldConstantToFieldName(MSP.PjField.pjTaskName);
+                    var input = new ProjectWindowInput(processId);
+                    void PressShortcut(MSP.Window window, string file, string scope, char key, Func<int> entries)
+                    {
+                        var label = $"U09 Ctrl+{key} in {scope}";
+                        window.Activate();
+                        Check(IsActive(app, file), label + " targeted the selected fixture", proof);
+                        var count = entries();
+                        Check(count > 0, label + " had a native history entry", proof);
+                        var row = app.ActiveProject.Tasks.get_UniqueID(draftUid);
+                        Check(app.SelectTaskField(row.ID, nameField, false), label + " selected the task grid", proof);
+                        var before = linkedTask.Name;
+                        var target = FindProjectWindow(processId, file, scope).Current.NativeWindowHandle;
+                        var focus = input.PressControlShortcut(new IntPtr(target), key);
+                        if (linkedTask.Name == before)
+                        {
+                            // The next keyboard message must reach the same grid even when the shortcut is disabled.
+                            Check(IsActive(app, file), label + " left the same fixture active", proof);
+                            input.PostKey(focus, 0x28); // Down arrow
+                            ProjectWindowInput.WaitUntil(() => app.ActiveCell.Task?.UniqueID != row.UniqueID,
+                                label + " did not process the following keyboard navigation.");
+                            Check(entries() == count && linkedTask.Name == before,
+                                label + " did not consume history after the grid processed a keyboard message", proof);
+                        }
+                        else
+                        {
+                            proof.Add(label + " changed the in-memory task title");
+                        }
+                        Check(ordinary.Name == ordinaryTitle, label + " preserved the ordinary MPP's task", proof);
+                        if (!IsActive(app, path))
+                            linked.Activate();
+                        CheckHistoryBoundary(label);
+                    }
+
+                    foreach (var fixture in new[]
+                    {
+                        (Window: linked, Path: path, Scope: "the linked MPP"),
+                        (Window: peer, Path: peerPath, Scope: "the ordinary MPP beside the linked MPP")
+                    })
+                    {
+                        PressShortcut(fixture.Window, fixture.Path, fixture.Scope, 'Z', () => app.GetUndoListCount());
+                        if (DraftTaskTitle() == draftTitle)
+                            Check(app.EditUndo() && DraftTaskTitle() == ordinaryTitle,
+                                "U09 prepared a native Redo entry after the blocked keyboard Undo", proof);
+                        PressShortcut(fixture.Window, fixture.Path, fixture.Scope, 'Y', () => app.GetRedoListCount());
+                        if (DraftTaskTitle() == ordinaryTitle)
+                            Check(app.EditRedo() && DraftTaskTitle() == draftTitle,
+                                "U09 restored the pending draft after the blocked keyboard Redo", proof);
+                    }
+
                     Check(app.FileCloseEx(Save: Discard), "closed the linked MPP without saving the native draft", proof);
                     Call(service, "DetachClosedDocument");
                     Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
@@ -400,7 +451,7 @@ internal static partial class ManagedJournalSmoke
         }
     }
 
-    private static void CheckQuickAccessHistory(int processId, string path, string command, string label, string scope, List<string> proof)
+    private static AutomationElement FindProjectWindow(int processId, string path, string scope)
     {
         var windows = AutomationElement.RootElement.FindAll(TreeScope.Children,
             new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
@@ -412,6 +463,12 @@ internal static partial class ManagedJournalSmoke
             var titles = string.Join(", ", windows.Cast<AutomationElement>().Select(item => item.Current.Name));
             throw new InvalidOperationException($"Could not select the synthetic Project window in {scope}. Windows: {titles}.");
         }
+        return window;
+    }
+
+    private static void CheckQuickAccessHistory(int processId, string path, string command, string label, string scope, List<string> proof)
+    {
+        var window = FindProjectWindow(processId, path, scope);
         var toolbar = window.FindFirst(TreeScope.Descendants, new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar),
             new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Панель быстрого доступа"),

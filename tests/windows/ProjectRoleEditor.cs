@@ -14,8 +14,6 @@ internal sealed class ProjectRoleEditor
     private const uint Escape = 0x1B;
     private const uint Home = 0x24;
     private const uint F2 = 0x71;
-    private const uint KeyDown = 0x0100;
-    private const uint KeyUp = 0x0101;
     private const uint Character = 0x0102;
     private const uint SelectText = 0x00B1;
     private const uint ShowDropdown = 0x014F;
@@ -36,11 +34,11 @@ internal sealed class ProjectRoleEditor
         const uint getText = 0x000D;
         ProjectWindowInput.WaitUntil(() => input.ReadText(edit, getText, 160, 160) == text,
             "Project did not receive the typed role.");
-        Press(edit, Enter);
+        input.PostKey(edit, Enter);
         Thread.Sleep(700);
         var focus = input.Focus();
         if (ProjectWindowInput.Class(focus) == Edit)
-            Press(focus, Escape);
+            input.PostKey(focus, Escape);
         WaitForFocus(Grid);
         return true;
     }
@@ -55,23 +53,23 @@ internal sealed class ProjectRoleEditor
             var first = input.Send(tree, TreeRelatedItem, TreeRoot);
             if (input.Send(tree, TreeItemCount) != 2 || first == 0)
                 throw new InvalidOperationException("Project did not show the two synthetic role choices.");
-            Press(tree, Home);
+            input.PostKey(tree, Home);
             ProjectWindowInput.WaitUntil(() => input.Send(tree, TreeRelatedItem, TreeCaret) == first,
                 "Project did not select the first role on Home.");
-            Press(tree, Enter);
+            input.PostKey(tree, Enter);
             WaitForFocus(Grid);
             return true;
         }
         finally
         {
             if (input.Focus() == tree)
-                Press(tree, Escape);
+                input.PostKey(tree, Escape);
         }
     }
 
     private (IntPtr Edit, IntPtr Combo) Open()
     {
-        Press(WaitForFocus(Grid), F2);
+        input.PostKey(WaitForFocus(Grid), F2);
         var edit = WaitForFocus(Edit);
         var combo = ProjectWindowInput.GetParent(edit);
         if (!input.Owns(combo) || ProjectWindowInput.Class(combo) != "ComboBox")
@@ -87,15 +85,6 @@ internal sealed class ProjectRoleEditor
         return focus;
     }
 
-    private void Press(IntPtr window, uint key)
-    {
-        var scanCode = (int)MapVirtualKey(key, 0);
-        var pressed = 1 | (scanCode << 16);
-        input.Post(window, KeyDown, key, new IntPtr(pressed));
-        input.Post(window, KeyUp, key, new IntPtr(pressed | unchecked((int)0xC0000000)));
-    }
-
-    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint key, uint type);
 }
 
 internal sealed class ProjectWindowInput
@@ -185,6 +174,55 @@ internal sealed class ProjectWindowInput
             throw new InvalidOperationException("The scoped input did not reach the synthetic Project window.");
     }
 
+    public void PostKey(IntPtr window, uint key)
+    {
+        const uint keyDown = 0x0100;
+        const uint keyUp = 0x0101;
+        var pressed = 1 | ((int)MapVirtualKey(key, 0) << 16);
+        Post(window, keyDown, key, new IntPtr(pressed));
+        Post(window, keyUp, key, new IntPtr(pressed | unchecked((int)0xC0000000)));
+    }
+
+    public IntPtr PressControlShortcut(IntPtr projectWindow, char key)
+    {
+        const uint rootWindow = 2;
+        var target = GetWindowThreadProcessId(projectWindow, out var owner);
+        var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
+        if (target == 0 || owner != processId || !GetGUIThreadInfo(target, ref gui) ||
+            !Owns(gui.Focus) || GetAncestor(gui.Focus, rootWindow) != projectWindow || Class(gui.Focus) != "JWinproj-GridClass")
+            throw new InvalidOperationException("The specified synthetic Project task grid must have focus.");
+
+        // Attach only the owned Project thread. The key messages go to its grid HWND.
+        var caller = GetCurrentThreadId();
+        if (!AttachThreadInput(caller, target, true))
+            throw new InvalidOperationException("Could not attach the input queue to the synthetic Project thread.");
+        var previous = new byte[256];
+        var captured = false;
+        try
+        {
+            captured = GetKeyboardState(previous);
+            if (!captured)
+                throw new InvalidOperationException("Could not read the synthetic Project input state.");
+            var state = (byte[])previous.Clone();
+            state[0x11] |= 0x80;
+            state[0xA2] |= 0x80;
+            if (!SetKeyboardState(state))
+                throw new InvalidOperationException("Could not set Ctrl for the scoped keyboard shortcut.");
+            PostKey(gui.Focus, key);
+            Thread.Sleep(450);
+        }
+        finally
+        {
+            try
+            {
+                if (captured && !SetKeyboardState(previous))
+                    throw new InvalidOperationException("Could not restore the synthetic Project input state.");
+            }
+            finally { AttachThreadInput(caller, target, false); }
+        }
+        return gui.Focus;
+    }
+
     public ulong Send(IntPtr window, uint message, uint value = 0, IntPtr data = default)
     {
         if (!Owns(window) || SendMessageTimeout(window, message, new UIntPtr(value), data,
@@ -209,9 +247,15 @@ internal sealed class ProjectWindowInput
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int owner);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint caller, uint target, bool attach);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] state);
+    [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] state);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint key, uint type);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessage(IntPtr window, uint message, UIntPtr value, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr window,
