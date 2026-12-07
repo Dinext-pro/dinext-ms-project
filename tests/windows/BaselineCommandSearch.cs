@@ -23,7 +23,7 @@ internal static partial class ManagedJournalSmoke
         foreach (var command in commands)
         {
             app.StatusBar = false;
-            var root = AutomationElement.FromHandle(Process.GetProcessById(processId).MainWindowHandle);
+            var root = FindProjectWindow(processId, path, "baseline command search");
             var field = root.FindFirst(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.AutomationIdProperty, "TellMeTextBoxAutomationId"))
                 ?? throw new InvalidOperationException("The Project command search field was not available.");

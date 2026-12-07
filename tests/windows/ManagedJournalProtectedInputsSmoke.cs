@@ -8,7 +8,9 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
+using Clipboard = System.Windows.Forms.Clipboard;
 using MSP = Microsoft.Office.Interop.MSProject;
+using Office = Microsoft.Office.Core;
 
 internal static partial class ManagedJournalSmoke
 {
@@ -360,7 +362,7 @@ internal static partial class ManagedJournalSmoke
                     if (changed)
                     {
                         foreach (var command in new[] { "Save", "Freeze", "Deliver" })
-                            RejectImportedComposition(() => Call(service, command));
+                            RejectUnverifiedDocument(() => Call(service, command));
                         proof.Add(operation + " changed the open model but could not be saved or sent");
                     }
                     else
@@ -516,6 +518,143 @@ internal static partial class ManagedJournalSmoke
                 Check(Hierarchy() == originalHierarchy, "U03 reopened the original hierarchy after renumbering", proof);
             }
 
+            void CheckStructureInput()
+            {
+                const int sourceUid = 10;
+                const int destinationUid = 4;
+                const string indent = "U03 Alt+Shift+Right";
+                const string outdent = "U03 Alt+Shift+Left";
+                var input = new ProjectWindowInput(processId);
+                var nameField = app.FieldConstantToFieldName(MSP.PjField.pjTaskName);
+                var ribbon = (Office.CommandBars)app.CommandBars;
+                MSP.Task Row(int id) => app.ActiveProject.Tasks.get_UniqueID(id);
+                MSP.Task[] Tasks() => app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+                string Structure() => json.Serialize(Tasks().OrderBy(task => task.ID).Select(task => new
+                {
+                    task.UniqueID, task.OutlineLevel, task.WBS, task.Name, task.Start, task.Finish,
+                    task.Predecessors, task.Calendar, task.Work,
+                    Parent = task.OutlineLevel > 1 ? task.OutlineParent?.UniqueID : null,
+                }).ToArray());
+
+                void Select(string file, int id, bool fullRow)
+                {
+                    Check(IsActive(app, file), "U03 selected the expected synthetic document", proof);
+                    var task = Row(id);
+                    Check(fullRow ? app.SelectRow(task.ID, false) &&
+                        app.ActiveSelection.Tasks.Cast<MSP.Task>().Select(row => row.UniqueID).SequenceEqual(new[] { id })
+                        : app.SelectTaskField(task.ID, nameField, false) && app.ActiveCell.Task?.UniqueID == id,
+                        $"U03 selected the intended task UID {id}", proof);
+                }
+
+                void CheckWorkingRoute(string operation, Action attempt)
+                {
+                    var before = Structure();
+                    var saved = ReadSavedBytes(path);
+                    TryNative(attempt);
+                    Check(IsActive(app, path), operation + " returned to the linked MPP", proof);
+                    var changed = Structure() != before;
+                    TryNative(() => app.FileSave());
+                    if (changed)
+                    {
+                        foreach (var command in new[] { "Save", "Freeze", "Deliver" })
+                            RejectUnverifiedDocument(() => Call(service, command));
+                        proof.Add(operation + " changed the open model but was rejected by the journal");
+                    }
+                    else
+                    {
+                        proof.Add(operation + " preserved the open hierarchy and task values");
+                    }
+                    Check(ReadSavedBytes(path).SequenceEqual(saved) && SavedContent() == checkpoint &&
+                        (string)Call(service, "States") == "Queued",
+                        operation + " preserved the saved MPP and verified queue", proof);
+                    CheckServerUnchanged(operation);
+                    if (changed)
+                        ReopenCheckpoint(operation, Structure, before);
+                }
+
+                WithOrdinaryMpp((_, peer) =>
+                {
+                    Check(app.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: MSP.PjViewType.pjViewGantt),
+                        "U03 opened Gantt in the ordinary MPP", proof);
+                    var originalParent = Row(sourceUid).OutlineParent.UniqueID;
+                    Select(peer, sourceUid, fullRow: false);
+                    input.PressOutlineShortcut(indent: true);
+                    Check(Row(sourceUid).OutlineParent.UniqueID == 9, indent + " changed the parent in the ordinary MPP", proof);
+                    Select(peer, sourceUid, fullRow: false);
+                    input.PressOutlineShortcut(indent: false);
+                    Check(Row(sourceUid).OutlineParent.UniqueID == originalParent,
+                        outdent + " restored the parent in the ordinary MPP", proof);
+                });
+                Select(path, sourceUid, fullRow: false);
+                CheckWorkingRoute(indent, () => input.PressOutlineShortcut(indent: true));
+                Select(path, sourceUid, fullRow: false);
+                CheckWorkingRoute(outdent, () => input.PressOutlineShortcut(indent: false));
+
+                var originalSequence = input.ClipboardSequence;
+                var previousClipboard = Clipboard.GetDataObject();
+                uint ownedSequence = 0;
+                void WriteClipboard(Action action)
+                {
+                    var before = input.ClipboardSequence;
+                    Check(before == originalSequence || before == ownedSequence && input.OwnsClipboard,
+                        "U03 no other application replaced the clipboard", proof);
+                    try { action(); }
+                    finally
+                    {
+                        var after = input.ClipboardSequence;
+                        if (after != before && input.OwnsClipboard)
+                            ownedSequence = after;
+                    }
+                }
+
+                void PasteStructuredRow(string file, Action paste)
+                {
+                    Select(file, destinationUid, fullRow: true);
+                    Check(ownedSequence != 0 && ownedSequence == input.ClipboardSequence && input.OwnsClipboard &&
+                        Clipboard.GetDataObject()?.GetDataPresent("MPDB", autoConvert: false) == true &&
+                        ownedSequence == input.ClipboardSequence && input.OwnsClipboard,
+                        "U03 Project supplied a structured task row to the selected destination", proof);
+                    WriteClipboard(paste);
+                }
+
+                try
+                {
+                    WithOrdinaryMpp((_, peer) =>
+                    {
+                        Check(app.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: MSP.PjViewType.pjViewGantt),
+                            "U03 opened the ordinary MPP for row cut and paste", proof);
+                        var taskName = Row(sourceUid).Name;
+                        var taskCount = Tasks().Length;
+                        Select(peer, sourceUid, fullRow: true);
+                        WriteClipboard(() => ribbon.ExecuteMso("Cut"));
+                        Check(!Tasks().Any(task => task.UniqueID == sourceUid) && Tasks().Length == taskCount - 1,
+                            "U03 Cut removed the selected row in the ordinary MPP", proof);
+                        PasteStructuredRow(peer, () => ribbon.ExecuteMso("Paste"));
+                        var inserted = Tasks().Single(task => task.Name == taskName);
+                        Check(Tasks().Length == taskCount && inserted.ID < Row(destinationUid).ID,
+                            "U03 Paste inserted the cut task before the destination in the ordinary MPP", proof);
+                    });
+
+                    Select(path, sourceUid, fullRow: true);
+                    CheckWorkingRoute("U03 Cut", () => WriteClipboard(() => ribbon.ExecuteMso("Cut")));
+                    Select(path, sourceUid, fullRow: true);
+                    WriteClipboard(() => Check(app.EditCopy(), "U03 copied a synthetic Project row for the Paste probe", proof));
+                    PasteStructuredRow(path, () => CheckWorkingRoute("U03 Paste", () => ribbon.ExecuteMso("Paste")));
+                }
+                finally
+                {
+                    if (ownedSequence != 0 && ownedSequence == input.ClipboardSequence && input.OwnsClipboard)
+                    {
+                        if (previousClipboard == null)
+                            Clipboard.Clear();
+                        else
+                            Clipboard.SetDataObject(previousClipboard, true);
+                    }
+                }
+                ReopenCheckpoint("U03 shortcuts and row clipboard", Structure, Structure());
+                Check((string)Call(service, "States") == "Queued", "U03 reopened the same checked queue", proof);
+            }
+
             void CheckLeveling()
             {
                 var resource = app.ActiveProject.Resources[1];
@@ -536,6 +675,8 @@ internal static partial class ManagedJournalSmoke
                 CheckComposition();
             else if (commands == "Structure")
                 CheckTaskOrder();
+            else if (commands == "StructureInput")
+                CheckStructureInput();
             else if (config.TryGetValue("ProbeLeveling", out var leveling) && Equals(leveling, true))
                 CheckLeveling();
             else
@@ -622,7 +763,7 @@ internal static partial class ManagedJournalSmoke
         }
     }
 
-    private static void RejectImportedComposition(Action operation)
+    private static void RejectUnverifiedDocument(Action operation)
     {
         var reasons = new[]
         {
@@ -638,8 +779,8 @@ internal static partial class ManagedJournalSmoke
         {
             if (reasons.Any(reason => error.GetBaseException().Message.Contains(reason)))
                 return;
-            throw new InvalidOperationException("The XML import failed at an unexpected boundary.", error);
+            throw new InvalidOperationException("The native operation failed at an unexpected journal boundary.", error);
         }
-        throw new InvalidOperationException("Project accepted a working MPP altered by the XML wizard.");
+        throw new InvalidOperationException("The journal accepted an unverified change to the working MPP.");
     }
 }

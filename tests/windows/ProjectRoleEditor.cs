@@ -120,6 +120,10 @@ internal sealed class ProjectWindowInput
 
     public bool IsVisible(IntPtr window) => Owns(window) && IsWindowVisible(window);
 
+    public bool OwnsClipboard => Owns(GetClipboardOwner());
+
+    public uint ClipboardSequence => GetClipboardSequenceNumber();
+
     public List<IntPtr> VisibleDialogs()
     {
         var dialogs = new List<IntPtr>();
@@ -175,10 +179,15 @@ internal sealed class ProjectWindowInput
     }
 
     public void PostKey(IntPtr window, uint key)
+        => PostKey(window, key, systemKey: false);
+
+    private void PostKey(IntPtr window, uint key, bool systemKey)
     {
-        const uint keyDown = 0x0100;
-        const uint keyUp = 0x0101;
+        uint keyDown = systemKey ? 0x0104u : 0x0100u;
+        uint keyUp = systemKey ? 0x0105u : 0x0101u;
         var pressed = 1 | ((int)MapVirtualKey(key, 0) << 16);
+        if (systemKey)
+            pressed |= 0x21000000; // Alt context and extended arrow key.
         Post(window, keyDown, key, new IntPtr(pressed));
         Post(window, keyUp, key, new IntPtr(pressed | unchecked((int)0xC0000000)));
     }
@@ -191,10 +200,25 @@ internal sealed class ProjectWindowInput
         if (target == 0 || owner != processId || !GetGUIThreadInfo(target, ref gui) ||
             !Owns(gui.Focus) || GetAncestor(gui.Focus, rootWindow) != projectWindow || Class(gui.Focus) != "JWinproj-GridClass")
             throw new InvalidOperationException("The specified synthetic Project task grid must have focus.");
+        PressModifiedShortcut(gui.Focus, key, systemKey: false, modifiers: new[] { 0x11, 0xA2 });
+        return gui.Focus;
+    }
 
+    public void PressOutlineShortcut(bool indent)
+    {
+        var focus = Focus();
+        if (!Owns(focus) || Class(focus) != "JWinproj-GridClass")
+            throw new InvalidOperationException("The synthetic Project task grid must have focus before Alt+Shift+Arrow.");
+        PressModifiedShortcut(focus, indent ? 0x27u : 0x25u, systemKey: true,
+            modifiers: new[] { 0x10, 0xA0, 0x12, 0xA4 });
+    }
+
+    private void PressModifiedShortcut(IntPtr focus, uint key, bool systemKey, int[] modifiers)
+    {
         // Attach only the owned Project thread. The key messages go to its grid HWND.
+        var target = GetWindowThreadProcessId(focus, out var owner);
         var caller = GetCurrentThreadId();
-        if (!AttachThreadInput(caller, target, true))
+        if (target == 0 || owner != processId || !AttachThreadInput(caller, target, true))
             throw new InvalidOperationException("Could not attach the input queue to the synthetic Project thread.");
         var previous = new byte[256];
         var captured = false;
@@ -204,11 +228,11 @@ internal sealed class ProjectWindowInput
             if (!captured)
                 throw new InvalidOperationException("Could not read the synthetic Project input state.");
             var state = (byte[])previous.Clone();
-            state[0x11] |= 0x80;
-            state[0xA2] |= 0x80;
+            foreach (var modifier in modifiers)
+                state[modifier] |= 0x80;
             if (!SetKeyboardState(state))
-                throw new InvalidOperationException("Could not set Ctrl for the scoped keyboard shortcut.");
-            PostKey(gui.Focus, key);
+                throw new InvalidOperationException("Could not set the modifiers for the scoped keyboard shortcut.");
+            PostKey(focus, key, systemKey);
             Thread.Sleep(450);
         }
         finally
@@ -220,7 +244,6 @@ internal sealed class ProjectWindowInput
             }
             finally { AttachThreadInput(caller, target, false); }
         }
-        return gui.Focus;
     }
 
     public ulong Send(IntPtr window, uint message, uint value = 0, IntPtr data = default)
@@ -244,6 +267,8 @@ internal sealed class ProjectWindowInput
 
     [DllImport("user32.dll")] internal static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] internal static extern int GetDlgCtrlID(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumWindowCallback callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
