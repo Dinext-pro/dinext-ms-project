@@ -23,6 +23,7 @@ param(
     [switch] $TaskTypeContext,
     [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
     [string] $OwnedSchedule,
+    [switch] $VerifiedExport,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
@@ -33,6 +34,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($VerifiedExport -and (!$Working -or !$OwnedSchedule)) {
+    throw 'VerifiedExport requires Working and the unchanged downloaded MPP as OwnedSchedule.'
+}
 if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached diagnostic host.' }
 if ($CompositionBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture)) {
@@ -114,6 +118,15 @@ $out = Split-Path -Parent $configurationPath
 $program = (Resolve-Path -LiteralPath $ProjectExe).Path
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $draft = Join-Path $out 'journal-probe.mpp'
+if ($VerifiedExport) {
+    $verifiedFixture = Get-Content -LiteralPath $configurationPath -Raw | ConvertFrom-Json
+    $verifiedFilename = Split-Path -Leaf -Path $OwnedSchedule
+    if ($verifiedFilename -ne $verifiedFixture.VerifiedExportFileName -or
+        (Get-FileHash -LiteralPath $OwnedSchedule -Algorithm SHA256).Hash -ne $verifiedFixture.ArtifactSha256) {
+        throw 'Use the original verified download and its recorded file name.'
+    }
+    $draft = Join-Path $out $verifiedFilename
+}
 $standalone = Join-Path $out 'standalone-probe.mpp'
 $driver = Join-Path $out 'ManagedJournalSmoke.exe'
 $viewDriver = Join-Path $out 'ProjectJournalViewSmoke.exe'
@@ -411,6 +424,12 @@ try {
             $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
             if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
         }
+    } elseif ($VerifiedExport) {
+        $managedExit = Invoke-NativeProbe 'working-verified-export' $draft
+        if ($managedExit -ne 0) { throw 'Project could not bind and exchange the verified download.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-verified-export-offline' $draft
+        if ($offlineExit -ne 0) { throw 'The verified download did not reopen with its journal.' }
     } elseif ($OwnedSchedule) {
         $managedExit = Invoke-NativeProbe 'working-owned-schedule-online' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind the owned F14 schedule.' }

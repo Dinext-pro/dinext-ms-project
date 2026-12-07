@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -9,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Dinext.Project.Protocol;
 using Dinext.Project.Sync;
@@ -19,6 +19,9 @@ namespace Dinext.Project.AddIn
 {
     internal sealed class ProjectJournalConnection
     {
+        private static readonly Regex ReleaseName = new Regex(@"\Ainternal-schedule-([0-9a-f-]{36})(?: \([0-9]+\))?\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         public ProjectJournalConnection() { }
 
         public string Site { get; set; }
@@ -36,30 +39,74 @@ namespace Dinext.Project.AddIn
         public ManagedMppTaskTypes TaskTypes { get; set; }
         public Dictionary<int, string> TypedProtectedTaskText { get; set; }
         public string InitialScheduleFingerprint { get; set; }
+        public string InitialArtifactSha256 { get; set; }
+        public string InitialContentSha256 { get; set; }
+        public Guid? InitialScheduleRevisionId { get; set; }
+        public bool AssignmentResourcesVerified { get; set; }
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
 
-        public static ProjectJournalConnection Bind(MSP.Project project, string path, string site, string projectId,
-            string profileId, string mapping, JournalOAuthTokens tokens, JournalOAuthAccount account)
+        public static ProjectJournalConnection BindExport(MSP.Project project, string path, string site,
+            JournalOAuthTokens tokens, JournalOAuthAccount account)
         {
-            RequireNewBinding(project, path);
-            var taskIds = ParseMapping(mapping);
-            var local = ManagedMppDocument.CaptureDraft(project, taskIds, protectSchedule: true);
+            RequireNewBinding(project, path, requireSaved: false);
             var connection = new ProjectJournalConnection
             {
-                Site = new Uri(site).AbsoluteUri, ProjectId = projectId, TaskIds = taskIds,
+                Site = new Uri(site).AbsoluteUri,
                 SiteId = account.SiteId, UserId = account.UserId, OAuth = tokens,
             };
             using var server = new ProjectJournalServer(connection);
-            var current = server.Run(() => server.Client.GetSnapshotAsync(projectId));
-            ProjectJournalHost.VerifyTitles(local, current);
-            var profile = server.Run(() => server.Client.GetEffectiveProfileAsync(projectId, "managed-plan", profileId));
-            var plan = server.Run(() => server.Client.BindPlanAsync(projectId));
-            connection.ProfileId = profile.ProfileId;
-            connection.PlanId = plan.PlanId;
+            var observedSha256 = ManagedMppDocument.ReadArtifactSha256(path);
+            var observedContentSha256 = MppCheckpointStorage.ReadOpenContentDigest(path);
+            var filename = ReleaseName.Match(Path.GetFileNameWithoutExtension(path));
+            var releaseId = Guid.TryParseExact(filename.Groups[1].Value, "D", out var release) ? release : (Guid?)null;
+            var source = server.Run(() => server.Client.ResolveWorkingMppAsync(
+                observedSha256, releaseId, contentSha256: observedContentSha256));
+            connection.InitialArtifactSha256 = source.ArtifactSha256;
+            connection.InitialContentSha256 = source.ContentSha256 ??
+                MppCheckpointStorage.ReadContentDigest(server.Run(() => server.Client.DownloadWorkingMppReferenceAsync(source.ArtifactSha256)));
+            connection.RequireInitialContent(path);
+            connection.ProjectId = source.ProjectId;
+            connection.InitialScheduleRevisionId = source.ScheduleRevisionId;
+            connection.PlanId = server.Run(() => server.Client.BindPlanAsync(source.ProjectId)).PlanId;
             var authorization = server.GetSnapshot(connection);
-            connection.PinNewDocument(project, authorization);
+            connection.RequireInitialRevision(source, authorization);
+            connection.ProfileId = authorization.EffectiveProfile.ProfileId;
+            var savedState = ManagedMppDocument.ReadSavedPlan(project.Application, path, saved =>
+            {
+                var tasks = saved.Tasks.Cast<MSP.Task>().Where(task => task != null).OrderBy(task => task.ID).ToArray();
+                if (tasks.Length != source.TaskIds.Count)
+                    throw new InvalidDataException("Состав задач MPP отличается от проверенной выдачи.");
+                connection.TaskIds = tasks.Select((task, row) => new { task.UniqueID, TaskId = source.TaskIds[row] })
+                    .ToDictionary(pair => pair.UniqueID, pair => pair.TaskId);
+                var resourceUids = saved.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
+                    .OrderBy(resource => resource.ID).Select(resource => resource.UniqueID);
+                connection.AssignmentResourcesVerified = resourceUids.SequenceEqual(source.ResourceUids);
+                return connection.PinNewDocument(saved, authorization, fromVerifiedExport: true);
+            }, connection.InitialContentSha256);
+            var current = ManagedMppDocument.CaptureDraft(project, connection.TaskIds, protectSchedule: true);
+            ProjectJournalHost.VerifyTitles(current, authorization.Snapshot);
+            ManagedMppDocument.VerifyTaskText(connection.ProtectedTaskText, ManagedMppDocument.CaptureTaskText(project));
+            if (current.Fingerprint != savedState.Fingerprint ||
+                MppCalendarFingerprint.Capture(project) != connection.CalendarFingerprint ||
+                ManagedMppDocument.CaptureTaskLookup(project) != connection.TaskLookupFingerprint)
+                throw new InvalidDataException("Открытый график отличается от выданного MPP. Заново откройте скачанный файл.");
             return connection;
+        }
+
+        internal void RequireInitialRevision(WorkingMppSource source, ManagedPlanSnapshot snapshot)
+        {
+            if (source.ProjectId != ProjectId || source.ScheduleRevisionId != InitialScheduleRevisionId ||
+                source.SourceRevision != snapshot.Snapshot.Revision)
+                throw new ExchangeException(409, "working_mpp_stale");
+            if (!snapshot.CanWriteProject)
+                throw new ExchangeException(403, "forbidden");
+        }
+
+        internal void RequireInitialContent(string path)
+        {
+            if (MppCheckpointStorage.ReadOpenContentDigest(path) != InitialContentSha256)
+                throw new InvalidDataException("Сохранённый график отличается от выданного MPP. Заново скачайте файл из Dinext.");
         }
 
         internal void RequireAccount(JournalOAuthAccount account)
@@ -68,43 +115,35 @@ namespace Dinext.Project.AddIn
                 throw new InvalidDataException("Войдите в Dinext на том же сайте под учётной записью владельца журнала.");
         }
 
-        internal void PinNewDocument(MSP.Project project, ManagedPlanSnapshot snapshot)
+        internal ManagedTitleDocumentState PinNewDocument(MSP.Project project, ManagedPlanSnapshot snapshot,
+            bool fromVerifiedExport = false)
         {
-            ManagedMppDocument.VerifyTaskTypeContext(project, TaskIds, snapshot);
-            TaskTypes = ManagedMppTaskTypes.Bind(project, TaskIds, snapshot);
-            var initial = ManagedMppDocument.CaptureDraft(project, TaskIds, TaskTypes, protectSchedule: true);
+            if (fromVerifiedExport)
+                TaskTypes = ManagedMppTaskTypes.Describe(TaskIds, snapshot);
+            else
+            {
+                ManagedMppDocument.VerifyTaskTypeContext(project, TaskIds, snapshot);
+                TaskTypes = ManagedMppTaskTypes.Bind(project, TaskIds, snapshot);
+            }
+            var initial = ManagedMppDocument.CaptureDraft(project, TaskIds, fromVerifiedExport ? null : TaskTypes, protectSchedule: true);
             ProjectJournalHost.VerifyTitles(initial, snapshot.Snapshot);
             CalendarFingerprint = MppCalendarFingerprint.Capture(project);
             ProtectedTaskText = ManagedMppDocument.CaptureTaskText(project);
             TypedProtectedTaskText = TaskTypes == null ? null : ManagedMppDocument.CaptureTaskText(project, TaskTypes);
             TaskLookupFingerprint = ManagedMppDocument.CaptureTaskLookup(project);
             InitialScheduleFingerprint = initial.Fingerprint;
+            return initial;
         }
 
-        internal static void RequireNewBinding(MSP.Project project, string path)
+        internal static void RequireNewBinding(MSP.Project project, string path, bool requireSaved = true)
         {
-            if (project.ReadOnly || !project.Saved || !string.Equals(project.FullName, path, StringComparison.OrdinalIgnoreCase))
+            if (project.ReadOnly || (requireSaved && !project.Saved) ||
+                !string.Equals(project.FullName, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Сохраните MPP перед привязкой и откройте его для записи.");
             if (ManagedMppDocument.HasManagedProperties(path))
                 throw new InvalidOperationException("У этого MPP есть контрольная точка. Откройте исходный файл с его журналом.");
         }
 
-        private static Dictionary<int, string> ParseMapping(string text)
-        {
-            var pairs = new Dictionary<int, string>();
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                var pair = line.Split('=');
-                if (pair.Length != 2 || !int.TryParse(pair[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var uid) ||
-                    uid < 1 || string.IsNullOrWhiteSpace(pair[1]) || pairs.ContainsKey(uid) || !ids.Add(pair[1].Trim()))
-                    throw new FormatException("Укажите по одному соответствию UID=ID задачи Dinext в каждой строке.");
-                pairs.Add(uid, pair[1].Trim());
-            }
-            if (pairs.Count == 0)
-                throw new FormatException("Добавьте соответствия задач.");
-            return pairs;
-        }
     }
 
     internal sealed class ProjectJournalServer : IDisposable
@@ -283,6 +322,32 @@ namespace Dinext.Project.AddIn
             var clear = ProtectedData.Unprotect(File.ReadAllBytes(ConnectionPath), pathBinding, DataProtectionScope.CurrentUser);
             try { return JsonSerializer.Deserialize<ProjectJournalConnection>(clear); }
             finally { Array.Clear(clear, 0, clear.Length); }
+        }
+
+        internal bool MayRetryInitialBinding(ProjectJournalConnection connection) =>
+            connection?.InitialArtifactSha256 != null && !ManagedMppDocument.HasManagedProperties(PlanPath);
+
+        internal bool TryRetryInitialBinding(MSP.Project project, ProjectJournalConnection previous,
+            JournalOAuthTokens tokens, JournalOAuthAccount account)
+        {
+            if (!MayRetryInitialBinding(previous))
+                return false;
+            using var lease = new FileStream(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var stored = Load();
+            stored.RequireAccount(account);
+            if (!MayRetryInitialBinding(stored))
+                return false;
+            if (File.Exists(DatabasePath))
+            {
+                VstoSqlite.Initialize();
+                if (new ScopedJournal(DatabasePath, stored.Scope()).IsInitialized)
+                    return false;
+            }
+            var rebound = ProjectJournalConnection.BindExport(project, PlanPath, stored.Site, tokens, account);
+            if (rebound.PlanId != stored.PlanId || rebound.ProjectId != stored.ProjectId)
+                throw new InvalidOperationException("Откройте MPP другого проекта в отдельном файле.");
+            Save(rebound, replace: true);
+            return true;
         }
 
         public void Save(ProjectJournalConnection connection, bool replace)

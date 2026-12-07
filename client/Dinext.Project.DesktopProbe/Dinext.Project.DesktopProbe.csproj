@@ -8,5 +8,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Dinext.Project.Tests" />
     <PackageReference Include="OpenMcdf" Version="3.4.0" />
+    <Compile Include="../Dinext.Project.AddIn/MppCheckpointStorage.cs" Link="WorkingMpp/MppCheckpointStorage.cs" />
+    <Compile Include="../Dinext.Project.AddIn/MppCheckpointStorage.Content.cs" Link="WorkingMpp/MppCheckpointStorage.Content.cs" />
+    <Compile Include="../Dinext.Project.AddIn/MppProps14Content.cs" Link="WorkingMpp/MppProps14Content.cs" />
   </ItemGroup>
 </Project>

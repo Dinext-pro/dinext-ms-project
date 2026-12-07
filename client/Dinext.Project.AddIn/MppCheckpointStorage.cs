@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -13,7 +14,7 @@ namespace Dinext.Project.AddIn
         private const int StorageNotFound = unchecked((int)0x80030002);
         private const int ShareViolation = unchecked((int)0x80030020);
 
-        public static string[] ReadProperties(string path, params string[] names)
+        public static string?[] ReadProperties(string path, params string[] names)
         {
             try
             {
@@ -28,7 +29,9 @@ namespace Dinext.Project.AddIn
         // A private copy lets OLE read the saved file while Project holds its writer handle.
         private static T ReadSharedCopy<T>(string path, Func<string, T> read)
         {
-            var copy = Path.Combine(Path.GetDirectoryName(path), $".dinext-checkpoint-{Guid.NewGuid():N}.tmp");
+            var directory = Path.GetDirectoryName(Path.GetFullPath(path)) ??
+                throw new ArgumentException("An MPP file path is required.", nameof(path));
+            var copy = Path.Combine(directory, $".dinext-checkpoint-{Guid.NewGuid():N}.tmp");
             var created = false;
             try
             {
@@ -49,7 +52,7 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        private static string[] ReadStorage(string path, string[] names)
+        private static string?[] ReadStorage(string path, string[] names)
         {
             var interfaceId = typeof(IPropertySetStorage).GUID;
             Marshal.ThrowExceptionForHR(StgOpenStorageEx(path, ReadDenyWrite, CompoundStorage, 0,
@@ -58,7 +61,7 @@ namespace Dinext.Project.AddIn
             {
                 var format = UserDefinedProperties;
                 var result = sets.Open(ref format, ReadExclusive, out var properties);
-                var values = new string[names.Length];
+                var values = new string?[names.Length];
                 if (result == StorageNotFound)
                     return values;
                 Marshal.ThrowExceptionForHR(result);
@@ -79,7 +82,7 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        private static string Read(IPropertyStorage properties, string name)
+        private static string? Read(IPropertyStorage properties, string name)
         {
             // PRSPEC_LPWSTR selects the named property directly in the saved compound file.
             var spec = new PropertySpec { Name = Marshal.StringToCoTaskMemUni(name) };

@@ -17,7 +17,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../client/Dinext.Project.AddIn/TraceScenario.cs" Link="TraceScenario.cs" />
-    <Compile Include="../../client/Dinext.Project.AddIn/MppProps14Content.cs" Link="MppProps14Content.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../../dinext_msproject/tests/data/profile-rule-vectors.json" Link="profile-rule-vectors.json" CopyToOutputDirectory="PreserveNewest" />

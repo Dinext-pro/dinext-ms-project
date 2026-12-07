@@ -729,6 +729,77 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         finally:
             frappe.set_user("Administrator")
 
+    def test_automatic_export_rejects_a_desk_session_without_oauth(self):
+        from dinext_msproject.api import automatic_mpp_export
+
+        with patch.object(frappe, "get_request_header", return_value=""):
+            self.assertEqual(automatic_mpp_export.download(str(uuid4()), "internal-export"),
+                             {"code": "mpp_oauth_required"})
+
+    def test_automatic_export_queues_one_owned_frozen_job_and_publishes_verified_bytes(self):
+        from dinext_msproject.api import automatic_mpp_export
+
+        project, revision = self.import_schedule()
+        profile = self.publish_profile("internal-export")
+        request = {"project_id": project.name, "request_id": str(uuid4()), "purpose": "internal-export",
+                   "source_revision": revision["sourceRevision"], "schedule_revision_id": revision["scheduleRevisionId"],
+                   "profile_id": profile}
+        owner = frappe.session.user
+        seen_manifests = []
+
+        def native(manifest, *, contractor, max_bytes):
+            self.assertEqual(frappe.session.user, owner)
+            self.assertFalse(contractor)
+            self.assertGreaterEqual(max_bytes, len(SOURCE))
+            seen_manifests.append(manifest)
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            return signed_output(manifest, key, internal=True)["report"], SOURCE, public_key(key)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"),
+              patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native),
+              patch.object(frappe, "enqueue") as enqueue):
+            issued = automatic_mpp_export.start(**request)
+            export_id = issued["exportId"]
+            self.assertNotIn("manifest", issued)
+            self.assertTrue(enqueue.call_args.kwargs["enqueue_after_commit"])
+            first_enqueue = enqueue.call_args
+            self.assertEqual(automatic_mpp_export.download(export_id, "internal-export"), {"code": "export_not_ready"})
+            self.assertEqual(automatic_mpp_export.retry(export_id, "internal-export")["exportId"], export_id)
+            self.assertEqual(enqueue.call_args, first_enqueue)
+            # The runner's transaction release is a no-op in this fixture to preserve test data.
+            with patch.object(frappe.db, "commit"):
+                with patch.object(automatic_mpp_export, "render_native_mpp",
+                                  side_effect=ExchangeError("export_project_busy", 409)):
+                    automatic_mpp_export.verify_job(export_id, "internal-export")
+                self.assertEqual(automatic_mpp_export.status(export_id, "internal-export"), {"state": "waiting_project"})
+                automatic_mpp_export.verify_job(export_id, "internal-export")
+                automatic_mpp_export.verify_job(export_id, "internal-export")
+            self.assertEqual(automatic_mpp_export.status(export_id, "internal-export"), {"state": "ready"})
+            payload = automatic_mpp_export.download(export_id, "internal-export")
+            receipt = automatic_mpp_export.download(export_id, "internal-export", "report").json
+            self.assertEqual(payload.data, SOURCE)
+            self.assertEqual(receipt["scheduleRevisionId"], revision["scheduleRevisionId"])
+            self.assertEqual(len(seen_manifests), 1)
+            self.assertEqual(automatic_mpp_export.start(**request)["exportId"], export_id)
+            self.assertEqual(enqueue.call_count, 2)
+
+            current_request = {key: value for key, value in request.items()
+                               if key not in ("source_revision", "schedule_revision_id", "request_id")}
+            ready = automatic_mpp_export.start(**current_request, request_id=str(uuid4()), download_if_ready=True)
+            self.assertEqual(ready.status_code, 200)
+            self.assertEqual(ready.data, SOURCE)
+            self.assertIn("attachment;", ready.headers["Content-Disposition"])
+            self.assertEqual(enqueue.call_count, 2)
+
+            other_profile = self.publish_profile("internal-export")
+            pending_request = {**current_request, "profile_id": other_profile, "download_if_ready": True}
+            pending = automatic_mpp_export.start(**pending_request, request_id=str(uuid4()))
+            self.assertNotEqual(pending["exportId"], export_id)
+            resumed = automatic_mpp_export.start(**pending_request, request_id=str(uuid4()))
+            self.assertEqual(resumed["exportId"], pending["exportId"])
+            self.assertEqual(len(seen_manifests), 1)
+
     def test_protected_internal_export_keeps_frozen_schedule_and_rechecks_download_access(self):
         from dinext_msproject.api import mpp_export
 
@@ -844,6 +915,86 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         self.assertEqual(frappe.db.count("MS Project Export Snapshot", {"project": project.name}), 1)
         admin.remove_roles(role)
         self.assertEqual(start_contractor_schedule_export(**args, confirmed_draft=True), forbidden)
+
+    def test_saved_export_checks_the_current_task_of_a_bound_assignment(self):
+        from datetime import date
+
+        from dinext_msproject import frappe_schedule
+        from dinext_msproject.api import mpp_export
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+        from dinext_msproject.tests.test_assignment_capacity import TestAssignmentCapacity
+        from dinext_msproject.tests.test_managed_assignment import TestManagedAssignment
+
+        if "project_workload_assignment" not in frappe.get_installed_apps():
+            self.skipTest("requires the Dinext assignment app")
+
+        fixture = TestAssignmentCapacity()
+        day = date(2030, 6, 10)
+        project_id, manager, tasks, role = fixture._fixture(day)
+        profile = self.publish_profile("internal-export")
+        initial_id = TestManagedAssignment()._minute_revision(project_id, tasks, manager, day, profile)
+        schedule, source_file = frappe_schedule._read_revision(project_id, initial_id, lock=False)
+        assignment = fixture._save(tasks[0], manager, role, day, 2)
+        doctype = frappe_schedule.WORKLOAD_ASSIGNMENT
+        version = str(frappe.db.get_value(doctype, assignment, "modified"))
+        bindings = {"1": {"assignmentId": assignment, "taskUid": 1, "version": version}}
+        schedule["assignmentBindings"] = bindings
+        for phase in ("stored", "recalculated"):
+            model = schedule[phase]["model"]
+            model["assignments"] = [{"uniqueId": 1, "taskUniqueId": 1, "resourceUniqueId": 1,
+                                     "units": 2 / 7, "workMinutes": 120, "actualWorkMinutes": 0}]
+            model["tasks"][0]["progress"]["workMinutes"] = 120
+        store = FrappeExchangeStore()
+        native = frappe_schedule._check_scope(
+            store, store.read_project(project_id), schedule["taskIds"], lock=False, assignment_bindings=bindings,
+        )
+        revision = frappe_schedule._insert_revision(project_id, source_file, store.revision(project_id), native, schedule)
+        verifier, key, config = self.verifier(purpose="internal")
+        request = {"project_id": project_id, "request_id": str(uuid4()), "profile_id": profile,
+                   "schedule_revision_id": revision["scheduleRevisionId"], "source_revision": revision["sourceRevision"],
+                   "use_saved_revision": True}
+
+        frappe.db.set_value(doctype, assignment, "wl_value", 3)
+        self.assertNotEqual(str(frappe.db.get_value(doctype, assignment, "modified")), version)
+        with patch.dict(frappe.conf, config):
+            job = mpp_export.start_internal_schedule_export(**request)
+            self.assertIn("exportId", job, job)
+            export_id = job["exportId"]
+            try:
+                frappe.set_user(verifier)
+                worker = mpp_export.load_internal_export_manifest(export_id)
+                self.assertIn("manifest", worker, worker)
+                assignments = json.loads(worker["manifest"])["snapshot"]["model"]["assignments"]
+                self.assertEqual([row["workMinutes"] for row in assignments], [120])
+                self.assertEqual(mpp_export.finish_internal_export(
+                    export_id, **signed_output(worker["manifest"], key, internal=True))["state"], "ready")
+            finally:
+                frappe.set_user("Administrator")
+            self.assertEqual(mpp_export.download_internal_export(export_id).data, SOURCE)
+
+            get_fields = frappe_schedule.get_permitted_fields
+
+            def without_assignment_hours(record_type, **kwargs):
+                fields = get_fields(record_type, **kwargs)
+                return [field for field in fields if record_type != doctype or field != "wl_value"]
+
+            denied = {"code": "assignment_not_accessible"}
+            with patch.object(frappe_schedule, "get_permitted_fields", side_effect=without_assignment_hours):
+                self.assertEqual(mpp_export.download_internal_export(export_id), denied)
+                with self.assertRaisesRegex(ExchangeError, "assignment_not_accessible"):
+                    frappe_schedule.revision_schedule(project_id, revision["scheduleRevisionId"], frozen_export=True)
+
+            frappe.db.set_value(doctype, assignment, "task", tasks[1])
+            context = self.export_context(project_id)
+            self.assertNotIn(revision["scheduleRevisionId"], [row["id"] for row in context.get("savedRevisions", [])])
+            self.assertEqual(mpp_export.start_internal_schedule_export(**request), denied)
+            self.assertEqual(mpp_export.download_internal_export(export_id), denied)
+            self.assertEqual(mpp_export.download_internal_export(export_id, "report"), denied)
+            try:
+                frappe.set_user(verifier)
+                self.assertEqual(mpp_export.load_internal_export_manifest(export_id), denied)
+            finally:
+                frappe.set_user("Administrator")
 
     def test_verified_worker_seals_manifest_and_result_and_rechecks_issuer_revocation(self):
         from frappe.client import get as get_document
@@ -1003,6 +1154,9 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
                 result = mpp_export.start_contractor_schedule_export(**request, profile_id=external,
                                                                     confirmed_draft=True, require_verified=True)
                 self.assertEqual(result, {"code": "export_verifier_unconfigured"})
+                result = mpp_export.start_contractor_schedule_export(**request, profile_id=external,
+                                                                    confirmed_draft=True, use_saved_revision=True)
+                self.assertEqual(result, {"code": "export_verifier_unconfigured"})
             frappe.set_user("Administrator")
             verifier, key, config = self.verifier()
             with patch.dict(frappe.conf, config):
@@ -1017,11 +1171,22 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
                 frappe.set_user(actors[0])
                 self.assertEqual(mpp_export.start_contractor_schedule_export(**request, profile_id=external,
                                                                              confirmed_draft=True, require_verified=True), frozen)
+                context = self.export_context(project.name)
+                self.assertIsNone(context["revision"])
+                saved, = context["savedRevisions"]
+                self.assertEqual((saved["id"], saved["purposes"]), (revision["scheduleRevisionId"], ["contractor-export"]))
+                selected = mpp_export.start_contractor_schedule_export(
+                    **{**request, "request_id": str(uuid4())}, profile_id=external, confirmed_draft=True, use_saved_revision=True,
+                )
+                self.assertEqual(selected.get("scheduleRevisionId"), saved["id"], selected)
+                self.assertNotIn("manifest", selected)
                 frappe.set_user(verifier)
                 manifest = mpp_export.load_contractor_export_manifest(frozen["exportId"])
                 self.assertIn("manifest", manifest, manifest)
                 completed = mpp_export.finish_contractor_export(frozen["exportId"], **signed_output(manifest["manifest"], key))
                 self.assertIn("artifactSha256", completed, completed)
+                saved_manifest = mpp_export.load_contractor_export_manifest(selected["exportId"])
+                self.assertEqual(saved_manifest.get("manifestSha256"), selected["manifestSha256"], saved_manifest)
                 frappe.set_user(actors[1])
                 self.assertEqual(self.export_context(project.name)["recentJobs"], [])
                 self.assertEqual(mpp_export.download_contractor_export(frozen["exportId"]), {"code": "export_not_found"})

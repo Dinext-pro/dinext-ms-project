@@ -12,12 +12,14 @@ after_migrate = "dinext_msproject.api.journal_oauth.ensure_client"
 auth_hooks = ["dinext_msproject.api.journal_oauth.limit_journal_bearer"]
 
 doctype_js = {
-    "Project": ["public/js/project_mpp_import.js", "public/js/project_mpp_export.js"],
     "Project Workload Assignment": "public/js/assignment_capacity.js",
 }
 
 doctype_tree_js = {
-    "Task": ["public/js/task_tree_addin.js"],
+    "Task": [
+        "public/js/project_mpp_import.js", "public/js/project_mpp_export.js", "public/js/task_tree_mpp.js",
+        "public/js/task_tree_addin.js",
+    ],
 }
 
 doc_events = {

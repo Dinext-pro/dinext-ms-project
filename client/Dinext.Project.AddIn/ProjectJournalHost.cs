@@ -101,11 +101,34 @@ namespace Dinext.Project.AddIn
                 {
                     if (journal.IsInitialized)
                         throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
-                    var initial = document.Capture();
+                    var issued = connection.InitialArtifactSha256 != null;
+                    if (issued)
+                    {
+                        connection.RequireInitialContent(planPath);
+                        var source = server.Run(() => server.Client.ResolveWorkingMppAsync(connection.InitialArtifactSha256));
+                        connection.RequireInitialRevision(source, snapshot);
+                    }
+                    var active = application.ActiveProject;
+                    var initial = issued ? ManagedMppDocument.CaptureDraft(active, connection.TaskIds, protectSchedule: true)
+                        : document.Capture();
                     VerifyTitles(initial, snapshot.Snapshot);
                     if (connection.InitialScheduleFingerprint != null && initial.Fingerprint != connection.InitialScheduleFingerprint)
                         throw new InvalidDataException("Расписание MPP изменилось после привязки. Откройте сохранённый файл.");
-                    persisted = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), initial.Fingerprint));
+                    try
+                    {
+                        if (issued)
+                        {
+                            ManagedMppDocument.VerifyTaskText(connection.ProtectedTaskText, ManagedMppDocument.CaptureTaskText(active));
+                            if (document.TaskTypes != null)
+                                initial = document.InitializeVerifiedTaskTypes(snapshot.TaskTypes);
+                        }
+                        persisted = document.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), initial.Fingerprint), enableProperties: issued);
+                    }
+                    catch (Exception error) when (issued && !ManagedMppDocument.HasManagedProperties(planPath))
+                    {
+                        throw new InvalidDataException(
+                            "Первая контрольная точка не записана. Закройте MPP без сохранения и снова откройте скачанный файл.", error);
+                    }
                 }
                 else if (!journal.IsInitialized)
                 {

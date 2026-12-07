@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -55,6 +56,77 @@ public sealed partial class ExchangeClient
         if (result.ProjectId != projectId || result.PlanId == Guid.Empty || (planId is not null && result.PlanId != planId))
             throw new ExchangeException(502, "invalid_plan_binding");
         return result;
+    }
+
+    public Task<WorkingMppSource> ResolveWorkingMppAsync(string artifactDigest, CancellationToken token = default) =>
+        ResolveWorkingMppAsync(artifactDigest, null, token);
+
+    public async Task<WorkingMppSource> ResolveWorkingMppAsync(string artifactDigest, Guid? releaseId,
+        CancellationToken token = default, string? contentSha256 = null)
+    {
+        RequireArtifactDigest(artifactDigest);
+        var query = "working_mpp.resolve?artifact_sha256=" + artifactDigest;
+        if (releaseId is { } release)
+            query += "&release_id=" + release.ToString("D");
+        if (contentSha256 != null)
+        {
+            RequireArtifactDigest(contentSha256);
+            query += "&content_sha256=" + contentSha256;
+        }
+        var source = await SendAsync<WorkingMppSource>(HttpMethod.Get, query, null, token).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(source.ProjectId) || source.ScheduleRevisionId == Guid.Empty ||
+            !ProfileDigest.IsMatch(source.SourceRevision ?? "") || source.TaskIds is null || source.TaskIds.Count == 0 ||
+            source.TaskIds.Any(string.IsNullOrWhiteSpace) ||
+            source.TaskIds.Distinct(StringComparer.Ordinal).Count() != source.TaskIds.Count ||
+            source.ResourceUids is null || source.ResourceUids.Any(uid => uid <= 0) ||
+            source.ResourceUids.Distinct().Count() != source.ResourceUids.Count ||
+            !ProfileDigest.IsMatch(source.ArtifactSha256 ?? "") ||
+            (source.ContentSha256 != null && !ProfileDigest.IsMatch(source.ContentSha256)) ||
+            (releaseId is null && source.ArtifactSha256 != artifactDigest &&
+             (contentSha256 is null || source.ContentSha256 != contentSha256)))
+        {
+            throw new ExchangeException(502, "invalid_working_mpp_source");
+        }
+        return source;
+    }
+
+    public async Task<byte[]> DownloadWorkingMppReferenceAsync(string artifactDigest, CancellationToken token = default)
+    {
+        RequireArtifactDigest(artifactDigest);
+        var uri = new Uri(_endpoint, "dinext_msproject.api.working_mpp.reference?artifact_sha256=" + artifactDigest);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(_http.Timeout);
+        using var response = await _http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw new ExchangeException((int)response.StatusCode, "working_mpp_reference_unavailable");
+        if (response.Content.Headers.ContentType?.MediaType != "application/octet-stream")
+            throw new ExchangeException(502, "invalid_working_mpp_reference");
+        const int maxBytes = 10 * 1024 * 1024;
+        using var closeOnTimeout = deadline.Token.Register(response.Dispose);
+        using var source = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        using var content = new MemoryStream();
+        var buffer = new byte[65536];
+        for (;;)
+        {
+            var received = await source.ReadAsync(buffer, 0, buffer.Length, deadline.Token).ConfigureAwait(false);
+            if (received == 0)
+                break;
+            if (content.Length + received > maxBytes)
+                throw new ExchangeException(502, "invalid_working_mpp_reference");
+            content.Write(buffer, 0, received);
+        }
+        deadline.Token.ThrowIfCancellationRequested();
+        var bytes = content.ToArray();
+        using var sha = SHA256.Create();
+        if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != artifactDigest)
+            throw new ExchangeException(502, "invalid_working_mpp_reference");
+        return bytes;
+    }
+
+    private static void RequireArtifactDigest(string artifactDigest)
+    {
+        if (!ProfileDigest.IsMatch(artifactDigest ?? ""))
+            throw new ArgumentException("The verified MPP SHA-256 is required.", nameof(artifactDigest));
     }
 
     public Task<ManagedPlanSnapshot> GetManagedSnapshotAsync(string projectId, Guid planId,

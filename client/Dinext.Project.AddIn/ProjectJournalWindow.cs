@@ -293,6 +293,14 @@ namespace Dinext.Project.AddIn
                     "Вход в Dinext отменён. Его можно начать снова.",
                 ExchangeException exchange when exchange.Code == "journal_oauth_required" || exchange.StatusCode == 401 =>
                     "Войдите в Dinext через «Привязать MPP», чтобы подключить журнал.",
+                ExchangeException exchange when exchange.Code == "working_mpp_not_found" =>
+                    "Скачайте внутренний MPP из дерева задач Dinext под своей учётной записью и откройте его для привязки.",
+                ExchangeException exchange when exchange.Code == "working_mpp_stale" =>
+                    "Редакция графика изменилась. Скачайте текущий внутренний MPP из Dinext.",
+                ExchangeException exchange when exchange.Code == "working_mpp_ambiguous" =>
+                    "Dinext нашёл несколько редакций для этого файла. Скачайте текущий внутренний MPP из проекта.",
+                ExchangeException exchange when exchange.Code == "profile_not_available" =>
+                    "Для этого проекта требуется опубликованный профиль управляемого плана по умолчанию.",
                 ExchangeException exchange when exchange.Code == "task_deletion_disabled" =>
                     "Опубликованный профиль Dinext запрещает удаление задач.",
                 ExchangeException exchange when exchange.Code == "task_creation_disabled" =>
@@ -330,17 +338,11 @@ namespace Dinext.Project.AddIn
     internal sealed class ProjectJournalSetup : Form
     {
         private readonly TextBox site = new TextBox();
-        private readonly TextBox projectId = new TextBox();
-        private readonly TextBox profileId = new TextBox();
-        private readonly TextBox mapping = new TextBox { Multiline = true, Height = 100, ScrollBars = ScrollBars.Vertical };
         private readonly Button signIn = new Button { Text = "Войти через Dinext", AutoSize = true };
         private readonly Label signInStatus = new Label { AutoSize = true, MaximumSize = new Size(470, 0) };
         private CancellationTokenSource signInCancellation;
 
         public string SiteAddress => site.Text.Trim();
-        public string ProjectId => projectId.Text.Trim();
-        public string ProfileId => string.IsNullOrWhiteSpace(profileId.Text) ? null : profileId.Text.Trim();
-        public string Mapping => mapping.Text;
         public JournalOAuthTokens Tokens { get; private set; }
         public JournalOAuthAccount Account { get; private set; }
 
@@ -348,18 +350,13 @@ namespace Dinext.Project.AddIn
         {
             Text = previous == null ? "Привязать MPP к Dinext" : "Повторно войти в Dinext";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(515, previous == null ? 365 : 170);
+            ClientSize = new Size(515, 170);
             ShowInTaskbar = false;
             site.Text = previous?.Site ?? "";
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(14) };
             Controls.Add(layout);
             if (previous == null)
-            {
                 Add(layout, "Адрес сайта Dinext", site);
-                Add(layout, "ID проекта Dinext", projectId);
-                Add(layout, "ID профиля. Оставьте пустым для профиля по умолчанию", profileId);
-                Add(layout, "Соответствия задач. По одному UID=ID задачи Dinext в строке", mapping);
-            }
             else
                 layout.Controls.Add(new Label { Text = $"Пользователь {previous.UserId}", AutoSize = true });
             layout.Controls.Add(signInStatus);
@@ -423,7 +420,7 @@ namespace Dinext.Project.AddIn
         private void SetSignInBusy(bool busy)
         {
             signIn.Enabled = !busy;
-            site.ReadOnly = projectId.ReadOnly = profileId.ReadOnly = mapping.ReadOnly = busy;
+            site.ReadOnly = busy;
         }
 
         private static void Add(TableLayoutPanel layout, string label, TextBox input)

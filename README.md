@@ -109,7 +109,11 @@ Dinext.Project.DesktopProbe.exe export-contractor 2019 frozen-contractor.json co
 
 `extract` produces the review input for `api.mpp.preview_import`. The server binds confirmation to the source hash, current permissions and the published profile. For flat unscheduled tasks, any dates supplied by the site require `accept_default_dates`. To import a supported hierarchy and day-level schedule into native tasks, pass `schedule_projection: true` to both preview and commit. The revision retains the minute-resolution source schedule and reports the limits of the native Task projection.
 
-Open **Export MPP** in the Dinext Project form to request an internal copy or confirm a contractor draft. The form offers export types according to your permissions. Copy the request ID for the enrolled Project verifier. After verification, refresh the form dialog to download the MPP and the verification report.
+Open the project task tree and click **Export MPP** to download the current saved schedule. **MPP export options** lets you select a saved revision or request a contractor copy according to your permissions. Dinext uses the signed-in user's OAuth session and verifies new files with Project 2019 before delivery.
+
+Download the Windows installer from **Actions → Download add-in for Project 2019** in the same task tree. After installing, open the internal MPP in Project, select **Dinext → Link MPP**, and sign in through Dinext. The add-in identifies the project and applies its published managed-plan profile.
+
+### Diagnostic and compatibility export APIs
 
 `api.mpp_export.start_schedule_export` accepts the project, request ID, schedule revision ID, source revision, and optional internal export profile. Save the returned `manifest` as UTF-8 and check it against `manifestSha256`. The native writer builds a fresh plan, reopens it read-only, recalculates, and checks the schedule before it moves the MPP to the requested path. Its report identifies the frozen revision and hashes the manifest and the resulting MPP. If a Desk edit supersedes the revision, the export API rejects it. `api.mpp_export.start_draft_export` freezes task names for the separate unscheduled draft route.
 

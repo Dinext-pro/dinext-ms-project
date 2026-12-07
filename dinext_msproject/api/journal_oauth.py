@@ -31,6 +31,8 @@ _JOURNAL_METHODS = frozenset({
     "managed.identity",
     "managed.apply_batch",
     "managed.receipt",
+    "working_mpp.resolve",
+    "working_mpp.reference",
     "managed_creation.preview_task_creation",
     "managed_creation.apply_task_creation",
     "managed_structure.preview_task_deletion",

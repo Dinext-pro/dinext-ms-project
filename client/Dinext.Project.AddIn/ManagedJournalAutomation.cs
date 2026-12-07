@@ -32,17 +32,18 @@ namespace Dinext.Project.AddIn
             var path = Path.GetFullPath(configurationPath);
             configuration = new JavaScriptSerializer().Deserialize<ProbeConfiguration>(File.ReadAllText(path));
             var directory = Path.GetDirectoryName(path);
-            trace = new TraceScenario(Path.Combine(directory, "journal-probe.mpp"),
+            var filename = configuration.BindVerifiedExport ? Path.GetFileName(configuration.VerifiedExportFileName) : "journal-probe.mpp";
+            trace = new TraceScenario(Path.Combine(directory, filename),
                 Path.Combine(directory, "journal-vsto.jsonl"), "journal-2019", null, null);
             connection = new ProjectJournalConnection
             {
                 Site = "http://localhost:8000/",
                 SiteId = configuration.SiteId, UserId = configuration.UserId,
                 ProjectId = configuration.ProjectId, ProfileId = configuration.ProfileId,
-                PlanId = Guid.ParseExact(configuration.PlanId, "D"),
+                PlanId = configuration.BindVerifiedExport ? Guid.Empty : Guid.ParseExact(configuration.PlanId, "D"),
                 OAuth = string.IsNullOrWhiteSpace(token) ? null : new JournalOAuthTokens
                     { AccessToken = token, ExpiresAtUtc = DateTimeOffset.MaxValue },
-                TaskIds = configuration.TaskIds.ToDictionary(item => int.Parse(item.Key, NumberStyles.None,
+                TaskIds = configuration.TaskIds?.ToDictionary(item => int.Parse(item.Key, NumberStyles.None,
                     CultureInfo.InvariantCulture), item => item.Value),
             };
         }
@@ -113,6 +114,13 @@ namespace Dinext.Project.AddIn
         {
             var project = application.ActiveProject;
             ProjectJournalView.RequireSupportedLayout(project);
+            if (configuration.BindVerifiedExport)
+            {
+                var account = new JournalOAuthAccount { SiteId = connection.SiteId, UserId = connection.UserId };
+                files.Save(ProjectJournalConnection.BindExport(project, files.PlanPath, connection.Site,
+                    connection.OAuth, account), replace: false);
+                return;
+            }
             ProjectJournalConnection.RequireNewBinding(project, files.PlanPath);
             using var server = new ProjectJournalServer(connection);
             var authorized = server.GetSnapshot(connection);
@@ -293,6 +301,8 @@ namespace Dinext.Project.AddIn
             public string ProfileId { get; set; }
             public Dictionary<string, string> TaskIds { get; set; }
             public bool Working { get; set; }
+            public bool BindVerifiedExport { get; set; }
+            public string VerifiedExportFileName { get; set; }
         }
     }
 }

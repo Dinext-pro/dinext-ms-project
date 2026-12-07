@@ -170,23 +170,31 @@ namespace Dinext.Project.AddIn
             var current = Application.ActiveProject;
             var files = new ProjectJournalFiles(current?.FullName);
             files.RequireOriginalPath();
-            if (current.ReadOnly || !current.Saved)
-                throw new InvalidOperationException("Сохраните MPP перед привязкой и откройте его для записи.");
             var previous = files.HasConnection ? files.Load() : null;
+            if (current.ReadOnly || (previous != null && !current.Saved && !files.MayRetryInitialBinding(previous)))
+                throw new InvalidOperationException("Сохраните MPP перед привязкой и откройте его для записи.");
             using var form = new ProjectJournalSetup(previous);
             if (form.ShowDialog() != DialogResult.OK)
                 return;
             ProjectJournalView.RequireSupportedLayout(current);
             if (previous == null)
-                files.Save(ProjectJournalConnection.Bind(current, files.PlanPath, form.SiteAddress, form.ProjectId,
-                    form.ProfileId, form.Mapping, form.Tokens, form.Account), replace: false);
+                files.Save(ProjectJournalConnection.BindExport(current, files.PlanPath, form.SiteAddress,
+                    form.Tokens, form.Account), replace: false);
             else
             {
                 previous.RequireAccount(form.Account);
-                previous.OAuth = form.Tokens;
-                using var server = new ProjectJournalServer(previous);
-                server.GetSnapshot(previous);
-                files.Save(previous, replace: true);
+                if (files.MayRetryInitialBinding(previous) &&
+                    open.TryGetValue(files.PlanPath, out var provisional) && !provisional.CanEdit)
+                    ReleaseHost(files.PlanPath);
+                if (!files.TryRetryInitialBinding(current, previous, form.Tokens, form.Account))
+                {
+                    if (!current.Saved)
+                        throw new InvalidOperationException("Сохраните MPP перед повторным входом в Dinext.");
+                    previous.OAuth = form.Tokens;
+                    using var server = new ProjectJournalServer(previous);
+                    server.GetSnapshot(previous);
+                    files.Save(previous, replace: true);
+                }
                 ReleaseHost(files.PlanPath);
             }
             RefreshNativeHistory();

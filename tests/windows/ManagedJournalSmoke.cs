@@ -320,6 +320,11 @@ internal static partial class ManagedJournalSmoke
         }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode == "working-verified-export" || mode == "working-verified-export-offline")
+        {
+            CheckVerifiedExport(app, path, service, config, proof, offline: mode == "working-verified-export-offline");
+            return;
+        }
         if (mode.StartsWith("working-creation-", StringComparison.Ordinal))
         {
             RunTaskCreation(app, path, service, mode, config, proof);
@@ -753,6 +758,58 @@ internal static partial class ManagedJournalSmoke
             if (IsActive(app, standalone))
                 app.FileCloseEx(Save: Discard);
         }
+    }
+
+    private static void CheckVerifiedExport(MSP.Application app, string path, object service, Dictionary<string, object> config,
+        List<string> proof, bool offline)
+    {
+        var originalTitle = (string)config["FixtureTaskTitle"];
+        var editedTitle = (string)config["EditedTaskTitle"];
+        var expectedType = config.TryGetValue("ExpectedTypeCode", out var type) ? type as string : null;
+        if (offline)
+        {
+            Check(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_TOKEN")) &&
+                (string)Call(service, "OpenOfflineWithoutTransport") == "Unchanged" &&
+                app.ActiveProject.Tasks.Cast<MSP.Task>().Any(task => task?.Name == editedTitle &&
+                    (expectedType == null || task.Text12 == expectedType)),
+                "the cold Project process reopened the saved file and its journal with HTTP transport disabled", proof);
+            return;
+        }
+        var original = ReadSavedBytes(path);
+        using (var digest = SHA256.Create())
+            proof.Add("Project rewrote raw metadata on open: " + !string.Equals(BitConverter.ToString(digest.ComputeHash(original)).Replace("-", ""),
+                (string)config["ArtifactSha256"], StringComparison.OrdinalIgnoreCase));
+        Check(!File.Exists(JournalConnectionPath(path)) && app.ActiveProject.RemoveFileProperties,
+            "the downloaded file had no local mapping and was configured to remove saved properties", proof);
+        Call(service, "ShowGantt");
+        var target = app.ActiveProject.Tasks.Cast<MSP.Task>().Single(task => task?.Name == originalTitle);
+        if (expectedType != null)
+            Check(string.IsNullOrEmpty(target.Text12), "the verified download began without a task type in Text12", proof);
+        var uid = target.UniqueID;
+        var duration = target.Duration;
+        var links = target.TaskDependencies.Count;
+        target.Duration = Convert.ToInt32(duration) + 60;
+        Check(!Equals(target.Duration, duration), "changed the working schedule in memory before binding", proof);
+        Reject("Открытый график отличается", () => Call(service, "Open"));
+        Check(!File.Exists(JournalConnectionPath(path)) && ReadSavedBytes(path).SequenceEqual(original),
+            "the rejected unsaved schedule did not change the downloaded file or attach a journal", proof);
+        Check(app.FileCloseEx(Save: Discard) && app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true),
+            "reopened the verified download after discarding the unsaved edit", proof);
+        Call(service, "ShowGantt");
+        target = app.ActiveProject.Tasks.get_UniqueID(uid);
+        Check((string)Call(service, "Open") == "Unchanged" && !app.ActiveProject.RemoveFileProperties &&
+            File.Exists(JournalConnectionPath(path)) && !ReadSavedBytes(path).SequenceEqual(original),
+            "personal OAuth resolved the project and tasks and wrote the first native checkpoint", proof);
+        if (expectedType != null)
+            Check(target.Text12 == expectedType, "the first checkpoint included the task type authorized by Dinext", proof);
+        Call(service, "Rename", uid, editedTitle);
+        Call(service, "Save");
+        Check(target.Name == editedTitle && Equals(target.Duration, duration) && target.TaskDependencies.Count == links,
+            "the title edit saved in Project and kept the task duration and links", proof);
+        var batch = (string)Call(service, "Freeze");
+        Check((string)Call(service, "Deliver") == "ReceiptStored", "Dinext accepted the edit from the bound download", proof);
+        Call(service, "Confirm");
+        proof.Add($"Verified receipt batch {batch}");
     }
 
     private static void CheckOwnedSchedule(MSP.Application app, string path, object service, Dictionary<string, object> config,

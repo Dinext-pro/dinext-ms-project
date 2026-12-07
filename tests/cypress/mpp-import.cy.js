@@ -1,4 +1,4 @@
-describe('Initial MPP import from a Project form', () => {
+describe('Initial MPP import from the task tree', () => {
   const modal = () => cy.get('.modal:visible').filter(':has(input[data-mpp-source])');
   const api = name => `**/api/method/dinext_msproject.api.mpp.${name}`;
   const preview = () => modal().contains('button', 'Preview import');
@@ -19,8 +19,11 @@ describe('Initial MPP import from a Project form', () => {
       usr: Cypress.env('username') || 'msp-browser@example.test',
       pwd: Cypress.env('password'),
     }).its('status').should('eq', 200);
-    cy.visit('/app/project/' + encodeURIComponent(Cypress.env('project')));
+    cy.visit('/app/tree/Task?project=' + encodeURIComponent(Cypress.env('project')));
+    cy.window({timeout: 90000}).its('frappe.views.trees.Task.page.fields_dict.project', {timeout: 90000})
+      .should(field => expect(field.get_value()).to.eq(Cypress.env('project')));
     cy.contains('button', 'Import from MPP', {timeout: 90000}).click({waitForAnimations: false});
+    cy.window().its('cur_dialog.display').should('eq', true);
     chooseFiles();
   });
 
@@ -41,7 +44,7 @@ describe('Initial MPP import from a Project form', () => {
       canCommit: false, previewToken: null,
     }}}).as('preview');
     preview().click();
-    cy.wait('@preview');
+    cy.wait('@preview').its('request.body.project_id').should('eq', Cypress.env('project'));
     modal().should('contain.text', '<img data-mpp-untrusted>')
       .and('contain.text', '2019-08-12T08:30:00').and('contain.text', 'Summary task 8, saved finish 2019-08-12T09:20:00');
     modal().contains('td', /^30$/).should('exist');
@@ -157,5 +160,51 @@ describe('Initial MPP import from a Project form', () => {
     commit().should('not.exist');
     preview().should('be.enabled');
     modal().find('[role="status"]').should('contain.text', 'The target project already has tasks.');
+  });
+
+  it('checks write permission on the selected project before reopening import', () => {
+    modal().contains('button', 'Close').click();
+    cy.get('.modal:visible input[data-mpp-source]').should('not.exist');
+    cy.intercept({method: 'GET', pathname: '/api/method/frappe.client.has_permission'}, req => {
+      expect(req.query).to.include({doctype: 'Project', docname: Cypress.env('project'), perm_type: 'write'});
+      req.reply({body: {message: {has_permission: false}}});
+    }).as('deniedProject');
+    cy.contains('button', 'Import from MPP').click();
+    cy.wait('@deniedProject');
+    cy.get('.modal:visible').should('contain.text', 'You do not have permission to import a schedule into this project.');
+    cy.get('.modal:visible input[data-mpp-source]').should('not.exist');
+  });
+
+  it('creates a new project with the entered details and selects it in the same tree', () => {
+    modal().contains('button', 'Close').click();
+    cy.get('.modal:visible input[data-mpp-source]').should('not.exist');
+    const actions = '.inner-group-button[data-label="Actions"]';
+    cy.get(actions).find('button').click();
+    cy.get(actions).contains('a', 'New project from MPP').click();
+    cy.window().its('cur_dialog.display').should('eq', true);
+    cy.intercept('POST', '**/api/method/frappe.client.validate_link', {
+      body: {message: {name: 'Synthetic company'}},
+    });
+    modal().find('input[data-fieldname="new_project_name"]').type('Schedule from MPP');
+    cy.window().then(win => win.cur_dialog.set_value('new_company', 'Synthetic company'));
+    chooseFiles();
+
+    cy.intercept('POST', api('preview_new_project_import'), req => {
+      expect(req.body.project_intent).to.include({projectName: 'Schedule from MPP', company: 'Synthetic company'});
+      expect(req.body).not.to.have.property('project_id');
+      req.reply({body: {message: {canCommit: true, previewToken: 'new-project-preview', issues: []}}});
+    }).as('newPreview');
+    cy.intercept('POST', api('commit_new_project_import'), {
+      body: {message: {status: 'draft', projectId: 'fresh-mpp-project'}},
+    }).as('newCommit');
+    cy.window().its('frappe.views.trees.Task.page.fields_dict.project').then(field => {
+      cy.stub(field, 'set_value').resolves().as('selectProject');
+    });
+    preview().click();
+    cy.wait('@newPreview');
+    commit().click();
+    cy.wait('@newCommit');
+    cy.get('@selectProject').should('have.been.calledWith', 'fresh-mpp-project');
+    cy.location('pathname').should('include', '/tree/Task');
   });
 });

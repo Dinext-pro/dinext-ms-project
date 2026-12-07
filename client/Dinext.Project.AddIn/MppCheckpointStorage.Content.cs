@@ -9,9 +9,28 @@ using STATSTG = System.Runtime.InteropServices.ComTypes.STATSTG;
 
 namespace Dinext.Project.AddIn
 {
+#if NET8_0_OR_GREATER
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+#endif
     internal static partial class MppCheckpointStorage
     {
         internal static string ReadOpenContentDigest(string path) => ReadSharedCopy(path, ReadContentDigest);
+
+        internal static string ReadContentDigest(byte[] contents)
+        {
+            var copy = Path.Combine(Path.GetTempPath(), $"Dinext-reference-{Guid.NewGuid():N}.mpp");
+            var created = false;
+            try
+            {
+                using (var file = new FileStream(copy, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    file.Write(contents, 0, contents.Length);
+                }
+                return ReadContentDigest(copy);
+            }
+            finally { if (created) File.Delete(copy); }
+        }
 
         internal static string ReadContentDigest(string path)
         {
@@ -27,7 +46,8 @@ namespace Dinext.Project.AddIn
                 WriteContent(writer, storage, new byte[64 * 1024], bytesRead, root: true);
                 writer.Flush();
                 stream.FlushFinalBlock();
-                return BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant();
+                return BitConverter.ToString(digest.Hash ?? throw new CryptographicException("MPP digest is missing."))
+                    .Replace("-", "").ToLowerInvariant();
             }
             finally
             {

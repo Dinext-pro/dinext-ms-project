@@ -42,13 +42,21 @@ Preview version {0},Проверить версию {0}
 Profile ID,Идентификатор профиля
 Export MPP,Выдать MPP
 Internal MPP,Внутренний MPP
-Contractor draft MPP,Черновик MPP для подрядчика
+Contractor MPP,MPP для подрядчика
+Export internal MPP,Выдать внутренний MPP
+Export contractor MPP,Выдать MPP для подрядчика
 You do not have permission to export this schedule.,У вас нет права выдать этот график.
 The project changed. Refresh the available revision.,Проект изменился. Обновите доступную редакцию.
 Select a published export profile for this project.,Укажите опубликованный профиль выдачи для проекта.
 The export profile changed. Request a new MPP.,Профиль выдачи изменился. Запросите новый MPP.
 You do not have access to the source schedule.,У вас нет доступа к исходному графику.
 Project verification is unavailable for this export.,Проверка в Project недоступна для этой выдачи.
+Project could not verify this MPP. Request it again.,Project не смог проверить MPP. Запросите файл ещё раз.
+Retry verification,Повторить проверку
+Waiting for Project 2019 to become available,Ожидается освобождение Project 2019
+OAuth access for MPP export is unavailable.,Доступ через OAuth к выдаче MPP недоступен.
+Sign in to Dinext to export MPP.,Войдите в Dinext для выдачи MPP.
+MPP export options,Варианты выдачи MPP
 The export is still being prepared. Try again.,Выдача ещё обрабатывается. Повторите запрос.
 MPP export failed ({0}).,Не удалось выдать MPP ({0}).
 Recent MPP requests,Последние запросы на выдачу MPP
@@ -57,11 +65,13 @@ Ready,Готово
 Unavailable,Недоступно
 Loading…,Загрузка…
 Download MPP,Скачать MPP
-Download verification report,Скачать протокол проверки
 Copy export request ID,Скопировать идентификатор запроса
 Leave blank to use the default export profile.,Пустое поле использует профиль выдачи по умолчанию.
 Saved schedule from {0},График сохранён {0}
-Request a draft MPP for the contractor?,Запросить черновик MPP для подрядчика?
+Schedule revision,Редакция графика
+Current saved schedule from {0},Текущая сохранённая редакция от {0}
+Select a saved schedule,Выберите сохранённую редакцию графика
+Request an MPP for the contractor?,Запросить MPP для подрядчика?
 There is no saved schedule available for export with your permissions.,С вашими правами нет сохранённого графика для выдачи.
 MPP request sent for Project verification.,Запрос на MPP передан на проверку в Project.
 Profile name,Название профиля
@@ -147,7 +157,6 @@ Creating the draft…,Создаём черновик…
 Dependencies,Связи
 Dependency,Связь
 Difference in minutes,Разница в минутах
-Enter the project name and company on the Project form first.,Сначала укажите название и компанию в карточке проекта.
 Expected value,Ожидаемое значение
 External resource,Внешний ресурс
 Field,Поле
@@ -155,6 +164,7 @@ Finish,Окончание
 I checked compatibility in Microsoft Project,Я проверил совместимость в Microsoft Project
 Import failed ({0}).,Импорт завершился ошибкой ({0}).
 Import from MPP,Импорт из MPP
+New project from MPP,Новый проект из MPP
 Import preview,Предпросмотр импорта
 Import profile ID,ID профиля импорта
 "Import profile {0}, version {1}","Профиль импорта {0}, версия {1}"
@@ -177,7 +187,6 @@ Resource mapping,Сопоставление ресурсов
 Resources,Ресурсы
 Result,Результат
 Review the result and confirm to create the draft.,Проверьте результат и подтвердите создание черновика.
-Save the Project form before importing its schedule.,Сохраните карточку проекта перед импортом графика.
 Saved in MPP,Сохранено в MPP
 Schedule,График
 Select a published import profile for this project.,Укажите опубликованный профиль импорта для этого проекта.
@@ -193,7 +202,7 @@ Task,Задача
 Tasks,Задачи
 The additional baseline will stay in the source MPP.,Дополнительный базовый план будет доступен в исходном MPP.
 The diagnostic report belongs to a different MPP file.,Диагностический отчёт относится к другому файлу MPP.
-"The draft uses the name, company, type and payment scheme from this Project form.","Для черновика используются название, компания, тип и схема оплаты из карточки проекта."
+You do not have permission to import a schedule into this project.,У вас нет права импортировать график в этот проект.
 The minute schedule is stored in the revision. Dinext recalculation is unverified.,График с точностью до минут сохранится в редакции. Пересчёт в Dinext ещё требует проверки.
 The project already has an initial MPP import.,Первичный импорт MPP в этот проект уже выполнен.
 The project or import profile changed. Preview the import again.,Проект или профиль импорта изменился. Повторите предпросмотр.

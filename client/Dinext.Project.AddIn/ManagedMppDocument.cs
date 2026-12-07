@@ -131,7 +131,8 @@ namespace Dinext.Project.AddIn
 
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
             ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false,
-            bool compareAfterDeletion = false, MSP.Task removedTask = null, MppAssignmentAddition addition = null)
+            bool compareAfterDeletion = false, MSP.Task removedTask = null, MppAssignmentAddition addition = null,
+            IReadOnlyDictionary<string, string> expectedTypes = null)
         {
             RequireOwnResourcePool(project);
             if (!protectSchedule && project.Resources.Count != 0)
@@ -168,7 +169,7 @@ namespace Dinext.Project.AddIn
                 WriteValue(writer, task.ConstraintType);
                 WriteValue(writer, task.ConstraintDate);
                 if (taskTypes?.Contains(uid) == true)
-                    typeIds.Add(id, taskTypes.GetTypeId(task));
+                    typeIds.Add(id, expectedTypes == null ? taskTypes.GetTypeId(task) : expectedTypes[id]);
                 if (taskTypes?.Contains(uid) != true || taskTypes.FieldId != MSP.PjField.pjTaskText8)
                     WriteValue(writer, task.Text8);
             }
@@ -323,7 +324,7 @@ namespace Dinext.Project.AddIn
                 throw new MppTaskLookupChangedException();
         }
 
-        private static void VerifyTaskText(IReadOnlyDictionary<int, string> protectedText,
+        internal static void VerifyTaskText(IReadOnlyDictionary<int, string> protectedText,
             IReadOnlyDictionary<int, string> current)
         {
             var changed = protectedText.Keys.Union(current.Keys).Where(uid =>
@@ -352,6 +353,30 @@ namespace Dinext.Project.AddIn
             var code = TaskTypes.GetCode(typeId);
             var field = TaskTypes.FieldId;
             MutateTask(uid, TaskFieldAction(field), code, () => task.SetField(field, code));
+        }
+
+        internal ManagedTitleDocumentState InitializeVerifiedTaskTypes(TaskTypeSnapshot snapshot)
+        {
+            var additions = new List<KeyValuePair<string, string>>();
+            foreach (var uid in TaskTypes.TaskUids)
+            {
+                var taskId = taskIds[uid];
+                if (!snapshot.Values.TryGetValue(taskId, out var expected))
+                    throw new MppTaskTypeMismatchException(uid);
+                var before = ReadTaskType(uid);
+                if (before == expected)
+                    continue;
+                if (before != null)
+                    throw new MppTaskTypeMismatchException(uid);
+                additions.Add(new KeyValuePair<string, string>(taskId, expected));
+            }
+            var intended = CaptureDraft(project, taskIds, TaskTypes, protectSchedule, expectedTypes: snapshot.Values);
+            foreach (var entry in additions)
+                SetTaskType(entry.Key, entry.Value);
+            var observed = Capture();
+            if (observed.Fingerprint != intended.Fingerprint)
+                throw new InvalidDataException("Project изменил график при заполнении типов задач из Dinext.");
+            return observed;
         }
 
         internal static string TaskFieldAction(MSP.PjField field)
@@ -418,7 +443,9 @@ namespace Dinext.Project.AddIn
             ? TaskTypes == null ? ScheduleCheckpointVersion : TypedScheduleCheckpointVersion
             : TaskTypes == null ? CalendarCheckpointVersion : TaskTypeCheckpointVersion;
 
-        public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected)
+        public PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected) => SaveCheckpoint(expected, enableProperties: false);
+
+        internal PlanCheckpoint SaveCheckpoint(PlanCheckpoint expected, bool enableProperties)
         {
             RequireActive();
             RequireOwnResourcePool(project);
@@ -427,7 +454,11 @@ namespace Dinext.Project.AddIn
             if (protectSchedule && Capture().Fingerprint != expected.Fingerprint)
                 throw new InvalidDataException("Расписание в MPP изменилось перед сохранением контрольной точки.");
             if ((bool)Get(project, "RemoveFileProperties"))
-                throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
+            {
+                if (!enableProperties)
+                    throw new InvalidOperationException("Project is configured to remove the saved checkpoint.");
+                project.RemoveFileProperties = false;
+            }
 
             var properties = Get(project, "CustomDocumentProperties");
             var fingerprint = string.Join(":", CheckpointVersion, expected.Fingerprint, CalendarFingerprint);
@@ -498,6 +529,21 @@ namespace Dinext.Project.AddIn
 
         private T ReadSavedPlan<T>(Func<MSP.Project, T> capture)
         {
+            var result = ReadSavedPlan(application, planPath, capture);
+            RequireActive();
+            return result;
+        }
+
+        internal static string ReadArtifactSha256(string path)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var digest = SHA256.Create();
+            return BitConverter.ToString(digest.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+        }
+
+        internal static T ReadSavedPlan<T>(MSP.Application application, string planPath, Func<MSP.Project, T> capture,
+            string expectedContentSha256 = null)
+        {
             var originalWindow = application.ActiveWindow;
             var copy = Path.Combine(Path.GetTempPath(), $"Dinext-checkpoint-{Guid.NewGuid():N}.mpp");
             var created = false;
@@ -513,6 +559,8 @@ namespace Dinext.Project.AddIn
                         throw new IOException("MPP изменился во время проверки сохранённой редакции.");
                 }
 
+                if (expectedContentSha256 != null && MppCheckpointStorage.ReadContentDigest(copy) != expectedContentSha256)
+                    throw new InvalidDataException("MPP изменился после проверки файла в Dinext.");
                 if (!application.FileOpenEx(Name: copy, ReadOnly: true, NoAuto: true,
                         openPool: MSP.PjPoolOpen.pjDoNotOpenPool, IgnoreReadOnlyRecommended: true, DoNotLoadFromEnterprise: true))
                     throw new IOException("Project не открыл сохранённую редакцию MPP для проверки.");
@@ -535,7 +583,6 @@ namespace Dinext.Project.AddIn
                         File.Delete(copy);
                 }
             }
-            RequireActive();
             return result;
         }
 

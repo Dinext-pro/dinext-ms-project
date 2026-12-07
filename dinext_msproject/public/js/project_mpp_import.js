@@ -175,23 +175,18 @@
     }));
   }
 
-  function openImport(frm) {
-    const isNew = frm.is_new();
-    const target = isNew ? {
-      project_intent: {
-        projectName: frm.doc.project_name, company: frm.doc.company,
-        projectType: frm.doc.project_type || null, paymentScheme: frm.doc.custom_payment_scheme || null,
-      },
-    } : {project_id: frm.doc.name};
-    if (isNew && (!target.project_intent.projectName?.trim() || !target.project_intent.company)) {
-      frappe.msgprint(__("Enter the project name and company on the Project form first."));
-      return;
+  function openImport(projectId, onImported) {
+    const isNew = !projectId;
+    const projectFields = isNew ? [
+      {fieldtype: "Data", fieldname: "new_project_name", label: __("Project Name"), reqd: 1},
+      {fieldtype: "Link", fieldname: "new_company", label: __("Company"), options: "Company", reqd: 1,
+        default: frappe.defaults.get_user_default("Company")},
+      {fieldtype: "Link", fieldname: "new_project_type", label: __("Project Type"), options: "Project Type"},
+    ] : [];
+    if (isNew && frappe.meta.get_docfield("Project", "custom_payment_scheme")) {
+      projectFields.push({fieldtype: "Link", fieldname: "new_payment_scheme", label: __("Payment Scheme"),
+        options: "Project Payment Scheme"});
     }
-    if (!isNew && frm.is_dirty()) {
-      frappe.msgprint(__("Save the Project form before importing its schedule."));
-      return;
-    }
-
     let revision = 0;
     let pending = null;
     let busy = false;
@@ -203,6 +198,7 @@
         if (!busy) dialog.hide();
       },
       fields: [
+        ...projectFields,
         {fieldtype: "HTML", fieldname: "instructions"},
         {fieldtype: "HTML", fieldname: "source"},
         {fieldtype: "HTML", fieldname: "diagnostic"},
@@ -222,10 +218,6 @@
     const field = name => dialog.fields_dict[name].$wrapper;
     const hint = field("instructions");
     $("<p>").text(__("Choose the MPP and its JSON report from the Windows diagnostic tool.")).appendTo(hint);
-    if (isNew) {
-      $("<p>").text(__("The draft uses the name, company, type and payment scheme from this Project form."))
-        .appendTo(hint);
-    }
     const status = $("<p role='status' class='mt-3'>").appendTo(field("status"));
     const reportPanel = field("report");
     const resources = field("resources");
@@ -312,6 +304,8 @@
         }
         const source_base64 = await base64(mpp);
         if (revision !== version) return;
+        const target = isNew ? {project_intent: {projectName: values.new_project_name, company: values.new_company,
+          projectType: values.new_project_type || null, paymentScheme: values.new_payment_scheme || null}} : {project_id: projectId};
         const args = {...target, source_name: mpp.name, source_base64, extraction, worker_bindings,
           profile_id: values.profile_id?.trim() || null, compatibility_confirmed: Boolean(values.compatibility),
           schedule_projection: true, accept_additional_baseline_loss: Boolean(values.additional_baselines),
@@ -354,8 +348,7 @@
         if (dialog.display) {
           dialog.hide();
           frappe.show_alert({message: __("MPP draft created."), indicator: "green"});
-          if (isNew) frappe.set_route("Form", "Project", result.projectId);
-          else frm.reload_doc();
+          onImported(result.projectId);
         }
       } catch (error) {
         const rejected = error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
@@ -373,16 +366,22 @@
 
     dialog.$wrapper.one("hidden.bs.modal", () => dialog.$wrapper.remove());
     dialog.get_input("profile_id").on("input", invalidate);
+    const projectValues = () => JSON.stringify(projectFields.map(({fieldname}) => dialog.get_value(fieldname)));
+    let lastProjectValues = projectValues();
+    const projectChanged = () => {
+      const values = projectValues();
+      if (values === lastProjectValues) return;
+      lastProjectValues = values;
+      invalidate();
+    };
+    for (const {fieldname} of projectFields) {
+      dialog.fields_dict[fieldname].df.change = projectChanged;
+      dialog.get_input(fieldname).on("input", projectChanged);
+    }
     action();
     dialog.show();
   }
 
-  frappe.ui.form.on("Project", {
-    refresh(frm) {
-      const canImport = frm.is_new() ? frappe.model.can_create("Project") : frm.has_perm("write");
-      if (canImport && frappe.model.can_create("Task")) {
-        frm.add_custom_button(__("Import from MPP"), () => openImport(frm));
-      }
-    },
-  });
+  frappe.provide("dinext_msproject");
+  dinext_msproject.openImport = openImport;
 })();

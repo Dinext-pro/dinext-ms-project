@@ -16,6 +16,8 @@ namespace Dinext.Project.AddIn
         {
             if (files == null || processingStructureChange)
                 throw new InvalidOperationException("Назначение доступно в рабочем журнале Dinext.");
+            if (connection.InitialArtifactSha256 != null && !connection.AssignmentResourcesVerified)
+                throw new InvalidOperationException("Идентификаторы ресурсов MPP изменились при выдаче. Назначение в этом файле недоступно.");
             if (session == null && !Open(Offline, confirmDirtySource))
                 throw new InvalidOperationException(ProjectJournalWindow.ExplainOfflineFailure(OfflineFailure));
             if (PendingAssignment != null)

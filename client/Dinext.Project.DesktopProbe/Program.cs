@@ -18,6 +18,9 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["working-content-sha256", var path] && OperatingSystem.IsWindows())
+            return PrintWorkingContentSha256(path);
+
         int? taskTextSlot = null;
         if (args.Length < 2 || !int.TryParse(args[1], out var edition) || edition is not (2019 or 2021 or 2024) ||
             !((args[0] is "write" or "write-f14" or "inspect" && args.Length == 4) ||
@@ -36,6 +39,7 @@ internal static partial class Program
             Console.Error.WriteLine("       write-draft <2019|2021|2024> <manifest.json> <fresh.mpp> <report.json>");
             Console.Error.WriteLine("       export-schedule 2019 <manifest.json> <fresh.mpp> <report.json>");
             Console.Error.WriteLine("       export-contractor 2019 <manifest.json> <fresh.mpp> <report.json>");
+            Console.Error.WriteLine("       working-content-sha256 <source.mpp>");
             return 2;
         }
         if (!OperatingSystem.IsWindows())
@@ -47,6 +51,21 @@ internal static partial class Program
         try
         {
             return Run(args, edition, taskTextSlot);
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static int PrintWorkingContentSha256(string path)
+    {
+        try
+        {
+            Console.WriteLine(Dinext.Project.AddIn.MppCheckpointStorage.ReadContentDigest(File.ReadAllBytes(path)));
+            return 0;
         }
         catch (Exception error)
         {

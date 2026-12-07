@@ -9,6 +9,17 @@ public sealed class PlanBinding
     public string ProjectId { get; set; } = "";
 }
 
+public sealed class WorkingMppSource
+{
+    public string ProjectId { get; set; } = "";
+    public Guid ScheduleRevisionId { get; set; }
+    public string SourceRevision { get; set; } = "";
+    public IReadOnlyList<string> TaskIds { get; set; } = null!;
+    public IReadOnlyList<int> ResourceUids { get; set; } = null!;
+    public string ArtifactSha256 { get; set; } = "";
+    public string? ContentSha256 { get; set; }
+}
+
 public sealed class ManagedPlanSnapshot
 {
     public Guid PlanId { get; set; }

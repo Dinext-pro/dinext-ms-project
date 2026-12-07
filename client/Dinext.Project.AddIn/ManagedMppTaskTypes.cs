@@ -18,25 +18,31 @@ namespace Dinext.Project.AddIn
         internal static ManagedMppTaskTypes Bind(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
             ManagedPlanSnapshot snapshot)
         {
+            var binding = Describe(taskIds, snapshot);
+            if (binding != null)
+                foreach (var uid in binding.TaskUids)
+                {
+                    var task = project.Tasks.get_UniqueID(uid);
+                    if (task == null || binding.GetTypeId(task) != snapshot.TaskTypes.Values[taskIds[uid]])
+                        throw new MppTaskTypeMismatchException(uid);
+                }
+            return binding;
+        }
+
+        internal static ManagedMppTaskTypes Describe(IReadOnlyDictionary<int, string> taskIds, ManagedPlanSnapshot snapshot)
+        {
             if (snapshot.TaskTypes == null)
                 return null;
             var taskTypes = snapshot.TaskTypes;
             var uids = taskIds.Where(pair => taskTypes.Values.ContainsKey(pair.Value)).Select(pair => pair.Key).ToArray();
             if (uids.Length == 0)
                 return null;
-            var binding = new ManagedMppTaskTypes
+            return new ManagedMppTaskTypes
             {
                 Field = taskTypes.Field, Catalog = taskTypes.Catalog,
                 Entries = snapshot.EffectiveProfile.Catalogs[taskTypes.Catalog].Entries.ToArray(),
                 TaskUids = uids,
             };
-            foreach (var uid in uids)
-            {
-                var task = project.Tasks.get_UniqueID(uid);
-                if (task == null || binding.GetTypeId(task) != taskTypes.Values[taskIds[uid]])
-                    throw new MppTaskTypeMismatchException(uid);
-            }
-            return binding;
         }
 
         internal CatalogEntry[] CompatibleEntries(ManagedPlanSnapshot snapshot)
