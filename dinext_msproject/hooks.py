@@ -16,6 +16,10 @@ doctype_js = {
     "Project Workload Assignment": "public/js/assignment_capacity.js",
 }
 
+doctype_tree_js = {
+    "Task": ["public/js/task_tree_addin.js"],
+}
+
 doc_events = {
     "OAuth Authorization Code": {
         "before_insert": "dinext_msproject.api.journal_oauth.require_pkce_on_code",

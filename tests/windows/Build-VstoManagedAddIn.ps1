@@ -3,7 +3,10 @@ param(
     [string] $DotNet = 'dotnet',
     [string] $MSBuild = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2019\BuildTools\MSBuild\Current\Bin\MSBuild.exe",
     [string] $TargetFrameworkRoot,
-    [string] $SigningCertificateSubject
+    [string] $SigningCertificateSubject,
+    [string] $SigningCertificateThumbprint,
+    [string] $ApplicationVersion = '0.1.0.0',
+    [string] $TimestampServer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,9 +17,13 @@ if (Test-Path -LiteralPath $output) {
 }
 
 $certificate = $null
-if ($SigningCertificateSubject) {
+if ($SigningCertificateSubject -or $SigningCertificateThumbprint) {
     $certificate = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -eq $SigningCertificateSubject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
+        Where-Object {
+            (!$SigningCertificateSubject -or $_.Subject -eq $SigningCertificateSubject) -and
+            (!$SigningCertificateThumbprint -or $_.Thumbprint -eq $SigningCertificateThumbprint) -and
+            $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date)
+        } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
     if (!$certificate) {
         throw "The requested signing certificate with a private key is unavailable."
@@ -57,6 +64,7 @@ $arguments = @(
     '/v:minimal'
     '/p:Configuration=Release'
     '/p:VisualStudioVersion=16.0'
+    "/p:ApplicationVersion=$ApplicationVersion"
     "/p:ManagedDependencyDirectory=$dependencies"
     "/p:OutDir=$package/"
     "/p:IntermediateOutputPath=$intermediate/"
@@ -69,6 +77,9 @@ if ($TargetFrameworkRoot) {
 }
 if ($certificate) {
     $arguments += '/p:SignManifests=true', "/p:ManifestCertificateThumbprint=$($certificate.Thumbprint)"
+    if ($TimestampServer) {
+        $arguments += "/p:ManifestTimestampUrl=$TimestampServer"
+    }
 }
 
 & $MSBuild @arguments
