@@ -56,6 +56,7 @@ namespace Dinext.Project.AddIn
                     <button id=""dinextCreateTask"" label=""Создать задачу"" onAction=""CreateTask""/>
                     <button id=""dinextDeleteTask"" label=""Удалить выбранную задачу"" onAction=""DeleteSelectedTask""/>
                     <button id=""dinextAssignResource"" label=""Назначить ресурс"" onAction=""AssignResource""/>
+                    <button id=""dinextDuration"" label=""Изменить длительность"" onAction=""ChangeDuration""/>
                   </group>
                   <group id=""dinextViews"" label=""Представления"">
                     <button id=""dinextGantt"" label=""Диаграмма Ганта"" onAction=""ShowGantt""/>
@@ -227,6 +228,21 @@ namespace Dinext.Project.AddIn
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes);
             if (receipt != null)
                 Application.StatusBar = "Задача удалена из рабочего MPP и Dinext.";
+        });
+
+        public void ChangeDuration(Office.IRibbonControl control) => Run(() =>
+        {
+            var files = new ProjectJournalFiles(Application.ActiveProject?.FullName);
+            var host = GetHost(files);
+            var receipt = host.ChangeSelectedDuration((title, minutes) =>
+            {
+                using var window = new ProjectJournalDurationWindow(title, minutes);
+                return window.ShowDialog() == DialogResult.OK ? (int?)window.Minutes : null;
+            });
+            if (receipt != null)
+                Application.StatusBar = "Длительность и рассчитанные даты сохранены в MPP и Dinext.";
+            else if (host.PendingDuration != null)
+                Application.StatusBar = "Изменение длительности сохранено для отправки.";
         });
 
         public void AssignResource(Office.IRibbonControl control) => Run(() =>

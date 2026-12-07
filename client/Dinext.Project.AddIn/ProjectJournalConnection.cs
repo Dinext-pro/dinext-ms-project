@@ -42,6 +42,7 @@ namespace Dinext.Project.AddIn
         public string InitialArtifactSha256 { get; set; }
         public string InitialContentSha256 { get; set; }
         public Guid? InitialScheduleRevisionId { get; set; }
+        public Guid? DurationScheduleRevisionId { get; set; }
         public bool AssignmentResourcesVerified { get; set; }
 
         public PlanScope Scope() => new PlanScope(SiteId, UserId, ProjectId, PlanId.ToString("D"));
@@ -315,6 +316,8 @@ namespace Dinext.Project.AddIn
             stem + "." + batchId.ToString("N") + (mapped ? ".mapped.mpp" : ".new.mpp");
 
         internal string AssignmentCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".assignment.mpp";
+
+        internal string DurationCandidatePath(Guid batchId) => stem + "." + batchId.ToString("N") + ".duration.mpp";
 
         public ProjectJournalConnection Load()
         {

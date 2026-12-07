@@ -24,6 +24,7 @@ param(
     [ValidateSet('Edit', 'Seed', 'Activate', 'ReceiptMismatch', 'Range')][string] $TaskTypeEdit,
     [string] $OwnedSchedule,
     [switch] $VerifiedExport,
+    [switch] $DurationRoundTrip,
     [ValidateSet('Normal', 'Filtered', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'FileReplaced', 'ServerRejected', 'Protected', 'DirtySource')]
     [string] $TaskDeletion,
     [ValidateSet('Normal', 'Nested', 'Prepared', 'CandidateSaved', 'ReceiptStored', 'MappedCandidateSaved', 'FileReplaced', 'ServerRejected')]
@@ -37,6 +38,7 @@ $ErrorActionPreference = 'Stop'
 if ($VerifiedExport -and (!$Working -or !$OwnedSchedule)) {
     throw 'VerifiedExport requires Working and the unchanged downloaded MPP as OwnedSchedule.'
 }
+if ($DurationRoundTrip -and !$VerifiedExport) { throw 'DurationRoundTrip requires a verified download.' }
 if ($CalendarBoundary -and $Working) { throw 'CalendarBoundary uses the detached diagnostic host.' }
 if ($CompositionBoundary -and (!$Working -or $CalendarBoundary -or $ResumeConflict -or $ViewAdmission -or
         $ExternalFileDrift -or $TitleRange -or $LegacyFixture)) {
@@ -186,7 +188,8 @@ if ($BaselineRibbon) {
         ForEach-Object { "/reference:$(Join-Path $wpf $_)" }
     $baselineSearchArguments += Join-Path $PSScriptRoot 'BaselineCommandSearch.cs'
 }
-& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource
+$durationSource = Join-Path $PSScriptRoot 'ManagedJournalDurationSmoke.cs'
+& $Compiler /nologo /langversion:7.3 /target:exe "/out:$driver" "/reference:$ProjectInterop" "/reference:$OfficeInterop" /reference:System.Web.Extensions.dll @baselineSearchArguments $source $deletionSource $creationSource $assignmentSource $durationSource
 if ($LASTEXITCODE -ne 0) { throw 'The native driver did not compile.' }
 if ($ViewAdmission) {
     $viewSource = Join-Path $PSScriptRoot 'ProjectJournalViewSmoke.cs'
@@ -424,6 +427,14 @@ try {
             $managedExit = Invoke-NativeProbe "working-assignment-resume-$TaskAssignment" $draft
             if ($managedExit -ne 0) { throw 'Assignment failed after restarting Project.' }
         }
+    } elseif ($DurationRoundTrip) {
+        $managedExit = Invoke-NativeProbe 'working-duration-seed' $draft
+        if ($managedExit -ne 0) { throw 'Project could not bind the duration fixture.' }
+        $env:DINEXT_PROJECT_JOURNAL_PROBE_TOKEN = $null
+        $offlineExit = Invoke-NativeProbe 'working-duration-stage' $draft
+        if ($offlineExit -ne 0) { throw 'Project could not save the duration candidate offline.' }
+        $conflictExit = Invoke-NativeProbe 'working-duration-deliver' $draft
+        if ($conflictExit -ne 0) { throw 'Project could not deliver the duration after restarting.' }
     } elseif ($VerifiedExport) {
         $managedExit = Invoke-NativeProbe 'working-verified-export' $draft
         if ($managedExit -ne 0) { throw 'Project could not bind and exchange the verified download.' }

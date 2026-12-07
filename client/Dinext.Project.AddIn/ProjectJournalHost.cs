@@ -39,6 +39,7 @@ namespace Dinext.Project.AddIn
         public RecoveryResult? Recovery => session?.Recovery;
         public FrozenBatch Batch => journal?.ReadOpenBatch();
         public AssignmentEntry PendingAssignment => journal?.ReadPendingAssignment();
+        public DurationChange PendingDuration => journal?.ReadPendingDurationChange();
         public IReadOnlyList<JournalEdit> Edits => journal?.ReadEdits() ?? Array.Empty<JournalEdit>();
         public SavedTitleHistoryAction SavedHistory =>
             session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
@@ -87,6 +88,7 @@ namespace Dinext.Project.AddIn
                     RecoverTaskDeletion(offline, confirmDirtySource);
                     RecoverTaskCreation(offline, confirmDirtySource);
                     RecoverAssignment(offline, confirmDirtySource);
+                    RecoverDuration(offline, confirmDirtySource);
                 }
                 AttachDocument();
                 if (session != null)
@@ -142,7 +144,8 @@ namespace Dinext.Project.AddIn
                     promoteActivationAuthority: false);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
                 PinDocumentBindings();
-                if (PendingAssignment == null && TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
+                if (PendingAssignment == null && PendingDuration == null &&
+                    TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
                 {
                     onlineWorkflow = new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: true);
                     opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, typedCheckpoint);
@@ -534,6 +537,8 @@ namespace Dinext.Project.AddIn
             {
                 if (PendingAssignment != null)
                     throw new InvalidOperationException("Завершите обмен назначением в журнале Dinext.");
+                if (PendingDuration != null)
+                    throw new InvalidOperationException("Завершите отправку изменения длительности в журнале Dinext.");
                 document.VerifyProtectedFields();
             }
             return session;

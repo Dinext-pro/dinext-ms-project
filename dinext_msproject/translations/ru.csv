@@ -265,6 +265,9 @@ Actual dates,Фактические даты
 Assignment saved with workload excess,Назначение сохранено с превышением фонда
 Assignment saved. Workload could not be refreshed.,Назначение сохранено. Не удалось обновить загрузку.
 Allow assignments in Project,Разрешить назначения в Project
+Allow duration changes in Project,Разрешить изменение длительности в Project
+Duration changes allowed,Изменение длительности разрешено
+Duration changes blocked,Изменение длительности запрещено
 Assignments allowed,Назначения разрешены
 Assignments blocked,Назначения запрещены
 Download add-in for Project 2019,Скачать надстройку для Project 2019

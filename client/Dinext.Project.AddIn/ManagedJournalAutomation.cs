@@ -206,6 +206,16 @@ namespace Dinext.Project.AddIn
 
         public string PendingAssignmentState() => RequireHost().PendingAssignment?.State.ToString() ?? "";
 
+        public string ChangeSelectedDuration(int minutes)
+        {
+            if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))
+                throw new InvalidOperationException("Open the synthetic working MPP to test duration changes.");
+            return RequireHost().ChangeSelectedDuration((_, __) => minutes,
+                confirmDirtySource: ConfirmSyntheticSource)?.BatchId.ToString("D") ?? "";
+        }
+
+        public string PendingDurationState() => RequireHost().PendingDuration?.State.ToString() ?? "";
+
         public string PendingAssignmentConflict() => RequireHost().PendingAssignment?.ConflictCode ?? "";
 
         public void DiscardAssignmentConflict()

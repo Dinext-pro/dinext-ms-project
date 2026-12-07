@@ -27,6 +27,7 @@ namespace Dinext.Project.AddIn
         private readonly Button save;
         private readonly Button publish;
         private readonly Button resolve;
+        private readonly Button discardDuration;
         private readonly Button undo;
         private readonly Button redo;
 
@@ -94,7 +95,9 @@ namespace Dinext.Project.AddIn
             });
             publish = Button("Отправить в Dinext", Publish);
             resolve = Button("Разрешить конфликт", Resolve);
-            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve });
+            discardDuration = Button("Отменить правку длительности", DiscardDuration);
+            discardDuration.Visible = false;
+            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve, discardDuration });
             layout.Controls.Add(commands);
 
             var history = Buttons();
@@ -169,6 +172,12 @@ namespace Dinext.Project.AddIn
 
         private void Publish()
         {
+            if (host.PendingDuration != null)
+            {
+                if (host.Open(offline: false) && host.PendingDuration == null)
+                    status.Text = "Длительность и рассчитанные даты сохранены в MPP и Dinext.";
+                return;
+            }
             var batch = host.Batch ?? host.Freeze();
             var outcome = batch.State == BatchState.Pending ? host.Deliver().Status : (ManagedTitleDeliveryStatus?)null;
             batch = host.Batch;
@@ -189,6 +198,15 @@ namespace Dinext.Project.AddIn
                     _ => "Связь с Dinext пока недоступна. Пакет сохранён в журнале.",
                 };
             }
+        }
+
+        private void DiscardDuration()
+        {
+            if (MessageBox.Show(this, "Отменить отклонённую правку длительности?", "Dinext", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            host.DiscardDurationConflict();
+            status.Text = "Черновик длительности отменён.";
         }
 
         private void Resolve()
@@ -231,12 +249,15 @@ namespace Dinext.Project.AddIn
             {
                 UseWaitCursor = false;
                 var assignment = host.PendingAssignment;
-                var available = host.CanEdit && assignment == null;
+                var duration = host.PendingDuration;
+                var available = host.CanEdit && assignment == null && duration == null;
                 tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
                 taskType.Enabled = available;
                 var batch = host.Batch;
-                publish.Enabled = available && batch?.State != BatchState.Conflict;
+                publish.Enabled = duration != null && duration.RequestJson != null && duration.ConflictCode == null ||
+                    available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = assignment?.ConflictCode != null || available && batch?.State == BatchState.Conflict;
+                discardDuration.Visible = duration?.ConflictCode != null;
                 var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
                 undo.Enabled = history == SavedTitleHistoryAction.Undo;
                 redo.Enabled = history == SavedTitleHistoryAction.Redo;
@@ -247,6 +268,13 @@ namespace Dinext.Project.AddIn
                     queue.Text += "\nDinext отклонил черновик назначения. Откройте конфликт в журнале.";
                 else if (assignment?.QueuedOffline == true)
                     queue.Text += "\nНазначение ожидает подтверждения Dinext.";
+                if (duration?.RequestJson != null)
+                {
+                    var details = host.ReadPendingDurationDetails();
+                    queue.Text += details.ConflictCode == null
+                        ? $"\nДлительность {details.Minutes} мин ожидает отправки в Dinext."
+                        : $"\nDinext отклонил правку длительности {details.Minutes} мин. Черновик сохранён в журнале.";
+                }
             }
         }
 
@@ -283,6 +311,10 @@ namespace Dinext.Project.AddIn
                     "Завершите обмен сохранёнными правками перед назначением ресурса.",
                 JournalException journal when journal.Code == "assignment_pending" =>
                     "Откройте журнал, чтобы завершить сохранение назначения.",
+                JournalException journal when journal.Code == "duration_edits_pending" =>
+                    "Отправьте сохранённые правки перед изменением длительности.",
+                JournalException journal when journal.Code == "duration_change_pending" =>
+                    "Завершите отправку изменения длительности в журнале.",
                 MppCalendarChangedException _ => "Календарь MPP изменился. Сверьте его с последней сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskLookupChangedException _ => "Список значений текстового поля MPP изменился. Сверьте его с сохранённой редакцией, чтобы продолжить работу с журналом.",
                 MppTaskTypeMismatchException type => $"У задачи UID {type.TaskUid} разные типы в MPP и снимке Dinext.",
@@ -307,6 +339,10 @@ namespace Dinext.Project.AddIn
                     "Опубликованный профиль Dinext запрещает создание задач.",
                 ExchangeException exchange when exchange.Code == "assignment_command_disabled" =>
                     "Опубликованный профиль Dinext запрещает назначение ресурсов.",
+                ExchangeException exchange when exchange.Code == "duration_change_disabled" =>
+                    "Опубликованный профиль Dinext запрещает изменение длительности.",
+                ExchangeException exchange when exchange.Code == "duration_assignment_effect_unsupported" =>
+                    "Пересчёт затронул назначение сотрудника. Черновик доступен в журнале.",
                 ExchangeException exchange when exchange.Code == "assignment_options_changed" ||
                     exchange.Code == "stale_schedule_revision" =>
                     "Минутная редакция или профиль изменились. Обновите снимок Dinext и повторите выбор ресурса.",

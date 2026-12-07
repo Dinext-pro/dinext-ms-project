@@ -132,7 +132,7 @@ namespace Dinext.Project.AddIn
         internal static ManagedTitleDocumentState CaptureDraft(MSP.Project project, IReadOnlyDictionary<int, string> taskIds,
             ManagedMppTaskTypes taskTypes = null, bool protectSchedule = false,
             bool compareAfterDeletion = false, MSP.Task removedTask = null, MppAssignmentAddition addition = null,
-            IReadOnlyDictionary<string, string> expectedTypes = null)
+            IReadOnlyDictionary<string, string> expectedTypes = null, MppDurationProjection duration = null)
         {
             RequireOwnResourcePool(project);
             if (!protectSchedule && project.Resources.Count != 0)
@@ -159,9 +159,10 @@ namespace Dinext.Project.AddIn
                 writer.Write(uid);
                 writer.Write(task.ID > removedRow ? task.ID - 1 : task.ID);
                 writer.Write(id);
-                WriteValue(writer, task.Start);
-                WriteValue(writer, task.Finish);
-                WriteValue(writer, task.Duration);
+                var dateChanges = duration?.IncludesDates(uid) == true;
+                WriteValue(writer, dateChanges ? null : (object)task.Start);
+                WriteValue(writer, dateChanges ? null : (object)task.Finish);
+                WriteValue(writer, duration?.IncludesDuration(uid) == true ? null : (object)task.Duration);
                 WriteValue(writer, addition == null ? task.Work : addition.NormalizeWork(task, remaining: false));
                 WriteValue(writer, task.ActualWork);
                 WriteValue(writer, task.BaselineStart);
@@ -176,7 +177,7 @@ namespace Dinext.Project.AddIn
             if (titles.Count != taskIds.Count)
                 throw new InvalidOperationException("The native tasks differ from the configured mapping.");
             if (protectSchedule)
-                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow, addition);
+                MppScheduleFingerprint.Write(writer, project, tasks, compareAfterDeletion, removedRow, addition, duration);
             writer.Flush();
             stream.FlushFinalBlock();
             return new ManagedTitleDocumentState(BitConverter.ToString(digest.Hash).Replace("-", "").ToLowerInvariant(), titles, typeIds);

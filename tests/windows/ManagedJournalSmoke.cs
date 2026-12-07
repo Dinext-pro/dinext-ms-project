@@ -320,6 +320,11 @@ internal static partial class ManagedJournalSmoke
         }
         var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
             File.ReadAllText(Environment.GetEnvironmentVariable("DINEXT_PROJECT_JOURNAL_PROBE_CONFIG")));
+        if (mode.StartsWith("working-duration-", StringComparison.Ordinal))
+        {
+            RunDurationChange(app, path, service, mode, config, proof);
+            return;
+        }
         if (mode == "working-verified-export" || mode == "working-verified-export-offline")
         {
             CheckVerifiedExport(app, path, service, config, proof, offline: mode == "working-verified-export-offline");

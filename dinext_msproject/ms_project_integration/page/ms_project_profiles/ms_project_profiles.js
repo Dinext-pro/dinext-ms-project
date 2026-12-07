@@ -181,6 +181,8 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
           default: config?.allowTaskCreation ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'allow_assignments', fieldtype: 'Check', label: __('Allow assignments in Project'),
           default: config?.allowAssignments ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
+        {fieldname: 'allow_duration_changes', fieldtype: 'Check', label: __('Allow duration changes in Project'),
+          default: config?.allowDurationChanges ? 1 : 0, depends_on: 'eval:doc.purpose === "managed-plan"'},
         {fieldname: 'mappings', fieldtype: 'Table', label: __('Task field mappings'), in_place_edit: true,
           data, fields: [
             {fieldname: 'key', fieldtype: 'Data', label: __('Logical key'), in_list_view: 1, columns: 2},
@@ -243,6 +245,7 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
         if (template.id === 'managed-plan' && values.allow_task_deletion) profile.allowTaskDeletion = true;
         if (template.id === 'managed-plan' && values.allow_task_creation) profile.allowTaskCreation = true;
         if (template.id === 'managed-plan' && values.allow_assignments) profile.allowAssignments = true;
+        if (template.id === 'managed-plan' && values.allow_duration_changes) profile.allowDurationChanges = true;
         const payload = {
           label: values.profile_label, projectType: values.project_type || null, isDefault: Boolean(values.is_default), profile,
         };
@@ -313,6 +316,11 @@ frappe.pages['ms-project-profiles'].on_page_load = async function (wrapper) {
       const describeAssignments = allowed => allowed ? __('Assignments allowed') : __('Assignments blocked');
       const {before, after} = report.assignmentChange;
       $('<p data-profile-assignments>').text(`${describeAssignments(before)} → ${describeAssignments(after)}`).appendTo(body);
+    }
+    if (report.durationChange) {
+      const describe = allowed => allowed ? __('Duration changes allowed') : __('Duration changes blocked');
+      const {before, after} = report.durationChange;
+      $('<p data-profile-duration>').text(`${describe(before)} → ${describe(after)}`).appendTo(body);
     }
     for (const [label, items, describe] of [
       [__('Catalog bindings'), report.catalogChanges, binding => binding ? `${__(binding.doctype)} · ${binding.codeField}` : '—'],

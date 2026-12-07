@@ -85,7 +85,12 @@ public sealed partial class ScopedJournal
             Execute(connection, transaction, AssignmentConflictMigration);
             storedVersion = 11;
         }
-        if (storedVersion != 11)
+        if (storedVersion == 11)
+        {
+            Execute(connection, transaction, DurationChangeMigration);
+            storedVersion = 12;
+        }
+        if (storedVersion != 12)
             throw new JournalException("journal_schema_unsupported");
         transaction.Commit();
     }
@@ -386,11 +391,16 @@ public sealed partial class ScopedJournal
         Write((connection, transaction) =>
     {
         var assignment = ReadAssignment(connection, transaction, null);
-        if (assignment is { QueuedOffline: true, State: AssignmentState.CandidateSaved or AssignmentState.Submitted })
+        var duration = ReadDurationChange(connection, transaction, null);
+        var stagedSource = assignment is { QueuedOffline: true, State: AssignmentState.CandidateSaved or AssignmentState.Submitted }
+            ? assignment.OriginalCheckpoint
+            : duration is { State: DurationChangeState.CandidateSaved or DurationChangeState.Submitted }
+                ? duration.OriginalCheckpoint : null;
+        if (stagedSource is not null)
         {
             var saved = ReadPlan(connection, transaction);
-            // The offline candidate can be reopened for inspection. Only structural recovery installs it.
-            return saved.Pending is null && assignment.OriginalCheckpoint.Matches(persistedCheckpoint) &&
+            // Only structural recovery can install a saved candidate.
+            return saved.Pending is null && stagedSource.Matches(persistedCheckpoint) &&
                 saved.Checkpoint.Matches(persistedCheckpoint) && LastDraft(connection, transaction) is null
                 ? RecoveryResult.Unchanged : RecoveryResult.ReconciliationRequired;
         }

@@ -23,7 +23,7 @@ namespace Dinext.Project.AddIn
                 "pjAssignmentTimescaled" + name + "Work")).ToArray();
 
         internal static void Write(BinaryWriter writer, MSP.Project project, MSP.Task[] tasks,
-            bool compareAfterDeletion, int? removedRow, MppAssignmentAddition addition = null)
+            bool compareAfterDeletion, int? removedRow, MppAssignmentAddition addition = null, MppDurationProjection duration = null)
         {
             if (project.Subprojects.Count != 0 || tasks.Any(task => Convert.ToBoolean(task.ExternalTask, CultureInfo.InvariantCulture)))
                 throw new InvalidDataException("Журнал не поддерживает вложенные проекты и внешние задачи в связанном MPP.");
@@ -31,10 +31,11 @@ namespace Dinext.Project.AddIn
             // Deleting a leaf may move the boundary calculated from the remaining tasks.
             var fromStart = project.ScheduleFromStart;
             WriteValues(writer, compareAfterDeletion && !fromStart ? null : (object)project.ProjectStart,
-                compareAfterDeletion && fromStart ? null : (object)project.ProjectFinish, fromStart, project.StatusDate);
+                (compareAfterDeletion || duration != null) && fromStart ? null : (object)project.ProjectFinish, fromStart,
+                project.StatusDate);
             writer.Write(tasks.Length);
             foreach (var task in tasks)
-                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS, addition);
+                WriteTask(writer, task, task.ID > removedRow ? RenumberWbs(task) : task.WBS, addition, duration);
 
             var resources = project.Resources.Cast<MSP.Resource>().Where(resource => resource != null)
                 .OrderBy(resource => resource.UniqueID).ToArray();
@@ -54,23 +55,34 @@ namespace Dinext.Project.AddIn
             return separator < 0 ? shifted : shifted + wbs.Substring(separator);
         }
 
-        private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs, MppAssignmentAddition addition)
+        private static void WriteTask(BinaryWriter writer, MSP.Task task, string wbs, MppAssignmentAddition addition,
+            MppDurationProjection duration)
         {
+            var datesMove = duration?.IncludesDates(task.UniqueID) == true;
+            var durationChanges = duration?.IncludesDuration(task.UniqueID) == true;
+            var summaryRollsUp = duration?.IncludesSummary(task.UniqueID) == true;
             WriteValues(writer, task.UniqueID, task.OutlineLevel, wbs, task.Manual, task.Summary,
-                task.Milestone, task.Active, task.Type, task.EffortDriven, task.StartText, task.FinishText, task.DurationText,
-                task.ScheduledStart, task.ScheduledFinish, task.ScheduledDuration,
+                task.Milestone, task.Active, task.Type, task.EffortDriven,
+                datesMove ? null : task.StartText, datesMove ? null : task.FinishText,
+                durationChanges ? null : task.DurationText,
+                datesMove ? null : (object)task.ScheduledStart, datesMove ? null : (object)task.ScheduledFinish,
+                durationChanges ? null : (object)task.ScheduledDuration,
                 task.Deadline, task.Stop, task.Resume, task.ActualStart, task.ActualFinish,
-                task.ActualDuration, task.RemainingDuration,
+                summaryRollsUp ? null : (object)task.ActualDuration, durationChanges ? null : (object)task.RemainingDuration,
                 addition == null ? task.RemainingWork : addition.NormalizeWork(task, remaining: true),
                 task.OvertimeWork, task.ActualOvertimeWork,
-                task.PercentComplete, task.PercentWorkComplete, task.Priority, task.LevelingDelay,
+                summaryRollsUp ? null : (object)task.PercentComplete, task.PercentWorkComplete, task.Priority, task.LevelingDelay,
                 task.PreleveledStart, task.PreleveledFinish, task.LevelingCanSplit, task.LevelIndividualAssignments);
             WriteBaselines(writer, task, "Start", "Finish", "Duration", "Work", "Cost");
 
             var parts = task.SplitParts;
             writer.Write(parts.Count);
             for (var index = 1; index <= parts.Count; index++)
-                WriteValues(writer, parts[index].Start, parts[index].Finish);
+            {
+                var part = parts[index];
+                var taskSpan = datesMove && parts.Count == 1 && Equals(part.Start, task.Start) && Equals(part.Finish, task.Finish);
+                WriteValues(writer, taskSpan ? null : (object)part.Start, taskSpan ? null : (object)part.Finish);
+            }
 
             var links = task.TaskDependencies.Cast<MSP.TaskDependency>()
                 .Where(link => link.From.UniqueID == task.UniqueID)
