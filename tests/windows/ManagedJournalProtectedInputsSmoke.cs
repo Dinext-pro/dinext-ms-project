@@ -103,38 +103,60 @@ internal static partial class ManagedJournalSmoke
                     operation + " restored the checked value from the same saved MPP", proof);
             }
 
-            const MSP.PjAssignmentTimescaledData actual = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledActualWork;
-            const MSP.PjAssignmentTimescaledData planned = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledWork;
-            const MSP.PjAssignmentTimescaledData baseline = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledBaselineWork;
-            CheckNativeDrift("U06 actual work and U10 Save/Save As", () => Cell(actual).Value, () => Cell(actual).Value = 90,
-                checkSaveAs: true);
-            CheckNativeDrift("U06 planned work", () => Cell(planned).Value, () =>
+            void CheckScheduleInputs()
             {
-                var cell = Cell(planned);
-                cell.Value = Equals(cell.Value, "180") ? 210 : 180;
-            });
-            CheckNativeDrift("U04 independent baseline cell", () => Cell(baseline).Value, () =>
+                const MSP.PjAssignmentTimescaledData actual = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledActualWork;
+                const MSP.PjAssignmentTimescaledData planned = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledWork;
+                const MSP.PjAssignmentTimescaledData baseline = MSP.PjAssignmentTimescaledData.pjAssignmentTimescaledBaselineWork;
+                CheckNativeDrift("U06 actual work and U10 Save/Save As", () => Cell(actual).Value, () => Cell(actual).Value = 90,
+                    checkSaveAs: true);
+                CheckNativeDrift("U06 planned work", () => Cell(planned).Value, () =>
+                {
+                    var cell = Cell(planned);
+                    cell.Value = Equals(cell.Value, "180") ? 210 : 180;
+                });
+                CheckNativeDrift("U04 independent baseline cell", () => Cell(baseline).Value, () =>
+                {
+                    var cell = Cell(baseline);
+                    cell.Value = Equals(cell.Value, "90") ? 60 : 90;
+                });
+                CheckNativeDrift("U07 task split", () => Find(editedTitle).SplitParts.Count, () =>
+                {
+                    var task = Find(editedTitle);
+                    var start = Convert.ToDateTime(task.Start, CultureInfo.InvariantCulture);
+                    task.Split(start.AddHours(1), start.AddHours(2));
+                });
+                CheckNativeDrift("U13 calendar exception", () => app.ActiveProject.Calendar.Exceptions.Count, () =>
+                {
+                    var date = Convert.ToDateTime(Find(editedTitle).Start, CultureInfo.InvariantCulture).Date.AddDays(7);
+                    app.ActiveProject.Calendar.Exceptions.Add(MSP.PjExceptionType.pjDaily, Start: date, Finish: date,
+                        Name: "DINEXT unverified holiday");
+                }, "project_calendar_changed", "project_calendar_changed");
+                CheckNativeDrift("U13 Text8 lookup", () => ReadLookupEntry(app), () =>
+                    app.CustomFieldValueListAdd(LookupField, "DINEXT unverified role", Index: 1),
+                    "project_task_lookup_changed", "project_task_lookup_changed");
+                CheckNativeDrift("U13 status date", () => app.ActiveProject.StatusDate, () =>
+                    app.ProjectSummaryInfo(StatusDate: new DateTime(2028, 3, 5)));
+            }
+
+            void CheckLeveling()
             {
-                var cell = Cell(baseline);
-                cell.Value = Equals(cell.Value, "90") ? 60 : 90;
-            });
-            CheckNativeDrift("U07 task split", () => Find(editedTitle).SplitParts.Count, () =>
-            {
-                var task = Find(editedTitle);
-                var start = Convert.ToDateTime(task.Start, CultureInfo.InvariantCulture);
-                task.Split(start.AddHours(1), start.AddHours(2));
-            });
-            CheckNativeDrift("U13 calendar exception", () => app.ActiveProject.Calendar.Exceptions.Count, () =>
-            {
-                var date = Convert.ToDateTime(Find(editedTitle).Start, CultureInfo.InvariantCulture).Date.AddDays(7);
-                app.ActiveProject.Calendar.Exceptions.Add(MSP.PjExceptionType.pjDaily, Start: date, Finish: date,
-                    Name: "DINEXT unverified holiday");
-            }, "project_calendar_changed", "project_calendar_changed");
-            CheckNativeDrift("U13 Text8 lookup", () => ReadLookupEntry(app), () =>
-                app.CustomFieldValueListAdd(LookupField, "DINEXT unverified role", Index: 1),
-                "project_task_lookup_changed", "project_task_lookup_changed");
-            CheckNativeDrift("U13 status date", () => app.ActiveProject.StatusDate, () =>
-                app.ProjectSummaryInfo(StatusDate: new DateTime(2028, 3, 5)));
+                var resource = app.ActiveProject.Resources[1];
+                Check(resource.Assignments.Count == 2 && (bool)resource.Overallocated,
+                    "U14 fixture has two assignments competing for one resource", proof);
+                string Schedule() => json.Serialize(app.ActiveProject.Tasks.Cast<MSP.Task>().Where(task => task != null)
+                    .Select(task => new { task.UniqueID, task.Start, task.Finish, task.LevelingDelay }).ToArray());
+                CheckNativeDrift("U14 Level Now", Schedule, () => app.LevelNow(All: true));
+                var accepted = Schedule();
+                Check(app.CalculateProject() && Schedule() == accepted && SavedContent() == checkpoint,
+                    "U14 recalculating the verified schedule preserved its protected fields", proof);
+                CheckServerUnchanged("U14 Calculate Project");
+            }
+
+            if (config.TryGetValue("ProbeLeveling", out var leveling) && Equals(leveling, true))
+                CheckLeveling();
+            else
+                CheckScheduleInputs();
 
             Check(DeliverWithRetry(service) == "ReceiptStored", "verified Project edit reached Dinext after reopening", proof);
             Call(service, "Confirm");
