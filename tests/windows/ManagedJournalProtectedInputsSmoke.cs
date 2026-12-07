@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
+using System.Windows.Automation;
 using MSP = Microsoft.Office.Interop.MSProject;
 
 internal static partial class ManagedJournalSmoke
@@ -151,12 +152,15 @@ internal static partial class ManagedJournalSmoke
                     linked.Activate();
                     var saved = ReadSavedBytes(path);
                     string DraftTaskTitle() => app.ActiveProject.Tasks.get_UniqueID(draftUid).Name;
-                    void FromOrdinary(string command, Func<bool> attempt)
+                    void FromOrdinary(string command, string label, Func<int> entries, Func<bool> attempt)
                     {
+                        Check(entries() > 0, $"U09 native {command} has entries before checking the toolbar", proof);
+                        CheckQuickAccessHistory(processId, path, command, label, "the linked MPP", proof);
                         peer.Activate();
-                        Check(IsActive(app, peerPath), command + " started from the ordinary MPP", proof);
-                        Check(attempt(), command + " executed in Project", proof);
-                        Check(ordinary.Name == ordinaryTitle, command + " preserved the ordinary MPP's task", proof);
+                        Check(IsActive(app, peerPath), $"U09 native {command} started from the ordinary MPP", proof);
+                        CheckQuickAccessHistory(processId, peerPath, command, label, "the ordinary MPP beside the linked MPP", proof);
+                        Check(attempt(), $"U09 native {command} executed in Project", proof);
+                        Check(ordinary.Name == ordinaryTitle, $"U09 native {command} preserved the ordinary MPP's task", proof);
                         if (!IsActive(app, path))
                             linked.Activate();
                     }
@@ -189,11 +193,11 @@ internal static partial class ManagedJournalSmoke
                         (string)Call(service, "States") == "Queued,Applied",
                         "the second journal edit created a native Undo entry without saving", proof);
 
-                    FromOrdinary("U09 native Undo", () => app.EditUndo());
+                    FromOrdinary("Undo", "Отменить", () => app.GetUndoListCount(), () => app.EditUndo());
                     Check(DraftTaskTitle() == ordinaryTitle, "U09 native Undo restored the checked title", proof);
                     CheckHistoryBoundary("U09 native Undo");
 
-                    FromOrdinary("U09 native Redo", () => app.EditRedo());
+                    FromOrdinary("Redo", "Вернуть", () => app.GetRedoListCount(), () => app.EditRedo());
                     Check(DraftTaskTitle() == draftTitle, "U09 native Redo restored the unsaved draft", proof);
                     CheckHistoryBoundary("U09 native Redo");
 
@@ -394,6 +398,53 @@ internal static partial class ManagedJournalSmoke
                 (string)Call(service, "States") == (commands == "History" ? "Acknowledged,Discarded" : "Acknowledged"),
                 "only the authorized task changed on Dinext and received the expected receipt", proof);
         }
+    }
+
+    private static void CheckQuickAccessHistory(int processId, string path, string command, string label, string scope, List<string> proof)
+    {
+        var windows = AutomationElement.RootElement.FindAll(TreeScope.Children,
+            new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
+        var name = Path.GetFileNameWithoutExtension(path);
+        var window = windows.Cast<AutomationElement>().FirstOrDefault(item =>
+            item.Current.Name.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0);
+        if (window == null)
+        {
+            var titles = string.Join(", ", windows.Cast<AutomationElement>().Select(item => item.Current.Name));
+            throw new InvalidOperationException($"Could not select the synthetic Project window in {scope}. Windows: {titles}.");
+        }
+        var toolbar = window.FindFirst(TreeScope.Descendants, new AndCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar),
+            new OrCondition(new PropertyCondition(AutomationElement.NameProperty, "Панель быстрого доступа"),
+                new PropertyCondition(AutomationElement.NameProperty, "Quick Access Toolbar"))));
+        if (toolbar == null)
+            throw new InvalidOperationException($"Could not find Project's Quick Access Toolbar in {scope}.");
+        var buttons = toolbar.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton));
+        var button = buttons.Cast<AutomationElement>().SingleOrDefault(item =>
+            item.Current.Name.StartsWith(command, StringComparison.OrdinalIgnoreCase) ||
+            item.Current.Name.StartsWith(label, StringComparison.OrdinalIgnoreCase));
+        if (button == null)
+        {
+            var names = string.Join(", ", buttons.Cast<AutomationElement>().Select(item => item.Current.Name));
+            throw new InvalidOperationException($"Could not find the Project Quick Access {command} menu in {scope}. Menus: {names}.");
+        }
+
+        var menu = button.FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem));
+        if (menu == null)
+            throw new InvalidOperationException($"Could not find the list control for Project's {command} button in {scope}.");
+        var list = (ExpandCollapsePattern)menu.GetCurrentPattern(ExpandCollapsePattern.Pattern);
+        ProjectWindowInput.WaitUntil(() => !button.Current.IsEnabled && !menu.Current.IsEnabled,
+            $"The Project Quick Access {command} menu was enabled in {scope}.");
+        var before = list.Current.ExpandCollapseState;
+        if (before != ExpandCollapseState.LeafNode)
+        {
+            try { list.Expand(); }
+            catch (ElementNotEnabledException) { }
+        }
+        var after = list.Current.ExpandCollapseState;
+        Check(after == ExpandCollapseState.Collapsed || after == ExpandCollapseState.LeafNode,
+            $"U09 Quick Access {command} list remained unavailable in {scope} ({before} to {after})", proof);
     }
 
     private static string ReadLookupEntry(MSP.Application app)
