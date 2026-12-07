@@ -1,0 +1,143 @@
+{
+  "rules": [
+    {
+      "id": "milestone-zone",
+      "field": "task.zone",
+      "operator": "requiredWhen",
+      "version": 1,
+      "severity": "block",
+      "parameters": {"field": "task.milestone", "equals": true}
+    },
+    {
+      "id": "effort-range",
+      "field": "task.effort",
+      "operator": "range",
+      "version": 1,
+      "severity": "warning",
+      "parameters": {"min": 0, "max": 8}
+    },
+    {
+      "id": "effort-step",
+      "field": "task.effort",
+      "operator": "step",
+      "version": 1,
+      "severity": "block",
+      "parameters": {"step": 0.1, "origin": 0}
+    },
+    {
+      "id": "known-zone",
+      "field": "task.zone",
+      "operator": "oneOf",
+      "version": 1,
+      "severity": "block",
+      "parameters": {"values": ["A", "Б"]}
+    },
+    {
+      "id": "server-capacity",
+      "field": "task.worker",
+      "operator": "requiresOnline",
+      "version": 1,
+      "severity": "block",
+      "parameters": {}
+    }
+  ],
+  "validation": [
+    {
+      "case": "zero remains a number",
+      "values": {"task.milestone": false, "task.effort": 0},
+      "online": false,
+      "expected": []
+    },
+    {
+      "case": "clearing a required field blocks the edit",
+      "values": {"task.milestone": true, "task.zone": null, "task.effort": 0.3},
+      "online": true,
+      "expected": [{"id": "milestone-zone", "field": "task.zone", "severity": "block", "code": "required"}]
+    },
+    {
+      "case": "missing condition data blocks offline validation",
+      "values": {"task.zone": "A"},
+      "online": false,
+      "expected": [{"id": "milestone-zone", "field": "task.zone", "severity": "block", "code": "rule_context_missing"}]
+    },
+    {
+      "case": "outside range can warn while invalid step and list block",
+      "values": {"task.milestone": false, "task.zone": "C", "task.effort": 8.05},
+      "online": true,
+      "expected": [
+        {"id": "effort-range", "field": "task.effort", "severity": "warning", "code": "outside_range"},
+        {"id": "effort-step", "field": "task.effort", "severity": "block", "code": "invalid_step"},
+        {"id": "known-zone", "field": "task.zone", "severity": "block", "code": "value_not_allowed"}
+      ]
+    },
+    {
+      "case": "resource changes require server validation",
+      "values": {"task.milestone": false, "task.worker": "worker-1"},
+      "online": false,
+      "expected": [{"id": "server-capacity", "field": "task.worker", "severity": "block", "code": "requires_online"}]
+    },
+    {
+      "case": "the server can validate resource changes",
+      "values": {"task.milestone": true, "task.zone": "Б", "task.worker": "worker-1"},
+      "online": true,
+      "expected": []
+    },
+    {
+      "case": "a boolean cannot satisfy numeric rules",
+      "values": {"task.milestone": false, "task.effort": false},
+      "online": false,
+      "expected": [
+        {"id": "effort-range", "field": "task.effort", "severity": "block", "code": "invalid_rule_value"},
+        {"id": "effort-step", "field": "task.effort", "severity": "block", "code": "invalid_rule_value"}
+      ]
+    },
+    {
+      "case": "an unrepresentable nonzero fraction must not become zero",
+      "values": {"task.milestone": false, "task.effort": 1e-29},
+      "online": false,
+      "expected": [
+        {"id": "effort-range", "field": "task.effort", "severity": "block", "code": "invalid_rule_value"},
+        {"id": "effort-step", "field": "task.effort", "severity": "block", "code": "invalid_rule_value"}
+      ]
+    }
+  ],
+  "catalogLookup": [
+    {"direction": "export", "value": "doc.7", "expected": "Б", "code": null},
+    {"direction": "import", "value": "Б", "expected": "doc.7", "code": null},
+    {"direction": "import", "value": null, "expected": null, "code": null},
+    {"direction": "import", "value": "б", "expected": null, "code": "unknown_catalog_value"},
+    {"direction": "export", "value": "other", "expected": null, "code": "unknown_catalog_value"},
+    {"direction": "import", "value": "Retired", "expected": null, "code": "unknown_catalog_value"},
+    {
+      "direction": "import",
+      "value": "Б",
+      "expected": null,
+      "code": "catalog_ambiguous",
+      "entries": [{"id": "doc.7", "code": "Б"}, {"id": "doc.9", "code": "Б"}]
+    }
+  ],
+  "catalogVersions": [
+    {
+      "case": "Cyrillic and row order are part of the server digest",
+      "entries": [{"id": "doc.1", "code": "A"}, {"id": "doc.7", "code": "Б"}],
+      "version": "f398116d55d57127e442813074b163c2d7535035fc642f787476927735cec041"
+    },
+    {
+      "case": "JSON escapes and Unicode code points are reconstructed before hashing",
+      "entries": [
+        {"id": "номер \"7\" \\", "code": "Зона \ud83d\udea7 <&> \u2028\u001f \b\t\f"},
+        {"id": "e\u0301", "code": "É"}
+      ],
+      "version": "a46cb35a1850862220f84f175b49dddf4ebbb8a09c60d2c72bd916c8f075bdaa"
+    },
+    {
+      "case": "an empty visible catalog still has a version",
+      "entries": [],
+      "version": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    }
+  ],
+  "catalogEntries": [
+    {"id": "doc.1", "code": "A"},
+    {"id": "doc.7", "code": "Б"}
+  ]
+}

@@ -1,0 +1,21 @@
+{
+ "actions": [],
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["project", "request_id", "fingerprint", "response_json", "review_json"],
+ "fields": [
+  {"fieldname": "project", "fieldtype": "Link", "label": "Project", "options": "Project", "reqd": 1, "unique": 1},
+  {"fieldname": "request_id", "fieldtype": "Data", "label": "Request ID", "reqd": 1},
+  {"fieldname": "fingerprint", "fieldtype": "Data", "label": "Fingerprint", "reqd": 1},
+  {"fieldname": "response_json", "fieldtype": "Long Text", "label": "Response JSON", "reqd": 1},
+  {"fieldname": "review_json", "fieldtype": "Long Text", "label": "Review JSON", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Initial Import",
+ "naming_rule": "By script",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

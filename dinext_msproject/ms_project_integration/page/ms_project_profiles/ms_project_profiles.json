@@ -1,0 +1,14 @@
+{
+ "doctype": "Page",
+ "module": "MS Project Integration",
+ "name": "ms-project-profiles",
+ "page_name": "MS Project Profiles",
+ "roles": [
+  {"role": "System Manager"},
+  {"role": "MS Project Profile Editor"},
+  {"role": "MS Project Profile Publisher"}
+ ],
+ "standard": "Yes",
+ "system_page": 0,
+ "title": "MS Project Profiles"
+}
