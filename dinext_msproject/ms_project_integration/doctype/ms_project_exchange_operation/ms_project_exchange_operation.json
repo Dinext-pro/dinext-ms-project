@@ -1,0 +1,25 @@
+{
+ "actions": [],
+ "autoname": "field:operation_key",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["operation_key", "receipt"],
+ "fields": [
+  {"fieldname": "operation_key", "fieldtype": "Data", "label": "Operation Key", "reqd": 1, "unique": 1},
+  {
+   "fieldname": "receipt",
+   "fieldtype": "Link",
+   "label": "Receipt",
+   "options": "MS Project Exchange Receipt",
+   "reqd": 1
+  }
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Exchange Operation",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

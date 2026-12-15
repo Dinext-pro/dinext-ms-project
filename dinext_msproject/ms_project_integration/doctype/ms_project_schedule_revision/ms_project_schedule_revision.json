@@ -1,0 +1,24 @@
+{
+ "actions": [],
+ "autoname": "field:revision_id",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["revision_id", "project", "source_file", "source_revision", "schedule_hash", "native_fingerprint", "schedule_json"],
+ "fields": [
+  {"fieldname": "revision_id", "fieldtype": "Data", "label": "Revision ID", "reqd": 1, "unique": 1},
+  {"fieldname": "project", "fieldtype": "Link", "label": "Project", "options": "Project", "reqd": 1, "search_index": 1},
+  {"fieldname": "source_file", "fieldtype": "Link", "label": "Source File", "options": "File", "reqd": 1},
+  {"fieldname": "source_revision", "fieldtype": "Data", "label": "Source Revision", "reqd": 1},
+  {"fieldname": "schedule_hash", "fieldtype": "Data", "label": "Schedule Hash", "reqd": 1},
+  {"fieldname": "native_fingerprint", "fieldtype": "Data", "label": "Native Fingerprint", "reqd": 1},
+  {"fieldname": "schedule_json", "fieldtype": "Long Text", "label": "Schedule JSON", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Schedule Revision",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

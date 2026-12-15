@@ -1,0 +1,19 @@
+{
+ "actions": [],
+ "autoname": "field:plan_id",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["plan_id", "project"],
+ "fields": [
+  {"fieldname": "plan_id", "fieldtype": "Data", "label": "Plan ID", "reqd": 1, "unique": 1},
+  {"fieldname": "project", "fieldtype": "Link", "label": "Project", "options": "Project", "reqd": 1, "unique": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Plan Binding",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

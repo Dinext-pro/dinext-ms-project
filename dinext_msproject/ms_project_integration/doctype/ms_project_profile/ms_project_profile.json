@@ -1,0 +1,26 @@
+{
+ "actions": [],
+ "autoname": "field:profile_id",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["profile_id", "label", "purpose", "draft_json", "draft_revision", "active_version", "active_revision", "last_version", "default_key"],
+ "fields": [
+  {"fieldname": "profile_id", "fieldtype": "Data", "label": "Profile ID", "reqd": 1, "unique": 1},
+  {"fieldname": "label", "fieldtype": "Data", "label": "Label", "reqd": 1},
+  {"fieldname": "purpose", "fieldtype": "Data", "label": "Purpose", "reqd": 1},
+  {"fieldname": "draft_json", "fieldtype": "Long Text", "label": "Draft JSON", "reqd": 1},
+  {"fieldname": "draft_revision", "fieldtype": "Data", "label": "Draft Revision", "reqd": 1},
+  {"fieldname": "active_version", "fieldtype": "Int", "label": "Active Version"},
+  {"fieldname": "active_revision", "fieldtype": "Data", "label": "Active Revision"},
+  {"fieldname": "last_version", "fieldtype": "Int", "label": "Last Published Version"},
+  {"fieldname": "default_key", "fieldtype": "Data", "label": "Default Scope Key", "reqd": 1, "unique": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Profile",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}
