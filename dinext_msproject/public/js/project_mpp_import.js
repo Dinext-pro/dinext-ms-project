@@ -242,6 +242,7 @@
     const resourceControls = new Map();
     const dialog = new frappe.ui.Dialog({
       title: __("Import from MPP"), size: "extra-large", static: true,
+      on_page_show: () => action(),
       secondary_action_label: __("Close"),
       secondary_action: () => {
         if (!busy) dialog.hide();
@@ -283,8 +284,9 @@
 
     function action() {
       const label = pending ? (updateExisting ? __("Apply MPP changes") : __("Create draft from MPP")) : __("Preview import");
-      dialog.set_primary_action(label, pending ? confirm : preview).prop("disabled", busy || !profilesReady);
-      dialog.get_secondary_btn().prop("disabled", busy);
+      const disabled = busy || !dialog.display;
+      dialog.set_primary_action(label, pending ? confirm : preview).prop("disabled", disabled || !profilesReady);
+      dialog.get_secondary_btn().prop("disabled", disabled);
     }
 
     function invalidate() {

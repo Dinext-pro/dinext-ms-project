@@ -214,6 +214,7 @@ describe('MPP import from the task tree', () => {
 
   it('previews and applies planned changes to the selected project', () => {
     modal().contains('button', 'Close').click();
+    modal().should('not.exist');
     cy.intercept('GET', api('profiles') + '*', {body: {message: {
       defaultProfileId: null, profiles: [], updateExisting: true,
     }}}).as('returnProfiles');
@@ -236,6 +237,7 @@ describe('MPP import from the task tree', () => {
     }).as('returnConfirm');
     modal().contains('button', 'Apply MPP changes').click();
     cy.wait('@returnConfirm').its('response.statusCode').should('eq', 200);
+    cy.contains('MPP changes applied.').should('be.visible');
     cy.get('.modal:visible input[data-mpp-source]').should('not.exist');
   });
 
