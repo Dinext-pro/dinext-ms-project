@@ -1,0 +1,40 @@
+name: Dinext policy
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_run:
+    workflows: [Dinext validation]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+  statuses: write
+
+concurrency:
+  group: dinext-policy-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    name: Trusted development admission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require an approved policy revision
+        env:
+          POLICY_REVISION: ${{ vars.DINEXT_DEVELOPMENT_POLICY_SHA }}
+        run: '[[ "$POLICY_REVISION" =~ ^[a-f0-9]{40}$ ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Dinext-pro/dinext-common
+          ref: ${{ vars.DINEXT_DEVELOPMENT_POLICY_SHA }}
+          path: trusted-policy
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - name: Inspect the pull request from the trusted revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 trusted-policy/.github/ci/development_policy.py
