@@ -7,8 +7,11 @@ app_license = "GPL-3.0-only"
 
 required_apps = ["erpnext"]
 
-after_install = "dinext_msproject.api.journal_oauth.ensure_client"
-after_migrate = "dinext_msproject.api.journal_oauth.ensure_client"
+after_install = [
+    "frappe.utils.password.get_encryption_key",
+    "dinext_msproject.api.journal_oauth.ensure_client",
+]
+after_migrate = after_install
 auth_hooks = ["dinext_msproject.api.journal_oauth.limit_journal_bearer"]
 extend_bootinfo = "dinext_msproject.boot.extend_bootinfo"
 
