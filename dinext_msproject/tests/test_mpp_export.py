@@ -991,7 +991,8 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
         from dinext_msproject.api import automatic_mpp_export, mpp_export
 
         project, _ = self.import_schedule()
-        self.publish_profile("internal-export")
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
         def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
@@ -1001,10 +1002,12 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
 
         with (patch.object(automatic_mpp_export, "_require_oauth"),
               patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
               patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native) as render,
               patch.object(mpp_export, "_verified_job", wraps=mpp_export._verified_job) as authorize,
               patch.object(frappe.db, "commit")):
             first = automatic_mpp_export.download_current(project.name)
+            self.assertNotIsInstance(first, dict, first)
             self.assertEqual(first.status_code, 200)
             self.assertEqual(first.data, SOURCE)
             self.assertEqual(authorize.call_count, 2)

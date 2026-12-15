@@ -125,6 +125,7 @@ def apply_task_move(project_id: str, command: str) -> dict:
             writing = True
             for task_id, values in dates.items():
                 frappe.db.set_value("Task", task_id, values)
+            _remove_legacy_parent_link(store, context, task)
             # ERPNext updates the nested-set tree and parent-generated dependencies.
             task.parent_task = intent["parentTaskId"]
             task.flags.ignore_reschedule = True
@@ -312,3 +313,19 @@ def _write_order(context: MoveContext) -> None:
         for index, uid in enumerate(siblings, 1):
             if uid in context.order and context.order[uid] != index * 10:
                 frappe.db.set_value("Task", ids[str(uid)], _ORDER_FIELD, index * 10)
+
+
+def _remove_legacy_parent_link(store, context: MoveContext, task: Document) -> None:
+    move = context.move
+    if (move.previous_parent is None or move.previous_parent == move.parent
+            or hasattr(task, "remove_from_previous_parent_depends_on")):
+        return
+
+    # Older Task controllers add the new parent's link without removing the old one.
+    previous_id = context.schedule["taskIds"][str(move.previous_parent)]
+    parent = store._read_editable_task(context.project.name, previous_id, ("depends_on",), for_update=True)
+    remaining = [entry for entry in parent.depends_on if entry.task != task.name]
+    if len(remaining) != len(parent.depends_on):
+        parent.set("depends_on", remaining)
+        parent.flags.ignore_reschedule = True
+        parent.save()
