@@ -20,6 +20,22 @@ namespace Dinext.Project.AddIn
         internal static bool IsSinglePane(MSP.Window window, MSP.PjViewScreen? expected = null) =>
             window != null && window.BottomPane == null && IsSupported(window.TopPane?.View(), expected);
 
+        internal static void ApplyPrimaryView(MSP.Application application, MSP.PjViewScreen screen)
+        {
+            var view = screen switch
+            {
+                MSP.PjViewScreen.pjGantt => MSP.PjViewType.pjViewGantt,
+                MSP.PjViewScreen.pjTaskSheet => MSP.PjViewType.pjViewTaskSheet,
+                _ => throw new ArgumentOutOfRangeException(nameof(screen)),
+            };
+            var project = application.ActiveProject;
+            if (project == null)
+                throw new InvalidOperationException("Откройте проект в Microsoft Project.");
+            application.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: view);
+            if (!ProjectEventTrace.SameComIdentity(application.ActiveProject, project) || !IsSinglePane(application.ActiveWindow, screen))
+                throw new InvalidOperationException("Не удалось открыть выбранное представление в одной панели.");
+        }
+
         internal static void RequireSupportedLayout(MSP.Project project)
         {
             try

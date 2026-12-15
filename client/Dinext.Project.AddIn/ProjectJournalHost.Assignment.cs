@@ -302,7 +302,8 @@ namespace Dinext.Project.AddIn
         }
 
         private (PlanCheckpoint Checkpoint, NativeAssignment Assignment) CreateAssignmentCandidate(string path,
-            PlanCheckpoint source, string sourceDigest, int taskUid, int resourceUid, DateTime start, DateTime finish, int minutes)
+            PlanCheckpoint source, string sourceDigest, int taskUid, int resourceUid, DateTime start, DateTime finish, int minutes,
+            Action<MSP.Project> verifyNativeDraft = null)
         {
             CopyStructuralSource(planPath, path, sourceDigest);
             var adding = false;
@@ -356,6 +357,7 @@ namespace Dinext.Project.AddIn
                     var projectedTotals = fields.ToDictionary(field => application.FieldConstantToFieldName(field),
                         field => (originalTotals[field], summary.GetField(field)), StringComparer.Ordinal);
                     savedMetadata = ManagedMppDocument.CaptureStructuralMetadata(plan, linkedProjections: projectedTotals);
+                    verifyNativeDraft?.Invoke(plan);
                     saving = candidate;
                     checkpoint = candidate.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), candidate.Capture().Fingerprint));
                     saving = null;

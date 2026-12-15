@@ -196,7 +196,6 @@ def _report(project, source: bytes, extraction: dict, bindings: dict, profile: d
     return report, tasks
 
 
-@frappe.whitelist(methods=["POST"])
 def preview_import(project_id: str, source_name: str, source_base64: str, extraction: dict,
                    worker_bindings: dict | None = None, profile_id: str | None = None,
                    compatibility_confirmed: bool = False, accept_default_dates: bool = False,
@@ -247,9 +246,11 @@ def _source_matches(source, project_id: str, digest: str) -> bool:
 def _write_import(project_id: str, request_id: str, fingerprint: str, report: dict, tasks: dict, target_dates: dict,
                   source_name: str, source: bytes, extraction: dict, profile: dict, bindings: dict,
                   schedule_projection: bool,
-                  *, receipt_name: str | None = None) -> dict:
-    task_ids = (insert_projected_tasks(project_id, tasks, report["nativeRelations"], target_dates["relation"])
-                if schedule_projection else _insert_tasks(project_id, tasks, target_dates))
+                  *, receipt_name: str | None = None, file_request_fingerprint: str | None = None) -> dict:
+    if schedule_projection:
+        task_ids, expected_import = insert_projected_tasks(project_id, tasks, report["nativeRelations"], target_dates["relation"])
+    else:
+        task_ids = _insert_tasks(project_id, tasks, target_dates)
     attachment = mpp_source.stage(project_id, source_name, source)
     staged_url = attachment.file_url
     attachment.insert()
@@ -268,7 +269,8 @@ def _write_import(project_id: str, request_id: str, fingerprint: str, report: di
     if schedule_projection:
         manual_summary_projected = any(issue["code"] == "manual_summary_finish_projected" for issue in report["issues"])
         result.update(save_revision(project_id, attachment.name, extraction, profile, bindings, task_ids,
-                                    accept_manual_summary_projection=manual_summary_projected))
+                                    accept_manual_summary_projection=manual_summary_projected,
+                                    expected_import=expected_import))
         result["projectionMode"] = "schedule_reference"
     created_tasks = frappe.get_all("Task", filters={"project": project_id, "name": ["in", list(task_ids.values())]},
                                   fields=["name", "creation"])
@@ -276,6 +278,8 @@ def _write_import(project_id: str, request_id: str, fingerprint: str, report: di
     if len(task_created_at) != len(task_ids):
         raise ExchangeError("native_task_changed", 422)
     review = {**report, "projectId": project_id, "sourceName": source_name, "taskCreatedAt": task_created_at}
+    if file_request_fingerprint is not None:
+        review["fileRequestFingerprint"] = file_request_fingerprint
     receipt = frappe.get_doc({"doctype": _IMPORT, "project": project_id, "request_id": request_id,
                               "fingerprint": fingerprint, "response_json": json.dumps(result, ensure_ascii=False),
                               "review_json": json.dumps(review, ensure_ascii=False)})
@@ -345,12 +349,11 @@ def _read_import_receipt(project_id: str, stored) -> dict | None:
     return receipt
 
 
-@frappe.whitelist(methods=["POST"])
 def commit_import(project_id: str, source_name: str, source_base64: str, extraction: dict, preview_token: str,
                   request_id: str, worker_bindings: dict | None = None, profile_id: str | None = None,
                   compatibility_confirmed: bool = False, accept_default_dates: bool = False,
                   schedule_projection: bool = False, accept_additional_baseline_loss: bool = False,
-                  accept_manual_summary_projection: bool = False):
+                  accept_manual_summary_projection: bool = False, *, file_request_fingerprint: str | None = None):
     writing = False
     try:
         _authorize(project_id)
@@ -389,7 +392,8 @@ def commit_import(project_id: str, source_name: str, source_base64: str, extract
         with new_project_import.suppress_mail():
             writing = True
             return _write_import(project.name, request_id, fingerprint, report, tasks, target_dates, source_name,
-                                 source, extraction, profile, bindings, schedule_projection)
+                                 source, extraction, profile, bindings, schedule_projection,
+                                 file_request_fingerprint=file_request_fingerprint)
     except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
         frappe.db.rollback()
         return _error(ExchangeError("import_busy", 409))
@@ -418,7 +422,6 @@ def _new_target_review(project, source: bytes, extraction: dict, bindings: dict,
     return report, tasks, profile, target_dates, context, target_issue
 
 
-@frappe.whitelist(methods=["POST"])
 def preview_new_project_import(project_intent: dict, source_name: str, source_base64: str, extraction: dict,
                                worker_bindings: dict | None = None, profile_id: str | None = None,
                                compatibility_confirmed: bool = False, accept_default_dates: bool = False,
@@ -441,7 +444,6 @@ def preview_new_project_import(project_intent: dict, source_name: str, source_ba
         return _import_error(error)
 
 
-@frappe.whitelist(methods=["POST"])
 def commit_new_project_import(project_intent: dict, source_name: str, source_base64: str, extraction: dict,
                               preview_token: str, request_id: str, worker_bindings: dict | None = None,
                               profile_id: str | None = None, compatibility_confirmed: bool = False,

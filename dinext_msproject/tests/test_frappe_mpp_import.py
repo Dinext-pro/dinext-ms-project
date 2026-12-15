@@ -3,11 +3,13 @@
 import base64
 import json
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -32,19 +34,211 @@ def _existing_project_fixture(make_project):
     # API tests start from an existing Project. Keep native workflow validation, but
     # leave channel setup and approval notifications out of fixture creation.
     callbacks = frappe.get_doc_hooks()
-    after_insert = set(callbacks.get("Project", {}).get("after_insert", []))
-    after_insert.update(callbacks.get("*", {}).get("after_insert", []))
+    registered = {
+        callback
+        for doctype in ("Project", "*")
+        for event in ("after_insert", "on_update")
+        for callback in callbacks.get(doctype, {}).get(event, [])
+    }
     fixture_callbacks = {
         "dinext_raven.document_channels.project.ensure_project_channel":
             "dinext_raven.document_channels.project.ensure_project_channel",
         "dinext_common.workflow_approval.lifecycle.after_source_insert":
             "dinext_common.workflow_approval.projections.create_round_projections",
+        "dinext_common.workflow_approval.lifecycle.on_source_update":
+            "dinext_common.workflow_approval.lifecycle.on_source_update",
     }
     with ExitStack() as fixture:
         for registered_hook, callback in fixture_callbacks.items():
-            if registered_hook in after_insert:
+            if registered_hook in registered:
                 fixture.enter_context(patch(callback, new=partial(_skip_project_callback, frappe.get_attr(callback))))
         return make_project()
+
+
+@unittest.skipUnless(frappe is not None, "requires a Frappe installation")
+class TestWindowsInspection(unittest.TestCase):
+    def test_browser_inspection_rejects_renamed_xml_without_starting_project(self):
+        from dinext_msproject.api import mpp_import_file
+
+        source = b"<?xml version='1.0'?><Project/>"
+        with patch.object(mpp_import_file, "extract_native_mpp") as reader:
+            self.assertEqual(mpp_import_file._inspection("synthetic", source, allow_read=True), {
+                "schemaVersion": 1, "status": "wrong_format", "sourceSha256": sha256(source).hexdigest(),
+            })
+        reader.assert_not_called()
+
+    def test_retry_after_the_windows_launcher_times_out_before_writing_a_report(self):
+        from dinext_msproject import mpp_project_2019
+
+        report = {"status": "wrong_format", "sourceSha256": sha256(SOURCE).hexdigest()}
+        failed = CompletedProcess([], 1, stderr=b"<3>WSL (76482 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n")
+        with TemporaryDirectory() as directory:
+            def inspect(arguments, **kwargs):
+                if run.call_count == 1:
+                    return failed
+                self.assertTrue(arguments[0].lower().endswith("powershell.exe"))
+                encoded = arguments[arguments.index("-EncodedCommand") + 1]
+                script = base64.b64decode(encoded).decode("utf-16-le")
+                serialized = script.split("'")[1]
+                native = json.loads(base64.b64decode(serialized).decode())
+                self.assertEqual(native, [r"C:\test", "extract", "2019", r"C:\test\source.mpp", r"C:\test\report.json"])
+                Path(directory, "report.json").write_text(json.dumps(report), encoding="utf-8")
+                return CompletedProcess(arguments, 3, stderr=b"")
+
+            with (patch.object(mpp_project_2019, "TemporaryDirectory", return_value=nullcontext(directory)),
+                  patch.object(mpp_project_2019, "require_probe", return_value=Path("/synthetic/probe.exe")),
+                  patch.object(mpp_project_2019, "_probe_environment", return_value={}),
+                  patch.object(mpp_project_2019, "_log_probe"),
+                  patch.object(mpp_project_2019.subprocess, "check_output", return_value=r"C:\test"),
+                  patch.object(mpp_project_2019.subprocess, "run", side_effect=inspect) as run):
+                self.assertEqual(mpp_project_2019.extract_native_mpp(SOURCE), report)
+                self.assertEqual(run.call_count, 2)
+
+    def test_runner_leaves_a_partial_report_alone_and_does_not_retry_open_project(self):
+        from dinext_msproject import mpp_project_2019
+
+        with TemporaryDirectory() as directory:
+            report = Path(directory, "report.json")
+            report.touch()
+            scenarios = (
+                (b"<3>WSL (76482 - ) ERROR: UtilAcceptVsock:281: accept4 failed 110\n", report),
+                (b"Close Project before starting a probe.", Path(directory, "missing.json")),
+            )
+            for error, output in scenarios:
+                with self.subTest(error=error):
+                    failure = CompletedProcess([], 1, stderr=error)
+                    with patch.object(mpp_project_2019.subprocess, "run", return_value=failure) as run:
+                        self.assertIs(mpp_project_2019._run_probe(["probe.exe"], {}, output), failure)
+                        run.assert_called_once()
+
+    def test_windows_launcher_retry_uses_the_original_request_budget(self):
+        from dinext_msproject import mpp_project_2019
+
+        clock = 0
+        budgets = []
+
+        def launch(arguments, *, timeout, **kwargs):
+            nonlocal clock
+            budgets.append(timeout)
+            if len(budgets) == 1:
+                clock = 98
+                return CompletedProcess(arguments, 1, stderr=b"<3>WSL (7) ERROR: UtilAcceptVsock:281: accept4 failed 110\n")
+            return CompletedProcess(arguments, 0, stderr=b"")
+
+        with (patch.object(mpp_project_2019, "monotonic", side_effect=lambda: clock),
+              patch.object(mpp_project_2019, "_log_probe"),
+              patch.object(mpp_project_2019.subprocess, "check_output", return_value=r"C:\probe.exe"),
+              patch.object(mpp_project_2019.subprocess, "run", side_effect=launch)):
+            result = mpp_project_2019._run_probe(["probe.exe", "extract"], {}, deadline=105)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(budgets, [105, 7])
+
+    def test_native_export_reconnects_after_both_windows_launchers_time_out(self):
+        from dinext_msproject import mpp_project_2019
+
+        launcher_timeout = b"<3>WSL (7) ERROR: UtilAcceptVsock:281: accept4 failed 110\n"
+        staging = []
+        commands = []
+
+        def windows_path(command, **kwargs):
+            path = Path(command[-1])
+            if path.is_dir():
+                staging.append(path)
+            return r"C:\test"
+
+        def launch(arguments, *, timeout, **kwargs):
+            commands.append(Path(arguments[0]).name)
+            self.assertEqual(timeout, 105)
+            if len(commands) <= 2:
+                return CompletedProcess(arguments, 1, stderr=launcher_timeout)
+            self.assertFalse(staging[0].exists())
+            (staging[-1] / "schedule.mpp").write_bytes(SOURCE)
+            (staging[-1] / "report.json").write_text('{"passed":true}')
+            (staging[-1] / "working-content.sha256").write_text("a" * 64)
+            return CompletedProcess(arguments, 0, stderr=b"")
+
+        with (patch.object(mpp_project_2019, "require_probe", return_value=Path("/synthetic/probe.exe")),
+              patch.object(mpp_project_2019, "_probe_environment", return_value={}),
+              patch.object(mpp_project_2019, "monotonic", return_value=0),
+              patch.object(mpp_project_2019, "_log_probe"),
+              patch.object(mpp_project_2019.subprocess, "check_output", side_effect=windows_path),
+              patch.object(mpp_project_2019.subprocess, "run", side_effect=launch)):
+            report, output, _ = mpp_project_2019.render_native_mpp(
+                "{}", contractor=False, max_bytes=1024, deadline=105)
+
+        self.assertTrue(report["passed"])
+        self.assertEqual(output, SOURCE)
+        self.assertEqual(commands, ["probe.exe", "powershell.exe", "probe.exe"])
+        self.assertEqual(len(staging), 2)
+
+    def test_import_preserves_native_timeout_as_a_temporary_failure(self):
+        from dinext_msproject import mpp_project_2019
+
+        with (patch.object(mpp_project_2019, "require_probe", return_value=Path("/synthetic/probe.exe")),
+              patch.object(mpp_project_2019, "_probe_environment", return_value={}),
+              patch.object(mpp_project_2019, "_log_probe"),
+              patch.object(mpp_project_2019.subprocess, "check_output", return_value=r"C:\test"),
+              patch.object(mpp_project_2019.subprocess, "run",
+                           side_effect=mpp_project_2019.subprocess.TimeoutExpired(["probe.exe"], 5)) as launch):
+            with self.assertRaises(mpp_project_2019.ExchangeError) as failure:
+                mpp_project_2019.extract_native_mpp(SOURCE)
+
+        self.assertEqual(failure.exception.code, "project_verification_timeout")
+        self.assertEqual(failure.exception.status, 503)
+        launch.assert_called_once()
+
+    def test_native_export_reconnects_once_after_project_rpc_disconnect(self):
+        from dinext_msproject import mpp_project_2019
+
+        attempts = []
+
+        def render(command, environment, artifact, report, *, deadline):
+            self.assertEqual(deadline, 1000)
+            attempts.append(artifact.parent)
+            if len(attempts) == 1:
+                report.write_text('{"passed":false}')
+                return CompletedProcess(command, 3, stderr=b"dinext-mpp-error COMException 800706BA\n")
+            self.assertNotEqual(attempts[0], attempts[1])
+            self.assertFalse(attempts[0].exists())
+            artifact.write_bytes(SOURCE)
+            report.write_text('{"passed":true}')
+            (artifact.parent / "working-content.sha256").write_text("a" * 64)
+            return CompletedProcess(command, 0, stderr=b"")
+
+        with (patch.object(mpp_project_2019, "require_probe", return_value=Path("/synthetic/probe.exe")),
+              patch.object(mpp_project_2019, "monotonic", return_value=0),
+              patch.object(mpp_project_2019, "_probe_environment", return_value={}),
+              patch.object(mpp_project_2019.subprocess, "check_output", return_value=r"C:\test"),
+              patch.object(mpp_project_2019, "_run_probe", side_effect=render)):
+            report, output, _ = mpp_project_2019.render_native_mpp("{}", contractor=False, max_bytes=1024, deadline=1000)
+
+        self.assertTrue(report["passed"])
+        self.assertEqual(output, SOURCE)
+        self.assertEqual(len(attempts), 2)
+
+    def test_render_reads_the_working_digest_produced_during_export(self):
+        from dinext_msproject import mpp_project_2019
+
+        expected = "a" * 64
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def render(arguments, **kwargs):
+                if arguments[1] == "export-schedule":
+                    (root / "schedule.mpp").write_bytes(SOURCE)
+                    (root / "report.json").write_text("{}", encoding="utf-8")
+                    (root / "working-content.sha256").write_text(expected, encoding="ascii")
+                return CompletedProcess(arguments, 0, stdout=expected.encode(), stderr=b"")
+
+            with (patch.object(mpp_project_2019, "TemporaryDirectory", return_value=nullcontext(directory)),
+                  patch.object(mpp_project_2019, "require_probe", return_value=Path("/synthetic/probe.exe")),
+                  patch.object(mpp_project_2019, "_probe_environment", return_value={}),
+                  patch.object(mpp_project_2019.subprocess, "check_output", return_value=r"C:\test"),
+                  patch.object(mpp_project_2019.subprocess, "run", side_effect=render) as run):
+                result, artifact, _ = mpp_project_2019.render_native_mpp("{}", contractor=False, max_bytes=1024)
+                self.assertEqual((result["workingContentSha256"], artifact), (expected, SOURCE))
+                run.assert_called_once()
 
 
 @unittest.skipUnless(frappe is not None, "requires a Frappe/ERPNext test site")
@@ -73,6 +267,57 @@ class TestFrappeMppImport(FrappeTestCase):
         check = self.profiles.preview(self.profile_id)
         result = self.profiles.publish(self.profile_id, str(uuid4()), check["previewToken"], check["activeRevision"])
         self.assertIn("profileVersion", result)
+
+    def test_file_only_import_uses_native_inspection_and_requires_its_preview(self):
+        from dinext_msproject.api import mpp_import_file
+
+        report = scheduled_plan()
+        report["reader"].update(edition=2019, editionConfirmed=True)
+        args = {key: self.inputs[key] for key in ("project_id", "source_name", "source_base64", "profile_id")}
+        with (patch.object(mpp_import_file, "_require_oauth"),
+              patch.object(mpp_import_file, "probe_build", return_value=["fixture-build"]),
+              patch.object(mpp_import_file, "extract_native_mpp", return_value=report) as inspect):
+            self.assertEqual(mpp_import_file.confirm(**args, preview_token="absent", request_id=str(uuid4())),
+                             {"code": "preview_changed"})
+            preview = mpp_import_file.preview(**args)
+            self.assertTrue(preview["canCommit"], preview)
+            self.assertEqual(preview["reader"]["edition"], 2019)
+            self.assertFalse(frappe.db.exists("Task", {"project": self.project.name}))
+            request = {**args, "preview_token": preview["previewToken"], "request_id": str(uuid4())}
+            controller = type(self.project)
+            with patch.object(controller, "update_project", autospec=True,
+                              side_effect=controller.update_project) as rollup:
+                confirmed = mpp_import_file.confirm(**request)
+            self.assertEqual(confirmed.get("status"), "draft", confirmed)
+            rollup.assert_called_once()
+            tasks = confirmed["taskIds"]
+            group = frappe.get_doc("Task", tasks["9"])
+            self.assertEqual([row.task for row in group.depends_on], [tasks["10"], tasks["11"]])
+            with patch.object(mpp_import_file, "_inspection", side_effect=AssertionError("inspection cache expired")):
+                self.assertEqual(mpp_import_file.confirm(**request), confirmed)
+        inspect.assert_called_once()
+        self.assertEqual(inspect.call_args.args, (SOURCE,))
+
+    def test_current_export_preserves_minutes_after_ordinary_title_edit(self):
+        from dinext_msproject.frappe_export_projection import current_schedule_without_matching_revision
+        from dinext_msproject.frappe_schedule import revision_schedule
+
+        arguments = {**self.inputs, "extraction": scheduled_plan(), "schedule_projection": True}
+        preview = self.api.preview_import(**arguments)
+        self.assertTrue(preview["canCommit"], preview)
+        receipt = self.api.commit_import(**arguments, preview_token=preview["previewToken"], request_id=str(uuid4()))
+        schedule = revision_schedule(self.project.name, receipt["scheduleRevisionId"])
+        uid, task_id = next(iter(schedule["taskIds"].items()))
+        task = frappe.get_doc("Task", task_id)
+        task.subject = "New title saved by the standard Task form"
+        task.save()
+
+        current = current_schedule_without_matching_revision(self.project.name).snapshot
+        expected = schedule["recalculated"]
+        for row in expected["model"]["tasks"]:
+            if str(row["uniqueId"]) == uid:
+                row["name"] = task.subject
+        self.assertEqual(current, expected)
 
     def test_preview_has_no_writes_and_confirm_repeats_one_private_draft(self):
         unconfirmed = self.api.preview_import(**{**self.inputs, "accept_default_dates": False})

@@ -18,6 +18,9 @@ internal static partial class ManagedJournalSmoke
         MSP.Task Row(int uid) => app.ActiveProject.Tasks.get_UniqueID(uid);
         int? Parent(int uid) => Row(uid).OutlineLevel > 1 ? Row(uid).OutlineParent.UniqueID : (int?)null;
         string Content() => (string)Call(service, "SavedDurationContentDigest");
+        int[] Children(int uid) => app.ActiveProject.Tasks.Cast<MSP.Task>()
+            .Where(task => task != null && Parent(task.UniqueID) == uid).OrderBy(task => task.ID)
+            .Select(task => task.UniqueID).ToArray();
 
         void Select(int uid) => Check(app.EditGoTo(ID: Row(uid).ID) && app.SelectRow(),
             "selected the native task UID " + uid, proof);
@@ -81,6 +84,37 @@ internal static partial class ManagedJournalSmoke
             "finished installing the confirmed move offline after Project restarted", proof);
         Call(service, "RestoreTransport");
         Check((string)Call(service, "RefreshOnline") == "Unchanged", "refreshed personal authority for the new revision", proof);
+        var savedBeforeGroup = Content();
+        Select(Outer);
+        Reject("task_move_cycle", () => Call(service, "MoveSelectedTask", Operations, 0, ""));
+        Select(Operations);
+        Reject("task_move_invalid_parent", () => Call(service, "MoveSelectedTask", Milestone, 0, ""));
+        Check((string)Call(service, "PendingTaskMoveState") == "" && Content() == savedBeforeGroup &&
+            Parent(Operations) == Outer && Parent(Milestone) == Outer,
+            "blocked putting a stage under its descendant or an existing milestone before changing the plan", proof);
+        var children = Children(Operations);
+        var groupBatch = (string)Call(service, "MoveSelectedTask", 0, Outer, "");
+        Check(Guid.TryParse(groupBatch, out _) &&
+            Parent(Operations) == null && Row(Operations).ID == 1 && Parent(Milestone) == Outer &&
+            Children(Operations).SequenceEqual(children),
+            "moved the Operations group to the root with the ordered identities of its children", proof);
+        proof.Add("accepted group move batch " + groupBatch);
+        Check(Convert.ToInt32(Row(Outer).Duration) == 0 && Equals(Row(Outer).Milestone, true) &&
+            Convert.ToInt32(Row(Outer).ActualWork) == 0 && !(Row(Outer).ActualStart is DateTime) &&
+            Convert.ToInt32(Row(Operations).Work) == 480 && Convert.ToInt32(Row(Operations).ActualWork) == 120,
+            "Project recalculated the former parent's zero-duration summary and kept the moved group's work and actual work", proof);
+        CheckProtectedSchedule();
+        Check(app.FileCloseEx(Save: Discard), "closed the saved MPP with the accepted group move", proof);
+        Call(service, "DetachClosedDocument");
+        Check(app.FileOpenEx(Name: path, NoAuto: true, DoNotLoadFromEnterprise: true) &&
+            (string)Call(service, "Open") == "Unchanged" && Parent(Operations) == null &&
+            Children(Operations).SequenceEqual(children),
+            "reopened and verified the accepted group and its children", proof);
+        Select(Operations);
+        Check(Guid.TryParse((string)Call(service, "MoveSelectedTask", Outer, 0, ""), out _) &&
+            Parent(Operations) == Outer && Children(Operations).SequenceEqual(children) &&
+            Convert.ToInt32(Row(Outer).Work) == 480 && Convert.ToInt32(Row(Outer).ActualWork) == 120,
+            "returned the same group under its original parent with its children intact", proof);
         Select(Milestone);
         Check(Guid.TryParse((string)Call(service, "MoveSelectedTask", Operations, 6, ""), out _) &&
             Parent(Milestone) == Operations && Row(Milestone).ID + 1 == Row(6).ID,

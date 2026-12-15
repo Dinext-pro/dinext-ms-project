@@ -37,7 +37,7 @@ namespace Dinext.Project.AddIn
                 var parent = MoveParent(task);
                 return new TaskMoveTarget(taskIds[task.UniqueID], parent.HasValue ? taskIds[parent.Value] : null,
                     task.Name, task.OutlineNumber,
-                    Flag(task.Summary) && !Flag(task.Milestone) && !MoveAncestors(parent).Contains(selectedUid));
+                    Flag(task.Summary) && !MoveAncestors(parent).Contains(selectedUid));
             }).ToArray();
         }
 
@@ -125,7 +125,7 @@ namespace Dinext.Project.AddIn
             SortMoveSiblings(parent, uid, neighbor);
         }
 
-        internal (DurationScheduleChange[] Changes, bool ReopenForWbs) VerifyTaskMove(TaskMoveProjection before,
+        internal (DurationScheduleChange[] Changes, TaskMoveSummaryProgress[] SummaryProgress, bool ReopenForWbs) VerifyTaskMove(TaskMoveProjection before,
             bool allowGeneratedCodesBeforeSave = false)
         {
             RequireActive();
@@ -159,10 +159,14 @@ namespace Dinext.Project.AddIn
                 throw new InvalidDataException("При переносе Project изменил защищённые данные MPP.");
 
             var changes = new List<DurationScheduleChange>();
+            var progress = new List<TaskMoveSummaryProgress>();
+            var children = rows.ToLookup(MoveParent);
             foreach (var row in rows)
             {
                 var prior = before.OriginalSchedule[row.UniqueID];
                 var current = MppDurationProjection.ReadSchedule(row, taskIds);
+                if (before.Summaries.Contains(row.UniqueID))
+                    progress.Add(ReadMoveSummaryProgress(row, children[row.UniqueID], current));
                 if (prior.Start == current.Start && prior.Finish == current.Finish &&
                     prior.DurationMinutes == current.DurationMinutes && prior.PercentComplete == current.PercentComplete &&
                     prior.Critical == current.Critical && prior.TotalSlackMinutes == current.TotalSlackMinutes &&
@@ -172,7 +176,30 @@ namespace Dinext.Project.AddIn
                     throw new InvalidDataException("Перенос изменил расписание задачи вне затронутых автоматических сводных.");
                 changes.Add(current);
             }
-            return (changes.ToArray(), reopenForWbs);
+            return (changes.ToArray(), progress.ToArray(), reopenForWbs);
+        }
+
+        private static TaskMoveSummaryProgress ReadMoveSummaryProgress(MSP.Task summary, IEnumerable<MSP.Task> children,
+            DurationScheduleChange schedule)
+        {
+            int Minutes(object value) => MppDurationProjection.ReadMinutes(value) ??
+                throw new InvalidDataException("Project не вернул числовые трудозатраты сводной задачи.");
+            var assignments = summary.Assignments.Cast<MSP.Assignment>().ToArray();
+            var work = Minutes(summary.Work);
+            var actual = Minutes(summary.ActualWork);
+            var milestone = Flag(summary.Milestone);
+            if (work != children.Sum(task => (long)Minutes(task.Work)) + assignments.Sum(row => (long)Minutes(row.Work)) ||
+                actual != children.Sum(task => (long)Minutes(task.ActualWork)) + assignments.Sum(row => (long)Minutes(row.ActualWork)) ||
+                Minutes(summary.RemainingWork) != work - actual ||
+                (milestone && (schedule.DurationMinutes != 0 || schedule.Start != schedule.Finish)))
+                throw new InvalidDataException("После переноса Project не подтвердил расчёт трудозатрат или длительность сводной задачи.");
+            return new TaskMoveSummaryProgress
+            {
+                TaskId = schedule.TaskId, WorkMinutes = work, ActualWorkMinutes = actual,
+                PercentWorkComplete = Minutes(summary.PercentWorkComplete), Milestone = milestone,
+                ActualStart = MppDurationProjection.ReadDate(summary.ActualStart),
+                ActualFinish = MppDurationProjection.ReadDate(summary.ActualFinish),
+            };
         }
 
         private string CaptureMoveProtection(ISet<int> summaries) =>

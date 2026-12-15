@@ -4,7 +4,10 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace Dinext.Project.DesktopProbe;
 
-internal sealed record ScheduledMppManifest(int SchemaVersion, string Kind, Guid RevisionId, MppSourceSnapshot Snapshot);
+internal sealed record ScheduledMppManifest(int SchemaVersion, string Kind, Guid RevisionId, MppSourceSnapshot Snapshot)
+{
+    public bool DateOnly { get; init; }
+}
 
 internal sealed class ScheduledMppMismatch(string[] fields, string? phase, double? projectStartOffsetMinutes,
     double? projectFinishOffsetMinutes) : InvalidOperationException(
@@ -50,6 +53,8 @@ internal static class ScheduledMpp
         }
 
         CheckSnapshot(manifest.Snapshot);
+        if (manifest.DateOnly && (expectedKind != Kind || manifest.Snapshot.Model.Tasks.Any(task => !task.Manual)))
+            throw new InvalidDataException("A date-only schedule must contain manually scheduled tasks.");
         if (expectedKind == ContractorKind)
             CheckContractorProjection(manifest.Snapshot);
         return manifest;
@@ -97,11 +102,11 @@ internal static class ScheduledMpp
     }
 
     public static void AssertPreserved(MppSourceSnapshot expected, MppSourceSnapshot observed, bool beforeCalculation,
-        string? phase = null)
+        string? phase = null, bool dateOnly = false)
     {
-        var fields = DesktopSnapshotComparison.Find(NormalizeForComparison(expected, beforeCalculation),
-                NormalizeForComparison(observed, beforeCalculation))
-            .Where(difference => !beforeCalculation || !difference.DerivedBeforeCalculation)
+        var fields = DesktopSnapshotComparison.Find(NormalizeForComparison(expected, beforeCalculation, dateOnly),
+                NormalizeForComparison(observed, beforeCalculation, dateOnly))
+            .Where(difference => !(beforeCalculation || dateOnly) || !difference.DerivedBeforeCalculation)
             .Select(difference => difference.Field).ToArray();
         if (fields.Length != 0)
             throw new ScheduledMppMismatch(fields, phase, (observed.ProjectStart - expected.ProjectStart)?.TotalMinutes,
@@ -125,6 +130,8 @@ internal static class ScheduledMpp
     {
         foreach (var property in type.Properties)
         {
+            if (type.Type == typeof(ScheduledMppManifest) && property.Name == "dateOnly")
+                continue;
             if (type.Type == typeof(DesktopProgress) && property.Name == "actualDates")
             {
                 var set = property.Set!;
@@ -286,7 +293,7 @@ internal static class ScheduledMpp
     private static bool LocalMinute(DateTime? value) => value is null ||
         value.Value.Kind == DateTimeKind.Unspecified && value.Value.Ticks % TimeSpan.TicksPerMinute == 0;
 
-    private static MppSourceSnapshot NormalizeForComparison(MppSourceSnapshot snapshot, bool beforeCalculation)
+    private static MppSourceSnapshot NormalizeForComparison(MppSourceSnapshot snapshot, bool beforeCalculation, bool dateOnly)
     {
         var model = snapshot.Model;
         var positions = snapshot.Positions.OrderBy(position => position.RowId).ToArray();
@@ -303,6 +310,8 @@ internal static class ScheduledMpp
                 Tasks = model.Tasks.Select(task => task with
                 {
                     UniqueId = taskIds[task.UniqueId],
+                    // Desk stores the summary's dates. Project derives its duration from its calendar.
+                    Schedule = dateOnly && task.Summary ? task.Schedule with { DurationMinutes = null } : task.Schedule,
                     Progress = beforeCalculation && task.Summary
                         ? task.Progress with { ActualDates = null } : task.Progress,
                 }).OrderBy(task => task.UniqueId).ToArray(),

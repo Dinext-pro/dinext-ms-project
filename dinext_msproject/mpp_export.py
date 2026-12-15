@@ -171,9 +171,12 @@ def draft_manifest(revision_id: str, tasks: list[tuple[str, str]]) -> str:
     }, ensure_ascii=False, separators=(",", ":"))
 
 
-def schedule_manifest(revision_id: str, snapshot: dict, *, accept_manual_summary_projection: bool = False) -> str:
-    _check_export_schedule(snapshot, accept_manual_summary_projection=accept_manual_summary_projection)
-    return _schedule_manifest(revision_id, "schedule", snapshot)
+def schedule_manifest(revision_id: str, snapshot: dict, *, accept_manual_summary_projection: bool = False,
+                      date_only: bool = False) -> str:
+    _, tasks, _ = _check_export_schedule(snapshot, accept_manual_summary_projection=accept_manual_summary_projection)
+    if date_only and any(not task["manual"] for task in tasks.values()):
+        raise ExchangeError("unsupported_export_schedule", 422)
+    return _schedule_manifest(revision_id, "schedule", snapshot, date_only=date_only)
 
 
 def contractor_schedule_manifest(revision_id: str, snapshot: dict, *, accept_manual_summary_projection: bool = False) -> str:
@@ -340,13 +343,14 @@ def _whole_minute(value: str | None) -> bool:
     return value is None or (value[17:19] == "00" and not value[20:].strip("0"))
 
 
-def _schedule_manifest(revision_id: str, kind: str, snapshot: dict) -> str:
+def _schedule_manifest(revision_id: str, kind: str, snapshot: dict, *, date_only: bool = False) -> str:
     try:
         return json.dumps({
             "schemaVersion": 1,
             "kind": kind,
             "revisionId": _uuid(revision_id),
             "snapshot": snapshot,
+            **({"dateOnly": True} if date_only else {}),
         }, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     except ValueError as error:
         raise ExchangeError("invalid_mpp_extraction", 422) from error

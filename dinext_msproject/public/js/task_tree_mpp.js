@@ -13,12 +13,14 @@
       }
       return action(projectId);
     };
-    page.add_inner_button(__("Export MPP"), forProject(projectId => dinext_msproject.openExport(projectId, true)));
-    const actions = __("Actions");
-    page.add_inner_button(__("MPP export options"),
-      forProject(projectId => dinext_msproject.openExport(projectId, false)), actions);
+    const group = __("MS Project");
+    page.add_inner_button(__("Export to MPP"), forProject(projectId => dinext_msproject.downloadMpp(projectId)), group);
+    if (frappe.boot?.dinext_msproject_show_addin_download === true) {
+      page.add_inner_button(__("Download add-in"), () => dinext_msproject.downloadAddIn(), group);
+    }
+    page.get_inner_group_button(group).find("button").prepend(frappe.utils.icon("file", "sm", "mr-1"));
 
-    if (!frappe.model.can_create("Task")) return;
+    if (!frappe.model.can_create("Task") && !frappe.model.can_write("Task")) return;
     page.add_inner_button(__("Import from MPP"), forProject(async projectId => {
       let response;
       try {
@@ -37,14 +39,7 @@
       dinext_msproject.openImport(projectId, () => {
         if (selectedProject() === projectId) treeview.make_tree();
       });
-    }));
-
-    if (frappe.model.can_create("Project")) {
-      page.add_inner_button(__("New project from MPP"), async () => {
-        await frappe.model.with_doctype("Project");
-        dinext_msproject.openImport(null, projectId => page.fields_dict?.project?.set_value(projectId));
-      }, actions);
-    }
+    }), group);
   }
 
   // Task tree extensions are loaded in app order. Wrap the final onload handler.

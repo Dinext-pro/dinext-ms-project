@@ -153,6 +153,7 @@ public sealed class ManagedTitleDocumentSession
     private readonly Guid _sessionId = Guid.NewGuid();
     private ManagedTitleWorkflow _workflow;
     private readonly IManagedTitleDocument _document;
+    private ManagedTitleDocumentState _appliedState;
     private bool _requiresRecovery;
 
     public RecoveryResult Recovery { get; }
@@ -160,12 +161,14 @@ public sealed class ManagedTitleDocumentSession
 
     /// <summary>Open from the native document and its independently read persisted checkpoint.</summary>
     public ManagedTitleDocumentSession(ScopedJournal journal, ManagedTitleWorkflow workflow,
-        IManagedTitleDocument document, PlanCheckpoint persistedCheckpoint, bool promoteActivationAuthority = true)
+        IManagedTitleDocument document, PlanCheckpoint persistedCheckpoint, bool promoteActivationAuthority = true,
+        ManagedTitleDocumentState? verifiedSavedState = null)
     {
         _workflow = workflow ?? throw new ArgumentNullException(nameof(workflow));
         _document = document ?? throw new ArgumentNullException(nameof(document));
         Checkpoint = persistedCheckpoint ?? throw new ArgumentNullException(nameof(persistedCheckpoint));
-        if (_document.Capture().Fingerprint != persistedCheckpoint.Fingerprint)
+        _appliedState = verifiedSavedState ?? _document.Capture();
+        if (_appliedState.Fingerprint != persistedCheckpoint.Fingerprint)
             throw new JournalException("checkpoint_mismatch");
 
         Recovery = _workflow.OpenDocument(journal, persistedCheckpoint, promoteActivationAuthority);
@@ -247,6 +250,53 @@ public sealed class ManagedTitleDocumentSession
         return proposals.Count == 0 ? 0 : ApplyProposals(proposals);
     }
 
+    /// <summary>Records the permitted title and type changes already applied in the native document.</summary>
+    public bool TryRecordNativeTaskEdits()
+    {
+        EnsureActive();
+        var observed = _document.Capture();
+        var state = _appliedState;
+        if (state.Fingerprint == observed.Fingerprint)
+            return true;
+        if (!state.Titles.Keys.SequenceEqual(observed.Titles.Keys, StringComparer.Ordinal) ||
+            (state.TaskTypes is null) != (observed.TaskTypes is null) ||
+            (state.TaskTypes is not null && !state.TaskTypes.Keys.SequenceEqual(observed.TaskTypes!.Keys, StringComparer.Ordinal)))
+            return false;
+
+        var proposals = new List<ManagedTaskProposal>();
+        foreach (var entry in observed.Titles)
+        {
+            var id = entry.Key;
+            var title = entry.Value;
+            var originalTitle = state.TitleOf(id);
+            var hasType = observed.TaskTypes?.ContainsKey(id) == true;
+            var originalType = hasType ? state.TaskTypeOf(id) : null;
+            var type = hasType ? observed.TaskTypeOf(id) : null;
+            var changesType = originalType != type;
+            if (originalTitle == title && !changesType)
+                continue;
+            var expected = state.WithTitle(id, title);
+            if (changesType)
+                expected = expected.WithTaskType(id, type);
+            proposals.Add(new ManagedTaskProposal(id, originalTitle, title, state.Fingerprint, expected.Fingerprint,
+                nativeTaskTypes: state.TaskTypes, includesType: changesType, originalType: originalType, proposedType: type));
+            state = expected;
+        }
+        if (state.Fingerprint != observed.Fingerprint)
+            return false;
+        if (proposals.Count > ManagedTitleWorkflow.MaximumBatchSize)
+            throw new JournalException("batch_too_large");
+
+        var operationIds = _workflow.PrepareTaskEdits(_sessionId, proposals);
+        _requiresRecovery = true;
+        _workflow.VerifyApplyAuthority();
+        for (var index = 0; index < operationIds.Length; index++)
+            _workflow.MarkApplied(_sessionId, operationIds[index], proposals[index].AfterFingerprint);
+        _appliedState = observed;
+        _requiresRecovery = false;
+        return true;
+    }
+
     private int ApplyProposals(IReadOnlyList<ManagedTaskProposal> proposals)
     {
         var typedDocument = _document as IManagedTaskTypeDocument;
@@ -268,7 +318,9 @@ public sealed class ManagedTitleDocumentSession
                 _workflow.VerifyApplyAuthority();
                 _document.Rename(proposal.TaskId, proposal.ProposedTitle);
             }
-            _workflow.MarkApplied(_sessionId, operationIds[index], _document.Capture().Fingerprint);
+            var observed = _document.Capture();
+            _workflow.MarkApplied(_sessionId, operationIds[index], observed.Fingerprint);
+            _appliedState = observed;
         }
         _requiresRecovery = false;
         return writes.Length;
@@ -285,10 +337,12 @@ public sealed class ManagedTitleDocumentSession
     {
         _requiresRecovery = true;
         var persisted = _document.SaveCheckpoint(expected);
-        if (persisted is null || !expected.Matches(persisted) || _document.Capture().Fingerprint != expected.Fingerprint)
+        var observed = _document.Capture();
+        if (persisted is null || !expected.Matches(persisted) || observed.Fingerprint != expected.Fingerprint)
             throw new JournalException("checkpoint_mismatch");
         workflow.CompleteSave(_sessionId, persisted);
         Checkpoint = persisted;
+        _appliedState = observed;
         _requiresRecovery = false;
         return persisted;
     }

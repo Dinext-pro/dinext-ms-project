@@ -5,7 +5,7 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed partial class ProjectDesktop
 {
-    private static void VerifyContractorFields(object project)
+    private static void VerifyApprovedExportFields(object project, string? returnReference)
     {
         if (Number(Get(project, "CustomDocumentProperties"), "Count") != 0)
             throw new InvalidDataException("The contractor file contains custom document properties.");
@@ -20,14 +20,12 @@ internal sealed partial class ProjectDesktop
         }
 
         var currency = (string)Get(project, "CurrencySymbol");
-        foreach (var task in CollectionItems(Get(project, "Tasks")).Prepend(Get(project, "ProjectSummaryTask")))
-        {
-            RequireBlank(task, "Contact");
-            VerifyContractorRow(task, currency);
-            RequireZero(task, currency, "FixedCost");
-            foreach (var assignment in CollectionItems(Get(task, "Assignments")))
-                VerifyContractorRow(assignment, currency);
-        }
+        var summary = Get(project, "ProjectSummaryTask");
+        if (returnReference is not null && !Equals(ReturnValue(project), ReturnPrefix + returnReference))
+            throw new InvalidDataException("Project did not retain the return reference.");
+        VerifyTask(summary, currency, returnReference is not null);
+        foreach (var task in CollectionItems(Get(project, "Tasks")))
+            VerifyTask(task, currency, false);
 
         var resources = Get(project, "Resources");
         foreach (var resource in CollectionItems(resources))
@@ -47,7 +45,16 @@ internal sealed partial class ProjectDesktop
         RequireZero(sample, currency, "StandardRate", "OvertimeRate", "CostPerUse");
     }
 
-    private static void VerifyContractorRow(object item, string currency)
+    private static void VerifyTask(object task, string currency, bool hasReturnReference)
+    {
+        RequireBlank(task, "Contact");
+        VerifyContractorRow(task, currency, hasReturnReference);
+        RequireZero(task, currency, "FixedCost");
+        foreach (var assignment in CollectionItems(Get(task, "Assignments")))
+            VerifyContractorRow(assignment, currency);
+    }
+
+    private static void VerifyContractorRow(object item, string currency, bool hasReturnReference = false)
     {
         RequireBlank(item, "Notes", "Hyperlink", "HyperlinkAddress", "HyperlinkSubAddress");
         if (Get(item, "LinkedFields") is not false)
@@ -55,7 +62,7 @@ internal sealed partial class ProjectDesktop
         RequireZero(item, currency, "Cost", "ActualCost", "BaselineCost");
 
         // Text fields are present even when every view hides them.
-        for (var index = 1; index <= 30; index++)
+        for (var index = 1; index <= (hasReturnReference ? 29 : 30); index++)
             RequireBlank(item, "Text" + index.ToString(CultureInfo.InvariantCulture));
     }
 

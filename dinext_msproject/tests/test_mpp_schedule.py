@@ -1,7 +1,7 @@
 from copy import deepcopy
 from unittest import TestCase
 
-from dinext_msproject import mpp_import
+from dinext_msproject import mpp_import, mpp_move
 from dinext_msproject.exchange import ExchangeError
 from dinext_msproject.tests.test_mpp_import import effective_profile, extraction
 
@@ -48,6 +48,19 @@ def plan_with_additional_baseline():
     return plan
 
 
+def plan_with_zero_duration_summary():
+    plan = scheduled_plan()
+    instant = plan["onOpen"]["projectStart"]
+    for phase in ("onOpen", "recalculated"):
+        snapshot = plan[phase]
+        snapshot["projectFinish"] = instant
+        snapshot["model"]["dependencies"] = []
+        for task in snapshot["model"]["tasks"]:
+            task["milestone"] = True
+            task["schedule"].update(start=instant, finish=instant, durationMinutes=0)
+    return plan
+
+
 class TestMppSchedule(TestCase):
     def review(self, plan, **options):
         return mpp_import.review(plan, effective_profile(), {}, compatibility_confirmed=True,
@@ -70,6 +83,30 @@ class TestMppSchedule(TestCase):
         self.assertEqual(snapshot["recalculated"]["model"]["tasks"][2]["schedule"]["start"], "2027-03-10T14:00:00")
         self.assertEqual(snapshot["taskIds"], {"9": "Group", "10": "A", "11": "B"})
         self.assertIn("native_minute_recalculation_unverified", {issue["code"] for issue in report["issues"]})
+
+    def test_projects_zero_duration_automatic_summary_as_group(self):
+        plan = plan_with_zero_duration_summary()
+        report, tasks = self.review(plan)
+        self.assertFalse(any(issue["severity"] == "block" for issue in report["issues"]), report["issues"])
+        self.assertTrue(tasks[9]["isGroup"])
+        self.assertFalse(tasks[9]["isMilestone"])
+        self.assertTrue(tasks[10]["isMilestone"])
+        snapshot = mpp_import.revision_snapshot(plan, effective_profile(), {}, {"9": "Group", "10": "A", "11": "B"})
+        self.assertTrue(snapshot["recalculated"]["model"]["tasks"][0]["milestone"])
+
+    def test_moves_a_task_into_a_zero_duration_automatic_summary(self):
+        plan = plan_with_zero_duration_summary()
+        for phase in ("onOpen", "recalculated"):
+            snapshot = plan[phase]
+            snapshot["model"]["tasks"][2].update(outlineLevel=1, wbs="2")
+            snapshot["positions"][2]["parentUniqueId"] = None
+        ids = {"9": "Group", "10": "Milestone", "11": "Other"}
+        _, projected = self.review(plan)
+        schedule = mpp_import.revision_snapshot(plan, effective_profile(), {}, ids)
+        schedule["nativeProjection"] = {"tasks": {str(uid): row for uid, row in projected.items()}}
+        move = mpp_move.prepare(schedule, "Other", "Group", "Milestone")
+        self.assertEqual(move.after[11].parent, 9)
+        self.assertEqual(list(move.after), [9, 11, 10])
 
     def test_zero_day_edges_can_be_projected_without_changing_source_unit(self):
         plan = scheduled_plan()

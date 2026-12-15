@@ -65,6 +65,9 @@ Ready,Готово
 Unavailable,Недоступно
 Loading…,Загрузка…
 Download MPP,Скачать MPP
+Export to MPP,Экспорт в MPP
+Select a project,Выберите проект
+MS Project,MS Project
 Copy export request ID,Скопировать идентификатор запроса
 Leave blank to use the default export profile.,Пустое поле использует профиль выдачи по умолчанию.
 Saved schedule from {0},График сохранён {0}
@@ -164,6 +167,7 @@ Finish,Окончание
 I checked compatibility in Microsoft Project,Я проверил совместимость в Microsoft Project
 Import failed ({0}).,Импорт завершился ошибкой ({0}).
 Import from MPP,Импорт из MPP
+Import profile,Профиль импорта
 New project from MPP,Новый проект из MPP
 Import preview,Предпросмотр импорта
 Import profile ID,ID профиля импорта
@@ -208,6 +212,11 @@ The project already has an initial MPP import.,Первичный импорт M
 The project or import profile changed. Preview the import again.,Проект или профиль импорта изменился. Повторите предпросмотр.
 The selected worker is unavailable.,Выбранный работник недоступен.
 The server response was lost. Try again.,Ответ сервера не получен. Повторите действие.
+Microsoft Project took too long to check the MPP. Try again.,Microsoft Project не успел проверить MPP. Повторите действие.
+The connection to Microsoft Project was interrupted. Try again.,Соединение с Microsoft Project прервалось. Повторите действие.
+Checking whether the draft was created…,Проверяем сохранение черновика…
+You do not have access to the project calendar.,У вас нет доступа к календарю проекта.
+The selected MPP changed during verification. Select it again.,Файл MPP изменился во время проверки. Выберите его снова.
 The source MPP is password protected.,Исходный MPP защищён паролем.
 The source file is outside the supported MPP format.,Формат исходного файла MPP не поддерживается.
 The target project already has tasks.,В выбранном проекте уже есть задачи.
@@ -273,6 +282,61 @@ Duration changes allowed,Изменение длительности разре�
 Duration changes blocked,Изменение длительности запрещено
 Assignments allowed,Назначения разрешены
 Assignments blocked,Назначения запрещены
-Download add-in for Project 2019,Скачать надстройку для Project 2019
-The Project 2019 add-in is not available for download yet.,Надстройка для Project 2019 пока недоступна для скачивания.
-Could not download the Project 2019 add-in.,Не удалось скачать надстройку для Project 2019.
+Download add-in,Скачать надстройку
+The Microsoft Project add-in is not available for download yet.,Надстройка для Microsoft Project пока недоступна для скачивания.
+Could not download the Microsoft Project add-in.,Не удалось скачать надстройку для Microsoft Project.
+The MPP exceeds the site's upload limit.,Размер MPP превышает лимит загрузки сайта.
+Microsoft Project could not verify the selected MPP.,Microsoft Project не смог проверить выбранный MPP.
+Project verification is unavailable for this import.,Проверка файла в Microsoft Project недоступна.
+Finish the current action in Microsoft Project and try again.,Завершите текущее действие в Microsoft Project и повторите попытку.
+Sign in to Dinext to import MPP.,Войдите в Dinext для импорта MPP.
+A default import profile is unavailable for this project.,Для проекта недоступен профиль импорта по умолчанию.
+The selected project has no current schedule available for MPP export.,Для проекта недоступен текущий график для скачивания в MPP.
+The project changed. Download the current MPP again.,График изменился. Скачайте текущий MPP ещё раз.
+A default export profile is unavailable for this project.,Для проекта недоступен профиль экспорта по умолчанию.
+A task outside your access scope affects this schedule.,На расчёт графика влияет задача вне вашего доступа.
+Project recalculation changed the project schedule.,При пересчёте в Project график проекта изменился.
+The MPP contains no tasks to import.,В MPP нет задач для импорта.
+This import cannot read the custom fields required by the selected profile.,Выбранный профиль требует пользовательские поля вне возможностей файлового импорта.
+Task dates fall outside the target project dates.,Даты задач выходят за границы проекта.
+Dinext would change the planned dates of this child task.,При импорте Dinext изменит плановые даты этой дочерней задачи.
+This dependency lag cannot be preserved.,Сохранить лаг этой связи невозможно.
+A dependency references a missing task.,Связь указывает на отсутствующую задачу.
+The schedule contains circular dependencies.,В графике есть циклические связи.
+The MPP has incomplete calendar data.,В MPP неполные данные календаря.
+Microsoft Project could not verify the working hours in this calendar exception.,Microsoft Project не смог проверить рабочие часы исключения календаря.
+An assignment references a missing task or resource.,Назначение ссылается на отсутствующую задачу или ресурс.
+Actual progress,Фактический ход работ
+An existing task is missing from the MPP.,В MPP отсутствует задача из исходной выгрузки.
+Apply MPP changes,Применить изменения из MPP
+Applying MPP changes…,Применение изменений из MPP…
+At export,При выгрузке
+Calendar exceptions,Исключения календаря
+Checking whether the changes were applied…,Проверяем запись изменений…
+Constraint,Ограничение
+Current value in Dinext,Сейчас в Dinext
+Free slack (minutes),Свободный резерв (минуты)
+Total slack (minutes),Общий резерв (минуты)
+An original Project attachment must retain its private file URL.,Исходное вложение Project должно сохранить закрытый адрес файла.
+The original Project attachment no longer exists.,Исходное вложение Project больше не существует.
+Dinext could not apply the changes with the current task rules.,Dinext не смог применить изменения по действующим правилам задач.
+Effort driven,Фиксированный объём работ
+Export the current MPP from this project before uploading changes.,Сначала выгрузите текущий MPP из этого проекта.
+MPP changes applied.,Изменения из MPP применены.
+New task,Новая задача
+Parent task,Родительская задача
+Resolve the conflicts before applying the MPP changes.,Устраните конфликты перед применением изменений из MPP.
+Review the changes and confirm to update the project.,Проверьте изменения и подтвердите обновление проекта.
+Status date,Дата отчёта
+Task mode,Режим планирования
+Task order,Порядок задач
+Task scheduling type,Тип расчёта задачи
+"The MPP changes protected baseline, actual, or workload data.","В MPP изменены защищённые данные базового плана, факта или загрузки."
+The MPP has no changes to apply.,В MPP нет изменений для применения.
+The list of tasks has changed. Export a new MPP before applying changes.,Состав задач изменился. Скачайте текущий MPP перед применением изменений.
+The project settings changed in Dinext after export. Export the current MPP again.,Настройки проекта в Dinext изменились после выгрузки. Скачайте текущий MPP ещё раз.
+The schedule changed in Dinext after export. Export the current MPP again.,График в Dinext изменился после выгрузки. Скачайте текущий MPP ещё раз.
+The task name changed in both Dinext and the MPP.,"Название задачи изменилось и в Dinext, и в MPP."
+This MPP was not issued for the selected project.,Этот MPP выдан для другого проекта или на другом сайте.
+Value in MPP,В MPP
+Working week,Рабочая неделя

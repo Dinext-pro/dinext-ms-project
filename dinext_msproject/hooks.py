@@ -10,6 +10,7 @@ required_apps = ["erpnext"]
 after_install = "dinext_msproject.api.journal_oauth.ensure_client"
 after_migrate = "dinext_msproject.api.journal_oauth.ensure_client"
 auth_hooks = ["dinext_msproject.api.journal_oauth.limit_journal_bearer"]
+extend_bootinfo = "dinext_msproject.boot.extend_bootinfo"
 
 doctype_js = {
     "Project Workload Assignment": "public/js/assignment_capacity.js",
@@ -23,6 +24,9 @@ doctype_tree_js = {
 }
 
 doc_events = {
+    "Task": {
+        "before_save": "dinext_msproject.frappe_schedule.defer_import_task_project_update",
+    },
     "OAuth Authorization Code": {
         "before_insert": "dinext_msproject.api.journal_oauth.require_pkce_on_code",
     },

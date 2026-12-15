@@ -66,7 +66,7 @@ def prepare(schedule: dict, task_id: str, parent_id: str | None, before_id: str 
         ancestors.add(node)
         node = original[node].parent
     if parent is not None and (
-        tasks[parent]["milestone"] or not schedule["nativeProjection"]["tasks"][str(parent)]["isGroup"]
+        not tasks[parent]["summary"] or not schedule["nativeProjection"]["tasks"][str(parent)]["isGroup"]
     ):
         raise ExchangeError("task_move_invalid_parent", 422)
     if before == task or (before is not None and original[before].parent != parent):
@@ -90,9 +90,11 @@ def prepare(schedule: dict, task_id: str, parent_id: str | None, before_id: str 
     return Move(task, previous_parent, parent, original, final, siblings, ancestors)
 
 
-def apply(schedule: dict, move: Move, summary_changes: dict[str, dict]) -> dict[int, dict]:
+def apply(schedule: dict, move: Move, summary_changes: dict[str, dict],
+          summary_progress: dict[str, dict]) -> dict[int, dict]:
     task_ids = schedule["taskIds"]
-    if not summary_changes.keys() <= {task_ids[str(uid)] for uid in move.summaries}:
+    allowed_summaries = {task_ids[str(uid)] for uid in move.summaries}
+    if not (summary_changes.keys() | summary_progress.keys()) <= allowed_summaries:
         raise ExchangeError("move_schedule_unverified", 422)
     final_children = defaultdict(list)
     for uid, position in move.after.items():
@@ -125,6 +127,9 @@ def apply(schedule: dict, move: Move, summary_changes: dict[str, dict]) -> dict[
                     raise ExchangeError("move_schedule_unverified", 422)
                 task["schedule"].update({key: change[key] for key in mpp_import._SCHEDULE})
                 task["progress"]["percentComplete"] = change["percentComplete"]
+        if summary_progress:
+            _apply_summary_progress(tasks, model["assignments"], final_children, task_ids,
+                                    move.after, summary_progress, verify=phase == "recalculated")
         _check_summary_bounds(tasks, final_children, move.summaries)
         _, rows, positions = mpp_import._model(snapshot)
         projected, _, issues = mpp_schedule.projection(
@@ -136,6 +141,48 @@ def apply(schedule: dict, move: Move, summary_changes: dict[str, dict]) -> dict[
             raise ExchangeError("move_schedule_unverified", 422)
     # The native day projection always follows the recalculated phase.
     return projected
+
+
+def _apply_summary_progress(tasks: dict[int, dict], assignments: list[dict], children: dict,
+                            task_ids: dict[str, str], positions: dict[int, Position],
+                            updates: dict[str, dict], *, verify: bool) -> None:
+    own_assignments = defaultdict(list)
+    for row in assignments:
+        own_assignments[row["taskUniqueId"]].append(row)
+    for uid in reversed(positions):
+        change = updates.get(task_ids[str(uid)])
+        if change is None:
+            continue
+        task = tasks[uid]
+        if not task["summary"] or task["manual"]:
+            raise ExchangeError("move_schedule_unverified", 422)
+        actual_dates = {"start": change["actualStart"], "finish": change["actualFinish"]}
+        if verify:
+            _verify_summary_progress(task, change, [tasks[child]["progress"] for child in children[uid]],
+                                     own_assignments[uid])
+        task["milestone"] = change["milestone"]
+        task["progress"].update({field: change[field] for field in ("workMinutes", "actualWorkMinutes", "percentWorkComplete")})
+        task["progress"]["actualDates"] = actual_dates
+
+
+def _verify_summary_progress(task: dict, change: dict, child_progress: list[dict], own_assignments: list[dict]) -> None:
+    work, actual = (
+        sum(row[field] or 0 for row in child_progress + own_assignments)
+        for field in ("workMinutes", "actualWorkMinutes")
+    )
+    percent = change["percentWorkComplete"]
+    percent_matches = abs(percent * work - actual * 100) < work if work else percent in (0, task["progress"]["percentComplete"])
+    if work != change["workMinutes"] or actual != change["actualWorkMinutes"] or not percent_matches:
+        raise ExchangeError("move_schedule_unverified", 422)
+    if own_assignments or any("actualDates" not in row for row in child_progress):
+        return
+    starts = [row["actualDates"]["start"] for row in child_progress if row["actualDates"]["start"] is not None]
+    finishes = [row["actualDates"]["finish"] for row in child_progress if row["actualDates"]["finish"] is not None]
+    expected_start = min(map(mpp_import._date, starts), default=None)
+    expected_finish = max(map(mpp_import._date, finishes), default=None) if task["progress"]["percentComplete"] == 100 else None
+    if (mpp_import._date(change["actualStart"]) != expected_start
+            or mpp_import._date(change["actualFinish"]) != expected_finish):
+        raise ExchangeError("move_schedule_unverified", 422)
 
 
 def _check_summary_bounds(tasks: dict[int, dict], children: dict, summaries: set[int]) -> None:

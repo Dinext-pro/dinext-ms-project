@@ -29,6 +29,24 @@ public sealed class TaskMovePosition
     public string Wbs { get; }
 }
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed class TaskMoveSummaryProgress
+{
+    public string TaskId { get; set; } = "";
+    [JsonRequired]
+    public int WorkMinutes { get; set; }
+    [JsonRequired]
+    public int ActualWorkMinutes { get; set; }
+    [JsonRequired]
+    public int PercentWorkComplete { get; set; }
+    [JsonRequired]
+    public string? ActualStart { get; set; }
+    [JsonRequired]
+    public string? ActualFinish { get; set; }
+    [JsonRequired]
+    public bool Milestone { get; set; }
+}
+
 public sealed class TaskMovePreview
 {
     internal TaskMovePreview(ExchangeClient.TaskMoveIntent intent, long validUntil, string previewToken,
@@ -85,16 +103,24 @@ public sealed partial class ExchangeClient
         return new TaskMovePreview(intent, result.ValidUntil, result.PreviewToken!, result.Positions!, result.SummaryTaskIds);
     }
 
-    public static string PrepareManagedTaskMove(TaskMovePreview preview, IReadOnlyList<DurationScheduleChange> summaryChanges)
+    public static string PrepareManagedTaskMove(TaskMovePreview preview, IReadOnlyList<DurationScheduleChange> summaryChanges) =>
+        PrepareManagedTaskMove(preview, summaryChanges, null);
+
+    public static string PrepareManagedTaskMove(TaskMovePreview preview, IReadOnlyList<DurationScheduleChange> summaryChanges,
+        IReadOnlyList<TaskMoveSummaryProgress>? summaryProgress)
     {
         if (preview is null)
             throw new ArgumentNullException(nameof(preview));
         if (!ValidSummaryChanges(summaryChanges) || summaryChanges.Any(row => !preview.SummaryTaskIds.Contains(row.TaskId)))
             throw new ArgumentException("The candidate has an invalid summary change outside the preview.", nameof(summaryChanges));
+        if (!ValidSummaryProgress(summaryProgress) ||
+            summaryProgress?.Any(row => !preview.SummaryTaskIds.Contains(row.TaskId)) == true)
+            throw new ArgumentException("The candidate has invalid summary progress outside the preview.", nameof(summaryProgress));
         return JsonSerializer.Serialize(new TaskMoveCommand
         {
             Intent = preview.Intent, PreviewToken = preview.PreviewToken, ValidUntil = preview.ValidUntil,
             SummaryChanges = summaryChanges,
+            SummaryProgress = summaryProgress is { Count: > 0 } ? summaryProgress : null,
         }, Json);
     }
 
@@ -147,13 +173,20 @@ public sealed partial class ExchangeClient
             row.PercentComplete is not (< 0 or > 100)) &&
         changes.Select(row => row.TaskId).Distinct(StringComparer.Ordinal).Count() == changes.Count;
 
+    private static bool ValidSummaryProgress(IReadOnlyList<TaskMoveSummaryProgress>? progress) => progress is null ||
+        progress.Count <= 5000 && progress.All(row => row is not null && CatalogSnapshot.ValidValue(row.TaskId) &&
+            row.ActualWorkMinutes >= 0 && row.ActualWorkMinutes <= row.WorkMinutes &&
+            row.PercentWorkComplete is >= 0 and <= 100 &&
+            ValidPeriod(row.ActualStart, row.ActualFinish ?? row.ActualStart, allowBlank: true)) &&
+        progress.Select(row => row.TaskId).Distinct(StringComparer.Ordinal).Count() == progress.Count;
+
     internal static TaskMoveCommand ReadMoveCommand(string projectId, Guid planId, Guid batchId, string frozenCommand)
     {
         if (!CatalogSnapshot.ValidValue(projectId))
             throw new ArgumentException("A project ID is required.", nameof(projectId));
         var command = JsonSerializer.Deserialize<TaskMoveCommand>(frozenCommand, Json);
         if (command?.Intent is not { } intent || command.ValidUntil <= 0 || !ProfileDigest.IsMatch(command.PreviewToken ?? "") ||
-            !ValidSummaryChanges(command.SummaryChanges))
+            !ValidSummaryChanges(command.SummaryChanges) || !ValidSummaryProgress(command.SummaryProgress))
             throw new ArgumentException("A complete frozen task move is required.", nameof(frozenCommand));
         ValidateMoveIntent(intent, planId, batchId);
         return command;
@@ -220,5 +253,7 @@ public sealed partial class ExchangeClient
         public long ValidUntil { get; set; }
         public string PreviewToken { get; set; } = "";
         public IReadOnlyList<DurationScheduleChange> SummaryChanges { get; set; } = null!;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<TaskMoveSummaryProgress>? SummaryProgress { get; set; }
     }
 }

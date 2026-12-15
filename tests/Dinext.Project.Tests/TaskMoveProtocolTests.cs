@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dinext.Project.Protocol;
 using Xunit;
 
@@ -77,6 +78,37 @@ public sealed class TaskMoveProtocolTests
             client.PreviewManagedTaskMoveAsync(Plan(), BatchId, "MOVE", "DST", "NEXT"));
 
         Assert.Equal("invalid_task_move_preview", error.Code);
+    }
+
+    [Fact]
+    public async Task RecoversAnExactMoveCommandWithSummaryProgress()
+    {
+        var nextSchedule = Guid.NewGuid();
+        var frozen = "";
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+                return Task.FromResult(Preview());
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(frozen))).ToLowerInvariant();
+            return Task.FromResult(Message(new { batchId = BatchId, applied = 1, revision = NewRevision,
+                scheduleRevisionId = nextSchedule, requestSha256 = digest }));
+        }));
+        var client = new ExchangeClient(http, new Uri("https://dinext.example/"));
+        var preview = await client.PreviewManagedTaskMoveAsync(Plan(), BatchId, "MOVE", "DST", "NEXT");
+        var command = JsonNode.Parse(ExchangeClient.PrepareManagedTaskMove(preview, [Summary("DST")]))!.AsObject();
+        command["summaryProgress"] = JsonSerializer.SerializeToNode(new[]
+        {
+            new { taskId = "DST", workMinutes = 480, actualWorkMinutes = 120, percentWorkComplete = 25,
+                actualStart = "2027-03-05T09:00:00", actualFinish = (string?)null, milestone = false },
+        });
+        frozen = command.ToJsonString();
+
+        var receipt = await client.GetManagedTaskMoveReceiptAsync(Project, PlanId, BatchId, frozen);
+        Assert.Equal(nextSchedule, receipt!.ScheduleRevisionId);
+
+        command["summaryProgress"]![0]!["actualWorkMinutes"] = 481;
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetManagedTaskMoveReceiptAsync(
+            Project, PlanId, BatchId, command.ToJsonString()));
     }
 
     [Fact]

@@ -41,6 +41,10 @@ namespace Dinext.Project.AddIn
         public AssignmentEntry PendingAssignment => journal?.ReadPendingAssignment();
         public DurationChange PendingDuration => journal?.ReadPendingDurationChange();
         public TaskMoveEntry PendingTaskMove => journal?.ReadPendingTaskMove();
+        public TaskCreationEntry PendingTaskCreation => journal?.ReadPendingTaskCreation();
+        public TaskDeletionEntry PendingTaskDeletion => journal?.ReadPendingTaskDeletion();
+        public bool HasPendingNativeChange => PendingAssignment != null || PendingDuration != null || PendingTaskMove != null ||
+            PendingTaskCreation != null || PendingTaskDeletion != null;
         public IReadOnlyList<JournalEdit> Edits => journal?.ReadEdits() ?? Array.Empty<JournalEdit>();
         public SavedTitleHistoryAction SavedHistory =>
             session?.AvailableSavedTitleHistoryAction() ?? SavedTitleHistoryAction.None;
@@ -93,15 +97,18 @@ namespace Dinext.Project.AddIn
                     RecoverDuration(offline, confirmDirtySource);
                     RecoverTaskMove(offline, confirmDirtySource);
                 }
-                AttachDocument();
+                var nativeDraft = trace == null && session == null && !application.ActiveProject.Saved &&
+                    ManagedMppDocument.HasManagedProperties(planPath);
+                AttachDocument(nativeDraft);
                 if (session != null)
                     VerifySavedDocument();
                 Offline = offline;
                 if (offline)
-                    return RestoreOffline();
+                    return RestoreOffline(nativeDraft);
 
-                var (snapshot, clock, onlineWorkflow) = ReadOnlineWorkflow();
-                var persisted = document.ReadCheckpoint();
+                var (snapshot, clock, onlineWorkflow) = ReadOnlineWorkflow(nativeDraft);
+                var persisted = document.ReadCheckpoint(requireCalendar: false, verifyProtectedFields: !nativeDraft);
+                var saved = nativeDraft ? document.ReadVerifiedSavedState(persisted) : null;
                 if (persisted == null)
                 {
                     if (journal.IsInitialized)
@@ -137,17 +144,18 @@ namespace Dinext.Project.AddIn
                 }
                 else if (!journal.IsInitialized)
                 {
-                    var initial = document.Capture();
+                    var initial = saved ?? document.Capture();
                     VerifyTitles(initial, snapshot.Snapshot);
                     if (initial.Fingerprint != persisted.Fingerprint)
                         throw new InvalidDataException("Контрольная точка MPP не соответствует его содержимому.");
                 }
 
                 var opened = new ManagedTitleDocumentSession(journal, onlineWorkflow, document, persisted,
-                    promoteActivationAuthority: false);
+                    promoteActivationAuthority: false, verifiedSavedState: saved);
                 AcceptOnlineWorkflow(snapshot, clock, onlineWorkflow);
-                PinDocumentBindings();
-                if (PendingAssignment == null && PendingDuration == null && PendingTaskMove == null &&
+                if (!nativeDraft)
+                    PinDocumentBindings();
+                if (!nativeDraft && PendingAssignment == null && PendingDuration == null && PendingTaskMove == null &&
                     TryEnableTaskTypes(snapshot, onlineWorkflow, persisted) is { } typedCheckpoint)
                 {
                     onlineWorkflow = new ManagedTitleWorkflow(journal, snapshot, clock, enableTaskType: true);
@@ -266,7 +274,7 @@ namespace Dinext.Project.AddIn
         public bool CancelCommand(string action, int? uid, object value) =>
             document?.CancelCommand(action, uid, value) ?? action != "Project.Close";
 
-        public PlanCheckpoint Save() => RequireSession().Save();
+        public PlanCheckpoint Save() => trace == null ? SaveNativeDraft() : RequireSession().Save();
 
         public int UndoSavedTitles() => RequireSession().UndoSavedTitles();
 
@@ -345,7 +353,7 @@ namespace Dinext.Project.AddIn
             return batch;
         }
 
-        private bool RestoreOffline()
+        private bool RestoreOffline(bool nativeDraft)
         {
             DisableEditing();
             OfflineFailure = "offline_cache_missing";
@@ -357,9 +365,10 @@ namespace Dinext.Project.AddIn
             if (!available && enableTaskType && reason == "snapshot_changed" &&
                 authority.TryRestore(journal, connection.Scope(), out var legacySnapshot, out _, connection.ProfileId))
             {
-                document.VerifyTaskTypeContext(legacySnapshot);
-                var checkpoint = document.ReadCheckpoint();
-                if (checkpoint != null && document.Capture().Fingerprint == checkpoint.Fingerprint &&
+                document.VerifyTaskTypeContext(legacySnapshot, nativeDraft);
+                var checkpoint = document.ReadCheckpoint(requireCalendar: false, verifyProtectedFields: !nativeDraft);
+                if (checkpoint != null && (nativeDraft ? document.ReadVerifiedSavedState(checkpoint) : document.Capture())
+                    .Fingerprint == checkpoint.Fingerprint &&
                     journal.RecoverTaskTypeActivation(checkpoint))
                     available = authority.TryRestore(journal, connection.Scope(), out snapshot, out restored,
                         out reason, connection.ProfileId, enableTaskType);
@@ -368,12 +377,14 @@ namespace Dinext.Project.AddIn
             if (!available)
                 return false;
             VerifyCreatedTaskGenerations(snapshot.Snapshot);
-            document.VerifyTaskTypeContext(snapshot);
-            var persisted = document.ReadCheckpoint();
+            document.VerifyTaskTypeContext(snapshot, nativeDraft);
+            var persisted = document.ReadCheckpoint(requireCalendar: false, verifyProtectedFields: !nativeDraft);
             if (persisted == null)
                 throw new InvalidDataException("В сохранённом MPP отсутствует контрольная точка журнала.");
-            var opened = new ManagedTitleDocumentSession(journal, restored, document, persisted);
-            PinDocumentBindings();
+            var saved = nativeDraft ? document.ReadVerifiedSavedState(persisted) : null;
+            var opened = new ManagedTitleDocumentSession(journal, restored, document, persisted, verifiedSavedState: saved);
+            if (!nativeDraft)
+                PinDocumentBindings();
             session = opened;
             workflow = restored;
             return true;
@@ -408,8 +419,6 @@ namespace Dinext.Project.AddIn
         private void OpenLocal()
         {
             var project = application.ActiveProject;
-            if (trace == null)
-                ProjectJournalView.RequireSupportedLayout(project);
             if (files != null && HasPath(project, planPath))
                 ManagedMppDocument.RequireOwnResourcePool(project);
             if (ownership != null)
@@ -429,28 +438,28 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        private void AttachDocument()
+        private void AttachDocument(bool nativeDraft = false)
         {
             if (document != null)
                 return;
             document = trace == null
-                ? OpenBoundDocument(planPath, connection)
+                ? OpenBoundDocument(planPath, connection, nativeDraft)
                 : new ManagedMppDocument(application, trace, connection.Scope(), connection.TaskIds);
             if (files != null && document.TaskLookupFingerprint == null)
                 document.TaskLookupFingerprint = document.CaptureSavedTaskLookup();
         }
 
-        private ManagedMppDocument OpenBoundDocument(string path, ProjectJournalConnection binding) =>
+        private ManagedMppDocument OpenBoundDocument(string path, ProjectJournalConnection binding, bool nativeDraft = false) =>
             new ManagedMppDocument(application, path, binding.Scope(), binding.TaskIds, binding.CalendarFingerprint,
                 binding.ProtectedTaskText, binding.TaskLookupFingerprint, binding.TaskTypes, binding.TypedProtectedTaskText,
-                binding.InitialScheduleFingerprint != null);
+                binding.InitialScheduleFingerprint != null, attachNativeDraft: nativeDraft);
 
-        private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow()
+        private (ManagedPlanSnapshot snapshot, VerifiedServerClock clock, ManagedTitleWorkflow workflow) ReadOnlineWorkflow(bool nativeDraft = false)
         {
             var snapshot = ReadWorkflowSnapshot();
             try
             {
-                var compatible = document.VerifyTaskTypeContext(snapshot);
+                var compatible = document.VerifyTaskTypeContext(snapshot, nativeDraft);
                 if (compatible != null && !ReferenceEquals(compatible, document.TaskTypes.Entries))
                 {
                     var previous = document.TaskTypes.Entries;
@@ -536,8 +545,6 @@ namespace Dinext.Project.AddIn
         {
             if (session == null)
                 throw new InvalidOperationException("Откройте журнал с действующим снимком.");
-            if (trace == null)
-                ProjectJournalView.RequireSupportedLayout(application.ActiveProject);
             if (verifyProtectedFields)
             {
                 if (PendingAssignment != null)
@@ -559,6 +566,8 @@ namespace Dinext.Project.AddIn
             if (saved == null || saved.Id != expected.Id || saved.Fingerprint != expected.Fingerprint ||
                 current.Fingerprint != expected.Fingerprint)
                 throw new InvalidDataException("Reopen or save the journaled edit before sending.");
+            if (trace == null)
+                document.VerifyUnchangedNativeMetadata();
             return current;
         }
 

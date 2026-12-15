@@ -12,6 +12,7 @@ internal sealed record TaskDates(int UniqueId, DateTime? Start, DateTime? Finish
 [SupportedOSPlatform("windows")]
 internal sealed partial class ProjectDesktop : IDisposable
 {
+    internal const string BusyMessage = "Close Project before starting a probe.";
     private const string PredecessorName = "Монтаж";
     private const string SuccessorName = "Проверка";
     private const int NativeMpp = 0;
@@ -20,13 +21,18 @@ internal sealed partial class ProjectDesktop : IDisposable
     private const int FinishToStart = 1;
     private const int DailyException = 1;
     private readonly object _application;
+    private readonly ExchangeProjectWindow? _exchangeWindow;
+    private readonly object? _originalWindow;
+    private object? _workingProject;
 
-    private ProjectDesktop(object application)
+    private ProjectDesktop(object application, ExchangeProjectWindow? exchangeWindow = null, object? originalWindow = null)
     {
         _application = application;
+        _exchangeWindow = exchangeWindow;
+        _originalWindow = originalWindow;
     }
 
-    public static ProjectDesktop Start()
+    public static ProjectDesktop Start(bool allowOpenProject = false)
     {
         using var current = Process.GetCurrentProcess();
         if (current.SessionId == 0 || !Environment.UserInteractive)
@@ -34,8 +40,13 @@ internal sealed partial class ProjectDesktop : IDisposable
         var processes = Process.GetProcessesByName("WINPROJ");
         try
         {
-            if (processes.Any(process => process.SessionId == current.SessionId))
-                throw new InvalidOperationException("Close Project before starting a probe.");
+            var local = processes.Where(process => process.SessionId == current.SessionId).ToArray();
+            if (local.Length != 0)
+            {
+                if (!allowOpenProject || local.Length != 1)
+                    throw new InvalidOperationException(BusyMessage);
+                return BorrowOpenProject(local[0]);
+            }
         }
         finally
         {
@@ -239,7 +250,24 @@ internal sealed partial class ProjectDesktop : IDisposable
 
     public void Dispose()
     {
-        try { Call(_application, "Quit", NoSave); }
-        finally { Marshal.FinalReleaseComObject(_application); }
+        try
+        {
+            if (_exchangeWindow is null)
+                Call(_application, "Quit", NoSave);
+            else
+            {
+                try { CloseWorkingProject(); }
+                finally
+                {
+                    if (_originalWindow is not null && !ReferenceEquals(_originalWindow, Get(_application, "ActiveWindow")))
+                        Call(_originalWindow, "Activate");
+                }
+            }
+        }
+        finally
+        {
+            _exchangeWindow?.Dispose();
+            Marshal.FinalReleaseComObject(_application);
+        }
     }
 }

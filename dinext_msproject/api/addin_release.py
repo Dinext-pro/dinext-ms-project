@@ -1,4 +1,4 @@
-"""Deliver a published Project 2019 installer to a signed-in Dinext user."""
+"""Deliver the published Microsoft Project add-in to a signed-in Dinext user."""
 
 import hashlib
 import hmac
@@ -25,7 +25,7 @@ def download() -> Response:
                 or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
             return Response(status=404, headers=headers)
 
-        filename = f"Dinext-Project-2019-{version}.exe"
+        filename = f"Dinext-Project-AddIn-{version}.exe"
         content = (directory / filename).read_bytes()
     except (OSError, ValueError):
         return Response(status=404, headers=headers)

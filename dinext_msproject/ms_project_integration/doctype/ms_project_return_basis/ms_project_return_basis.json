@@ -1,0 +1,20 @@
+{
+ "actions": [],
+ "autoname": "field:reference",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["reference", "project", "basis_ciphertext"],
+ "fields": [
+  {"fieldname": "reference", "fieldtype": "Data", "label": "Return Reference", "reqd": 1, "unique": 1},
+  {"fieldname": "project", "fieldtype": "Link", "label": "Project", "options": "Project", "reqd": 1},
+  {"fieldname": "basis_ciphertext", "fieldtype": "Long Text", "label": "Return Basis", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Return Basis",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

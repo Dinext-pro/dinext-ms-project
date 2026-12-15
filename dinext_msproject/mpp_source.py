@@ -3,9 +3,12 @@
 import re
 from os import fsync
 from pathlib import Path
+from urllib.parse import unquote
 from uuid import uuid4
 
 import frappe
+from frappe import _
+from frappe.core.doctype.file.file import has_permission as has_file_permission
 from frappe.utils import call_hook_method, get_files_path
 
 from dinext_msproject.exchange import ExchangeError
@@ -39,9 +42,9 @@ def stage(project_id: str, original_name: str, content: bytes):
 
 
 def _source_path(file) -> Path | None:
-    url = file.file_url or ""
+    url = unquote(file.file_url or "")
     name = url.removeprefix(_PRIVATE_URL)
-    if file.is_private and not file.content_hash and url.startswith(_PRIVATE_URL) and _STORED_NAME.fullmatch(name):
+    if url.startswith(_PRIVATE_URL) and _STORED_NAME.fullmatch(name):
         return Path(get_files_path(name, is_private=True)).absolute()
     return None
 
@@ -49,8 +52,8 @@ def _source_path(file) -> Path | None:
 def keep_source_private(file, _method=None):
     previous = file.get_doc_before_save()
     if previous is not None and _source_path(previous) is not None:
-        if not file.is_private or file.file_url != previous.file_url:
-            raise frappe.PermissionError("An original Project attachment must retain its private file URL.")
+        if not file.is_private or file.content_hash or file.file_url != previous.file_url:
+            raise frappe.PermissionError(_("An original Project attachment must retain its private file URL."))
 
 
 def validate_source_alias(file, _method=None):
@@ -60,10 +63,14 @@ def validate_source_alias(file, _method=None):
         return
     path = _source_path(file)
     if path is not None:
+        if not file.is_new() or not file.is_private or file.content_hash:
+            raise frappe.PermissionError(_("An original Project attachment must retain its private file URL."))
         # Hold an existing reference until this alias is saved.
         reference = frappe.db.get_value("File", {"file_url": file.file_url}, "name", for_update=True)
         if not reference or not path.is_file():
-            raise frappe.DoesNotExistError("The original Project attachment no longer exists.")
+            raise frappe.DoesNotExistError(_("The original Project attachment no longer exists."))
+        if not has_file_permission(frappe.get_doc("File", reference), "read"):
+            raise frappe.PermissionError(_("You do not have permission to access this file"))
 
 
 def discard_unlinked_source(file, _method=None):

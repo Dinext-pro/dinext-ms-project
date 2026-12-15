@@ -85,7 +85,8 @@ namespace Dinext.Project.AddIn
         }
 
         private (PlanCheckpoint Checkpoint, string Command) CreateTaskMoveCandidate(string path, PlanCheckpoint source,
-            string originalDigest, int uid, string parentTaskId, string beforeTaskId, TaskMovePreview preview)
+            string originalDigest, int uid, string parentTaskId, string beforeTaskId, TaskMovePreview preview,
+            Action<MSP.Project> verifyNativeDraft = null)
         {
             CopyStructuralSource(planPath, path, originalDigest);
             var editing = false;
@@ -116,9 +117,12 @@ namespace Dinext.Project.AddIn
                 }
                 if (!application.CalculateProject())
                     throw new IOException("Project не пересчитал график после переноса.");
-                (DurationScheduleChange[] Changes, bool ReopenForWbs) checkedMove;
+                (DurationScheduleChange[] Changes, TaskMoveSummaryProgress[] SummaryProgress, bool ReopenForWbs) checkedMove;
                 using (var candidate = OpenStructuralDocument(path, binding, calendar: null))
+                {
                     checkedMove = candidate.VerifyTaskMove(baseline, allowGeneratedCodesBeforeSave: true);
+                    verifyNativeDraft?.Invoke(application.ActiveProject);
+                }
                 if (checkedMove.ReopenForWbs)
                 {
                     // Project 2019 refreshes generated WBS codes when it opens a reordered MPP.
@@ -136,8 +140,8 @@ namespace Dinext.Project.AddIn
                 string command;
                 using (var candidate = OpenStructuralDocument(path, binding, calendar: null))
                 {
-                    var changes = checkedMove.ReopenForWbs ? candidate.VerifyTaskMove(baseline).Changes : checkedMove.Changes;
-                    command = ExchangeClient.PrepareManagedTaskMove(preview, changes);
+                    var verified = checkedMove.ReopenForWbs ? candidate.VerifyTaskMove(baseline) : checkedMove;
+                    command = ExchangeClient.PrepareManagedTaskMove(preview, verified.Changes, verified.SummaryProgress);
                     saving = candidate;
                     checkpoint = candidate.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), candidate.Capture().Fingerprint));
                     saving = null;
@@ -146,7 +150,8 @@ namespace Dinext.Project.AddIn
                 OpenPlan(path);
                 using var reopened = OpenStructuralDocument(path, binding, calendar: null);
                 reopened.VerifySavedCheckpoint(checkpoint);
-                if (ExchangeClient.PrepareManagedTaskMove(preview, reopened.VerifyTaskMove(baseline).Changes) != command)
+                var result = reopened.VerifyTaskMove(baseline);
+                if (ExchangeClient.PrepareManagedTaskMove(preview, result.Changes, result.SummaryProgress) != command)
                     throw new InvalidDataException("После повторного открытия MPP изменился результат переноса.");
                 return (checkpoint, command);
             }

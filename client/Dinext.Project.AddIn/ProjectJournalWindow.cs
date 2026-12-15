@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
@@ -16,30 +15,21 @@ namespace Dinext.Project.AddIn
     internal sealed class ProjectJournalWindow : Form
     {
         private readonly ProjectJournalHost host;
-        private readonly ComboBox tasks = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
-        private readonly TextBox title = new TextBox { Dock = DockStyle.Fill, MaxLength = 280 };
-        private readonly Label taskTypeLabel = new Label { Text = "Тип задачи", AutoSize = true, Visible = false };
-        private readonly ComboBox taskType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Visible = false };
         private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(600, 0) };
         private readonly Label queue = new Label { AutoSize = true };
-        private readonly Button rename;
-        private readonly Button renameRange;
-        private readonly Button save;
         private readonly Button publish;
         private readonly Button resolve;
         private readonly Button discardAssignment;
         private readonly Button discardDuration;
         private readonly Button discardTaskMove;
-        private readonly Button undo;
-        private readonly Button redo;
 
         public ProjectJournalWindow(ProjectJournalHost host)
         {
             this.host = host;
             Text = "Журнал правок Dinext";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(640, 433);
-            MinimumSize = new Size(600, 405);
+            ClientSize = new Size(640, 260);
+            MinimumSize = new Size(600, 240);
             ShowInTaskbar = false;
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16) };
@@ -51,50 +41,8 @@ namespace Dinext.Project.AddIn
             layout.Controls.Add(access);
             layout.Controls.Add(status);
             layout.Controls.Add(queue);
-            layout.Controls.Add(new Label { Text = "Задача Project", AutoSize = true });
-            layout.Controls.Add(tasks);
-            layout.Controls.Add(new Label { Text = "Название", AutoSize = true });
-            layout.Controls.Add(title);
-            layout.Controls.Add(taskTypeLabel);
-            layout.Controls.Add(taskType);
-            tasks.SelectedIndexChanged += (sender, args) => Run(() =>
-            {
-                taskType.Items.Clear();
-                taskType.Visible = taskTypeLabel.Visible = false;
-                if (tasks.SelectedItem is KeyValuePair<int, string> chosen)
-                {
-                    title.Text = chosen.Value;
-                    var options = host.EditableTaskTypes(chosen.Key);
-                    if (options.Count == 0)
-                        return;
-                    var selected = host.CurrentTaskType(chosen.Key);
-                    taskType.DisplayMember = nameof(CatalogEntry.Code);
-                    taskType.Items.Add(new CatalogEntry { Id = "", Code = "Без типа" });
-                    taskType.Items.AddRange(options.Cast<object>().ToArray());
-                    taskType.SelectedIndex = selected == null ? 0 : Array.FindIndex(options.ToArray(), entry => entry.Id == selected) + 1;
-                    taskType.Visible = taskTypeLabel.Visible = true;
-                }
-            });
 
             var commands = Buttons();
-            rename = Button("Применить правки", () =>
-            {
-                if (!(tasks.SelectedItem is KeyValuePair<int, string> chosen))
-                    throw new InvalidOperationException("Выберите задачу.");
-                var proposedType = taskType.SelectedItem is CatalogEntry entry && entry.Id.Length > 0 ? entry.Id : null;
-                if (taskType.Items.Count != 0 && proposedType != host.CurrentTaskType(chosen.Key))
-                    host.SetTaskType(chosen.Key, proposedType, title.Text);
-                else
-                    host.Rename(chosen.Key, title.Text);
-                status.Text = "Правка применена. Сохраните MPP через журнал.";
-                LoadTasks(chosen.Key);
-            });
-            renameRange = Button("Вставить правки", RenameRange);
-            save = Button("Сохранить MPP", () =>
-            {
-                host.Save();
-                status.Text = "MPP сохранён. Правки готовы к отправке.";
-            });
             publish = Button("Отправить в Dinext", Publish);
             resolve = Button("Разрешить конфликт", Resolve);
             discardAssignment = Button("Отменить черновик назначения", DiscardAssignment);
@@ -103,15 +51,10 @@ namespace Dinext.Project.AddIn
             discardDuration.Visible = false;
             discardTaskMove = Button("Отменить перенос", DiscardTaskMove);
             discardTaskMove.Visible = false;
-            commands.Controls.AddRange(new Control[] { rename, renameRange, save, publish, resolve,
+            commands.Controls.AddRange(new Control[] { publish, resolve,
                 discardAssignment, discardDuration, discardTaskMove });
             layout.Controls.Add(commands);
 
-            var history = Buttons();
-            undo = Button("Отменить сохранённую правку", () => ApplyHistory(redo: false));
-            redo = Button("Повторить отменённую правку", () => ApplyHistory(redo: true));
-            history.Controls.AddRange(new Control[] { undo, redo });
-            layout.Controls.Add(history);
             Shown += (sender, args) => Run(() =>
             {
                 if (!host.CanEdit)
@@ -119,7 +62,6 @@ namespace Dinext.Project.AddIn
                 else
                 {
                     status.Text = host.Offline ? "Работа без сети." : "Журнал открыт.";
-                    LoadTasks();
                     CheckAssignmentCapacities();
                 }
             });
@@ -132,10 +74,7 @@ namespace Dinext.Project.AddIn
                 ? (offline ? "Работа без сети по сохранённому снимку." : "Снимок Dinext получен.")
                 : ExplainOfflineFailure(host.OfflineFailure);
             if (ready)
-            {
-                LoadTasks();
                 CheckAssignmentCapacities();
-            }
         }
 
         internal static string ExplainOfflineFailure(string reason) => reason switch
@@ -148,44 +87,28 @@ namespace Dinext.Project.AddIn
 
         private void CheckAssignmentCapacities()
         {
-            try { host.CheckAssignmentCapacities((_, capacity) => ProjectJournalAssignmentWindow.ShowExcess(capacity, this)); }
+            try { host.CheckAssignmentCapacities((_, capacity) => AssignmentCapacityNotice.ShowExcess(capacity, this)); }
             catch (Exception error) when (error is ExchangeException || error is HttpRequestException || error is TaskCanceledException)
             {
                 status.Text = "Проверка дневного фонда для сохранённого назначения пока недоступна. " + Explain(error);
             }
         }
 
-        private void LoadTasks(int? selected = null)
-        {
-            var values = host.Tasks();
-            tasks.Items.Clear();
-            tasks.DisplayMember = "Value";
-            tasks.Items.AddRange(values.Cast<object>().ToArray());
-            var index = selected.HasValue ? values.ToList().FindIndex(pair => pair.Key == selected.Value) : 0;
-            if (values.Count != 0)
-                tasks.SelectedIndex = index < 0 ? 0 : index;
-        }
-
-        private void RenameRange()
-        {
-            using var dialog = new ProjectJournalTitleRangeWindow(host);
-            if (dialog.ShowDialog(this) != DialogResult.OK)
-                return;
-            LoadTasks();
-            status.Text = dialog.ChangedTasks == 0
-                ? "В MPP уже указаны эти значения."
-                : $"Изменено задач — {dialog.ChangedTasks}. Сохраните MPP через журнал.";
-        }
-
         private void Publish()
         {
+            if (host.PendingTaskCreation != null || host.PendingTaskDeletion != null || host.PendingAssignment != null)
+            {
+                if (host.Open(offline: false) && !host.HasPendingNativeChange)
+                {
+                    status.Text = "Dinext подтвердил правку. Рабочий MPP обновлён.";
+                    CheckAssignmentCapacities();
+                }
+                return;
+            }
             if (host.PendingTaskMove != null)
             {
                 if (host.Open(offline: false) && host.PendingTaskMove == null)
-                {
-                    LoadTasks();
                     status.Text = "Задача перенесена в рабочем MPP и Dinext.";
-                }
                 return;
             }
             if (host.PendingDuration != null)
@@ -259,7 +182,6 @@ namespace Dinext.Project.AddIn
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
             var replacement = host.ResolveConflict(conflict, dialog.Choices());
-            LoadTasks();
             status.Text = replacement == null
                 ? "Версия Dinext сохранена в MPP."
                 : "Решение сохранено в MPP. Новый пакет готов к отправке.";
@@ -270,7 +192,6 @@ namespace Dinext.Project.AddIn
             if (host.PendingDuration.Resolution != null)
             {
                 host.Open(offline: false);
-                LoadTasks();
                 status.Text = host.PendingDuration == null
                     ? "Выбранная редакция сохранена."
                     : "Посмотрите новый конфликт длительности в журнале.";
@@ -281,8 +202,6 @@ namespace Dinext.Project.AddIn
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
             var outcome = host.ResolveDurationConflict(preview, dialog.UseLocal);
-            if (outcome == "ready")
-                LoadTasks();
             status.Text = outcome switch
             {
                 "ready" when dialog.UseLocal => "Ваша длительность пересчитана и сохранена в MPP и Dinext.",
@@ -323,11 +242,14 @@ namespace Dinext.Project.AddIn
                 var assignment = host.PendingAssignment;
                 var duration = host.PendingDuration;
                 var move = host.PendingTaskMove;
-                var available = host.CanEdit && assignment == null && duration == null && move == null;
-                tasks.Enabled = title.Enabled = rename.Enabled = renameRange.Enabled = save.Enabled = available;
-                taskType.Enabled = available;
+                var creation = host.PendingTaskCreation;
+                var deletion = host.PendingTaskDeletion;
+                var available = host.CanEdit && assignment == null && duration == null && move == null &&
+                    creation == null && deletion == null;
                 var batch = host.Batch;
-                publish.Enabled = duration != null && duration.RequestJson != null && duration.ConflictCode == null ||
+                publish.Enabled = creation?.RequestJson != null || deletion?.RequestJson != null ||
+                    assignment != null && assignment.RequestJson != null && assignment.ConflictCode == null ||
+                    duration != null && duration.RequestJson != null && duration.ConflictCode == null ||
                     move != null && move.RequestJson != null && move.ConflictCode == null ||
                     available && batch?.State != BatchState.Conflict;
                 resolve.Enabled = duration?.ConflictCode != null || assignment?.ConflictCode != null ||
@@ -335,16 +257,17 @@ namespace Dinext.Project.AddIn
                 discardAssignment.Visible = assignment?.ConflictCode != null;
                 discardDuration.Visible = duration?.ConflictCode != null && duration.Resolution == null;
                 discardTaskMove.Visible = move?.ConflictCode != null;
-                var history = available ? host.SavedHistory : SavedTitleHistoryAction.None;
-                undo.Enabled = history == SavedTitleHistoryAction.Undo;
-                redo.Enabled = history == SavedTitleHistoryAction.Redo;
                 var edits = host.Edits;
                 queue.Text = $"Сохранено для отправки — {edits.Count(edit => edit.State == EditState.Saved || edit.State == EditState.Queued)}. " +
                     $"Требуют сохранения — {edits.Count(edit => edit.State == EditState.Prepared || edit.State == EditState.Applied)}.";
                 if (assignment?.ConflictCode != null)
                     queue.Text += "\nDinext отклонил черновик назначения. Откройте конфликт в журнале.";
-                else if (assignment?.QueuedOffline == true)
+                else if (assignment?.RequestJson != null)
                     queue.Text += "\nНазначение ожидает подтверждения Dinext.";
+                if (creation?.RequestJson != null)
+                    queue.Text += "\nСоздание задачи ждёт отправки в Dinext.";
+                if (deletion?.RequestJson != null)
+                    queue.Text += "\nУдаление задачи ждёт отправки в Dinext.";
                 if (duration?.RequestJson != null)
                 {
                     var details = host.ReadPendingDurationDetails();
@@ -357,17 +280,6 @@ namespace Dinext.Project.AddIn
                         ? "\nПеренос задачи ждёт подтверждения Dinext."
                         : "\nDinext отклонил перенос. Черновик доступен в журнале.";
             }
-        }
-
-        private void ApplyHistory(bool redo)
-        {
-            var selected = tasks.SelectedItem is KeyValuePair<int, string> chosen ? (int?)chosen.Key : null;
-            if (redo)
-                host.RedoSavedTitles();
-            else
-                host.UndoSavedTitles();
-            status.Text = redo ? "Правка повторена и сохранена в MPP." : "Правка отменена и сохранена в MPP.";
-            LoadTasks(selected);
         }
 
         internal static string Explain(Exception error)

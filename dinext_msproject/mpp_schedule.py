@@ -213,13 +213,17 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *, al
         task, position = tasks[uid], positions[uid]
         parent_id = position["parentUniqueId"]
         parent = tasks.get(parent_id)
-        start, end = (date_value(task["schedule"][key]) for key in ("start", "finish"))
+        schedule = task["schedule"]
+        start, end = (date_value(schedule[key]) for key in ("start", "finish"))
+        duration = schedule["durationMinutes"]
+        unsupported_milestone = task["milestone"] and (
+            start != end or (task["summary"] and (task["manual"] or duration != 0))
+        )
         dates[uid] = (start, end)
         if uid not in allowed_blank_tasks and (
-            start is None or end is None or start > end or task["schedule"]["durationMinutes"] is None
-            or task["schedule"]["durationMinutes"] < 0 or (task["milestone"] and (task["summary"] or start != end))
+            start is None or end is None or start > end or duration is None or duration < 0 or unsupported_milestone
         ):
-            issues.append(issue("task_schedule_unverified", "task", uid, source=task["schedule"]))
+            issues.append(issue("task_schedule_unverified", "task", uid, source=schedule))
         if parent_id is None:
             valid_parent = task["outlineLevel"] == 1
         else:
@@ -231,7 +235,7 @@ def _tasks(tasks: dict[int, dict], positions: dict[int, dict], date_value, *, al
             issues.append(issue("invalid_outline_parent", "task", uid, source=parent_id))
         projection[uid] = {"subject": task["name"], "start": start.date().isoformat() if start else None,
                            "finish": end.date().isoformat() if end else None, "isGroup": task["summary"],
-                           "isMilestone": task["milestone"], "parentUid": parent_id}
+                           "isMilestone": task["milestone"] and not task["summary"], "parentUid": parent_id}
     issues.extend(_parent_date_issues(tasks, projection, dates, parents,
                                      accept_manual_summary_projection=accept_manual_summary_projection))
     return projection, issues

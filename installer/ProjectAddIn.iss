@@ -2,7 +2,7 @@
 
 [Setup]
 AppId={{877EF5F5-D7F8-45B7-8CC6-43F92115F78F}
-AppName=Dinext for Microsoft Project 2019
+AppName=Dinext for Microsoft Project
 AppVersion={#ProductVersion}
 AppPublisher=Dinext
 DefaultDirName={localappdata}\Dinext\ProjectAddIn
@@ -10,11 +10,11 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
+ArchitecturesAllowed=x86compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 RestartApplications=no
 OutputDir={#ReleaseDirectory}
-OutputBaseFilename=Dinext-Project-2019-{#ProductVersion}
+OutputBaseFilename=Dinext-Project-AddIn-{#ProductVersion}
 Compression=lzma2
 SolidCompression=yes
 
@@ -23,8 +23,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
-en.ProjectRequired=Install 64-bit Microsoft Project 2019 before installing the Dinext add-in.
-ru.ProjectRequired=Перед установкой надстройки Dinext установите 64-разрядный Microsoft Project 2019.
+en.ProjectRequired=Install Microsoft Project Desktop 2019, 2021 or 2024 (32-bit or 64-bit) before installing the Dinext add-in.
+ru.ProjectRequired=Перед установкой надстройки Dinext установите Microsoft Project Desktop 2019, 2021 или 2024 (32- или 64-разрядный).
 en.FrameworkRequired=Install Microsoft .NET Framework 4.8 or later before installing the Dinext add-in.
 ru.FrameworkRequired=Перед установкой надстройки Dinext установите Microsoft .NET Framework 4.8 или новее.
 en.RuntimeRequired=Install Microsoft Visual Studio 2010 Tools for Office Runtime before installing the Dinext add-in.
@@ -45,6 +45,8 @@ const
   FrameworkSetup = 'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full';
   VstoRuntimeSetup = 'SOFTWARE\Microsoft\VSTO Runtime Setup';
 
+#include "ProjectCompatibility.iss"
+
 function ManifestUri(Param: String): String;
 begin
   Result := ExpandConstant('{app}\Dinext.Project.AddIn.vsto');
@@ -55,38 +57,53 @@ begin
   Result := 'file:///' + Result + '|vstolocal';
 end;
 
-function HasProject2019(): Boolean;
+function HasProjectInRegistry(Root: Integer): Boolean;
 var
   Platform, Products: String;
 begin
   Result := False;
-  if not RegQueryStringValue(HKLM64, OfficeConfiguration, 'Platform', Platform) or
-     (LowerCase(Platform) <> 'x64') or
-     not RegQueryStringValue(HKLM64, OfficeConfiguration, 'ProductReleaseIds', Products) then
+  if not RegQueryStringValue(Root, OfficeConfiguration, 'Platform', Platform) or
+     not RegQueryStringValue(Root, OfficeConfiguration, 'ProductReleaseIds', Products) then
     Exit;
+  Result := SupportsProjectRelease(Platform, Products);
+end;
 
-  Products := ',' + LowerCase(Products) + ',';
-  Result :=
-    (Pos(',projectpro2019retail,', Products) > 0) or (Pos(',projectpro2019volume,', Products) > 0) or
-    (Pos(',projectstd2019retail,', Products) > 0) or (Pos(',projectstd2019volume,', Products) > 0);
+function HasFrameworkInRegistry(Root: Integer): Boolean;
+var
+  Release: Cardinal;
+begin
+  Result := RegQueryDWordValue(Root, FrameworkSetup, 'Release', Release) and (Release >= 528040);
+end;
+
+function HasVstoInRegistry(Root: Integer): Boolean;
+var
+  RuntimeVersion: String;
+begin
+  Result := RegQueryStringValue(Root, VstoRuntimeSetup + '\v4', 'Version', RuntimeVersion) or
+    RegQueryStringValue(Root, VstoRuntimeSetup + '\v4R', 'Version', RuntimeVersion);
 end;
 
 function InitializeSetup(): Boolean;
 var
-  Release: Cardinal;
-  RuntimeVersion: String;
+  HasProject, HasFramework, HasRuntime: Boolean;
   Requirement: String;
 begin
+  HasProject := HasProjectInRegistry(HKLM32);
+  HasFramework := HasFrameworkInRegistry(HKLM32);
+  HasRuntime := HasVstoInRegistry(HKLM32);
+  if IsWin64 then
+  begin
+    HasProject := HasProject or HasProjectInRegistry(HKLM64);
+    HasFramework := HasFramework or HasFrameworkInRegistry(HKLM64);
+    HasRuntime := HasRuntime or HasVstoInRegistry(HKLM64);
+  end;
+
   Requirement := '';
-  if not HasProject2019() then
+  if not HasProject then
     Requirement := 'ProjectRequired'
-  else if not RegQueryDWordValue(HKLM64, FrameworkSetup, 'Release', Release) or (Release < 528040) then
+  else if not HasFramework then
     Requirement := 'FrameworkRequired'
-  else if not (
-    RegQueryStringValue(HKLM64, VstoRuntimeSetup + '\v4', 'Version', RuntimeVersion) or
-    RegQueryStringValue(HKLM64, VstoRuntimeSetup + '\v4R', 'Version', RuntimeVersion) or
-    RegQueryStringValue(HKLM32, VstoRuntimeSetup + '\v4R', 'Version', RuntimeVersion)
-  ) then
+  else if not HasRuntime then
     Requirement := 'RuntimeRequired';
 
   Result := Requirement = '';

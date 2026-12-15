@@ -387,6 +387,30 @@ public sealed class ScheduledMppTests
         Assert.DoesNotContain("A name absent", problem.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void DateOnlyVerificationKeepsPlannedDatesAndLetsProjectCalculateSummaryDuration()
+    {
+        var source = Snapshot();
+        var tasks = source.Model.Tasks.Select(task => task with { Manual = true }).ToArray();
+        source = source with { Model = source.Model with { Tasks = tasks } };
+        var envelope = Envelope(source);
+        envelope["dateOnly"] = true;
+        var manifest = ScheduledMpp.Parse(JsonSerializer.SerializeToUtf8Bytes(envelope, Json));
+        Assert.True(manifest.DateOnly);
+
+        var summary = tasks[0];
+        var observed = tasks.ToArray();
+        observed[0] = summary with { Schedule = summary.Schedule with { DurationMinutes = 90, Critical = false } };
+        var reopened = source with { Model = source.Model with { Tasks = observed } };
+        ScheduledMpp.AssertPreserved(source, reopened, beforeCalculation: false, dateOnly: true);
+        Assert.Throws<ScheduledMppMismatch>(() => ScheduledMpp.AssertPreserved(source, reopened, beforeCalculation: false));
+
+        observed[0] = summary with { Schedule = summary.Schedule with { Finish = summary.Schedule.Finish!.Value.AddDays(1) } };
+        var error = Assert.Throws<ScheduledMppMismatch>(() =>
+            ScheduledMpp.AssertPreserved(source, reopened, beforeCalculation: false, dateOnly: true));
+        Assert.Equal(["Model.Tasks[0].Schedule.Finish"], error.Fields);
+    }
+
     private static JsonObject Envelope(MppSourceSnapshot snapshot) => JsonSerializer.SerializeToNode(new
     {
         SchemaVersion = 1, Kind = "schedule", RevisionId = Revision, Snapshot = snapshot,

@@ -198,6 +198,10 @@ namespace Dinext.Project.AddIn
 
         public string PendingAssignmentState() => RequireHost().PendingAssignment?.State.ToString() ?? "";
 
+        public string PendingTaskCreationState() => RequireHost().PendingTaskCreation?.State.ToString() ?? "";
+
+        public string PendingTaskDeletionState() => RequireHost().PendingTaskDeletion?.State.ToString() ?? "";
+
         public string MoveSelectedTask(int parentUid, int beforeUid, string interruptAfter)
         {
             if (!configuration.Working || !trace.MatchesPlan(application.ActiveProject?.FullName))

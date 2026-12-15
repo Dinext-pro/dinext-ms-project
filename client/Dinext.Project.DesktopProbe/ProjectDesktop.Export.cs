@@ -5,98 +5,108 @@ namespace Dinext.Project.DesktopProbe;
 
 internal sealed partial class ProjectDesktop
 {
-    public (string Format, byte[]? VerifiedArtifact) WriteAndVerifySchedule(string path, ScheduledMppManifest manifest,
-        bool captureVerifiedArtifact)
+    private const string ReturnPrefix = "Dinext-MPP:";
+    private const string ReturnField = "Text30";
+
+    private static object? ReturnValue(object project) => GetNullable(Get(project, "ProjectSummaryTask"), ReturnField);
+
+    private static string? ReadReturnReference(object project)
     {
+        if (ReturnValue(project) is string value && value.StartsWith(ReturnPrefix, StringComparison.Ordinal) &&
+            Guid.TryParseExact(value[ReturnPrefix.Length..], "N", out var reference))
+            return reference.ToString("N");
+        return null;
+    }
+
+    public (string Format, byte[]? VerifiedArtifact, MppSourceSnapshot? ReturnBaseline) WriteAndVerifySchedule(
+        string path, ScheduledMppManifest manifest, bool captureVerifiedArtifact, string? returnReference = null)
+    {
+        var timing = new ProbeTiming();
         var snapshot = manifest.Snapshot;
         var projectStart = snapshot.ProjectStart!.Value;
-        Confirm(Call(_application, "FileNew"), "Create a blank schedule");
-        var project = Get(_application, "ActiveProject");
-        if (CollectionItems(Get(project, "Tasks")).Any() || CollectionItems(Get(project, "Resources")).Any() ||
-            Number(Get(project, "Subprojects"), "Count") != 0)
-            throw new InvalidDataException("The new Project document already contains data.");
-
-        Set(project, "RemoveFileProperties", true);
-        Set(project, "ScheduleFromStart", true);
-        ConfigureScheduleCalendars(project, snapshot);
-        Set(project, "ProjectStart", projectStart);
-        if (snapshot.Model.StatusDate is { } statusDate)
-            Set(project, "StatusDate", statusDate);
-        Set(DocumentTitle(project), "Value", snapshot.Title);
-        Confirm(CallNamed(_application, "OptionsSchedule", [false, false, false, false, false, false, true, false],
-            ["StartOnCurrentDate", "AutoLink", "AutoSplit", "AutoTrack", "NewTasksEstimated", "SetDefaults", "HonorConstraints", "ScheduleMessages"]),
-            "Set schedule options");
-        if (manifest.Kind == ScheduledMpp.ContractorKind)
-            Confirm(CallNamed(_application, "OptionsGeneralEx", ["0", "0", false],
-                ["StandardRate", "OvertimeRate", "SetDefaults"]), "Clear pay rate defaults in the contractor document");
-
-        var tasks = CreateScheduleTasks(project, snapshot);
-        foreach (var link in snapshot.Model.Dependencies)
-        {
-            // A day-formatted string can round the minute value. Set the unit with zero, then write the exact minutes.
-            var formattedMinutes = link.LagUnit == MppPreview.WorkingDays ? 0 : link.LagMinutes;
-            var lag = (string?)Call(_application, "DurationFormat", Math.Abs(formattedMinutes), link.LagUnit)
-                ?? throw new InvalidOperationException("Project did not format the dependency lag.");
-            if (formattedMinutes < 0)
-                lag = "-" + lag;
-            var dependency = Call(Get(tasks[link.ToUniqueId], "TaskDependencies"), "Add", tasks[link.FromUniqueId], link.Type, lag);
-            if (formattedMinutes != link.LagMinutes)
-                Set(dependency ?? throw new InvalidOperationException("Project did not create the dependency."),
-                    "Lag", checked((int)link.LagMinutes));
-        }
-
-        var assignments = CreateScheduleAssignments(project, snapshot.Model, tasks);
-        Recalculate();
-        SetScheduleProgress(snapshot.Model, tasks, assignments);
-        if (Date(project, "ProjectStart") != projectStart)
-            Confirm(CallNamed(_application, "ProjectSummaryInfo", [projectStart], ["Start"]), "Set the configured project start");
-        Recalculate();
-        ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: false, "before saving");
-        if (manifest.Kind == ScheduledMpp.ContractorKind)
-        {
-            var customProperties = Get(project, "CustomDocumentProperties");
-            foreach (var property in CollectionItems(customProperties).Reverse().ToArray())
-                Call(property, "Delete");
-        }
-        SaveNative(path);
-        Close();
-
-        // A signed release uses the bytes held unchanged throughout the native verification.
-        using var pinned = captureVerifiedArtifact ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+        var project = CreateWorkingProject();
         var calculationMode = Get(_application, "Calculation");
         Set(_application, "Calculation", ManualCalculation);
         try
         {
-            Confirm(CallNamed(_application, "FileOpenEx", [path, true, true, true],
-                ["Name", "ReadOnly", "NoAuto", "DoNotLoadFromEnterprise"]), "Reopen the schedule read-only");
-            try
-            {
-                var format = ScheduleProbe.ReadNativeFormat(_application, path);
-                project = Get(_application, "ActiveProject");
-                if (Get(project, "ReadOnly") is not true || Get(project, "RemoveFileProperties") is not true)
-                    throw new InvalidDataException("Project did not retain the read-only verification or document privacy settings.");
+            // Calculate explicitly once the working copy has all tasks and assignments.
+            if (CollectionItems(Get(project, "Tasks")).Any() || CollectionItems(Get(project, "Resources")).Any() ||
+                Number(Get(project, "Subprojects"), "Count") != 0)
+                throw new InvalidDataException("The new Project document already contains data.");
 
-                ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: true, "on reopening");
-                Recalculate();
-                ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: false, "after recalculation");
-                if (manifest.Kind == ScheduledMpp.ContractorKind)
-                    VerifyContractorFields(project);
-                if (pinned is null)
-                    return (format, null);
-                if (pinned.Length is <= 0 or > 10 * 1024 * 1024)
-                    throw new InvalidDataException("The verified MPP exceeds the supported upload size.");
-                var artifact = new byte[pinned.Length];
-                pinned.ReadExactly(artifact);
-                return (format, artifact);
-            }
-            finally
+            Set(project, "RemoveFileProperties", true);
+            Set(project, "ScheduleFromStart", true);
+            ConfigureScheduleCalendars(project, snapshot);
+            Set(project, "ProjectStart", projectStart);
+            if (snapshot.Model.StatusDate is { } statusDate)
+                Set(project, "StatusDate", statusDate);
+            Set(DocumentTitle(project), "Value", snapshot.Title);
+            Confirm(CallWorkingProjectNamed("OptionsSchedule", [false, false, false, false, false, false, true, false],
+                ["StartOnCurrentDate", "AutoLink", "AutoSplit", "AutoTrack", "NewTasksEstimated", "SetDefaults", "HonorConstraints", "ScheduleMessages"]),
+                "Set schedule options");
+            Confirm(CallWorkingProjectNamed("OptionsGeneralEx", ["0", "0", false],
+                ["StandardRate", "OvertimeRate", "SetDefaults"]), "Clear pay rate defaults in the exported document");
+
+            var tasks = CreateScheduleTasks(project, snapshot);
+            foreach (var link in snapshot.Model.Dependencies)
             {
-                Close();
+                // A day-formatted string can round the minute value. Set the unit with zero, then write the exact minutes.
+                var formattedMinutes = link.LagUnit == MppPreview.WorkingDays ? 0 : link.LagMinutes;
+                var lag = (string?)Call(_application, "DurationFormat", Math.Abs(formattedMinutes), link.LagUnit)
+                    ?? throw new InvalidOperationException("Project did not format the dependency lag.");
+                if (formattedMinutes < 0)
+                    lag = "-" + lag;
+                var dependency = Call(Get(tasks[link.ToUniqueId], "TaskDependencies"), "Add", tasks[link.FromUniqueId], link.Type, lag);
+                if (formattedMinutes != link.LagMinutes)
+                    Set(dependency ?? throw new InvalidOperationException("Project did not create the dependency."),
+                        "Lag", checked((int)link.LagMinutes));
             }
+
+            var assignments = CreateScheduleAssignments(project, snapshot.Model, tasks);
+            RecalculateWorkingProject();
+            SetScheduleProgress(snapshot.Model, tasks, assignments);
+            if (Date(project, "ProjectStart") != projectStart)
+                Confirm(CallWorkingProjectNamed("ProjectSummaryInfo", [projectStart], ["Start"]), "Set the configured project start");
+            RecalculateWorkingProject();
+            timing.Mark("populate-schedule");
+            var customProperties = Get(project, "CustomDocumentProperties");
+            foreach (var property in CollectionItems(customProperties).Reverse().ToArray())
+                Call(property, "Delete");
+            if (returnReference is not null)
+                Set(Get(project, "ProjectSummaryTask"), ReturnField, ReturnPrefix + returnReference);
+            RequireWorkingProject();
+            SaveNative(path);
+            CloseWorkingProject();
+            timing.Mark("save-project");
+
+            // A signed release uses the bytes held unchanged throughout the native verification.
+            using var pinned = captureVerifiedArtifact ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+
+            project = OpenWorkingProject(path);
+            timing.Mark("reopen-project");
+            var format = ScheduleProbe.ReadNativeFormat(_application, path);
+            if (Get(project, "RemoveFileProperties") is not true)
+                throw new InvalidDataException("Project did not retain the document privacy settings.");
+
+            ScheduledMpp.AssertPreserved(snapshot, ReadExportSchedule(project), beforeCalculation: true, "on reopening", manifest.DateOnly);
+            timing.Mark("verify-saved-schedule");
+            RecalculateWorkingProject();
+            var verified = ReadExportSchedule(project);
+            ScheduledMpp.AssertPreserved(snapshot, verified, beforeCalculation: false, "after recalculation", manifest.DateOnly);
+            VerifyApprovedExportFields(project, returnReference);
+            timing.Mark("verify-recalculated-schedule");
+            if (pinned is null)
+                return (format, null, null);
+            if (pinned.Length is <= 0 or > 10 * 1024 * 1024)
+                throw new InvalidDataException("The verified MPP exceeds the supported upload size.");
+            var artifact = new byte[pinned.Length];
+            pinned.ReadExactly(artifact);
+            return (format, artifact, returnReference is null ? null : verified);
         }
         finally
         {
-            Set(_application, "Calculation", calculationMode);
+            try { Set(_application, "Calculation", calculationMode); }
+            finally { CloseWorkingProject(); }
         }
     }
 
@@ -112,7 +122,7 @@ internal sealed partial class ProjectDesktop
         {
             if (!available.TryGetValue(group.Key, out var calendar))
             {
-                Confirm(Call(_application, "BaseCalendarCreate", group.Key, defaultCalendar), "Create a schedule calendar");
+                Confirm(CallWorkingProject("BaseCalendarCreate", group.Key, defaultCalendar), "Create a schedule calendar");
                 calendar = Get(baseCalendars, "Item", group.Key);
             }
             if (Get(calendar, "Enterprise") is not false)
@@ -148,11 +158,11 @@ internal sealed partial class ProjectDesktop
             }
         }
 
-        Confirm(CallNamed(_application, "ProjectSummaryInfo", [snapshot.ProjectCalendar, string.Empty, string.Empty,
+        Confirm(CallWorkingProjectNamed("ProjectSummaryInfo", [snapshot.ProjectCalendar, string.Empty, string.Empty,
             string.Empty, string.Empty, string.Empty, string.Empty],
             ["Calendar", "Author", "Company", "Manager", "Subject", "Keywords", "Comments"]), "Set project calendar and properties");
         var defaults = ScheduledMpp.CalendarDefaults(snapshot);
-        Confirm(CallNamed(_application, "OptionsCalendar", [ScheduleTime(defaults.StartMinute), ScheduleTime(defaults.FinishMinute),
+        Confirm(CallWorkingProjectNamed("OptionsCalendar", [ScheduleTime(defaults.StartMinute), ScheduleTime(defaults.FinishMinute),
             defaults.HoursPerDay, defaults.HoursPerWeek, false],
             ["StartTime", "FinishTime", "HoursPerDay", "HoursPerWeek", "SetDefaults"]), "Set calendar defaults");
     }

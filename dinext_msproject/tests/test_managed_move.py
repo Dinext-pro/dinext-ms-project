@@ -47,6 +47,11 @@ class TestManagedMove(FrappeTestCase):
                 {"taskUniqueId": 12, "rowId": 4, "parentUniqueId": None},
                 {"taskUniqueId": 13, "rowId": 5, "parentUniqueId": 12},
             ))
+            for uid in (9, 10):
+                worked = next(task for task in model["tasks"] if task["uniqueId"] == uid)
+                worked["progress"].update(workMinutes=480, actualWorkMinutes=120,
+                    percentComplete=25, percentWorkComplete=25,
+                    actualDates={"start": model["tasks"][1]["schedule"]["start"], "finish": None})
         inputs = {"project_id": self.project, "source_name": "qa-task-move.mpp",
                   "source_base64": base64.b64encode(SOURCE).decode(), "extraction": extraction,
                   "profile_id": profile, "compatibility_confirmed": True, "schedule_projection": True}
@@ -180,3 +185,36 @@ class TestManagedMove(FrappeTestCase):
         result = apply_task_move(self.project, json.dumps(self._command(intent, preview, changes)))
         self.assertEqual(result, {"code": "move_schedule_unverified"})
         self.assertEqual(frappe.db.get_value("Task", self.task_ids["10"], "parent_task"), self.task_ids["9"])
+
+    def test_updates_only_verified_summary_progress_from_unchanged_children(self):
+        from dinext_msproject.api.managed_move import apply_task_move, preview_task_move
+        from dinext_msproject.frappe_schedule import revision_schedule
+
+        intent = self._intent()
+        preview = preview_task_move(self.project, intent)
+        source, target = self._summary_changes()
+        source["percentComplete"] = 0
+        command = self._command(intent, preview, [source, target])
+        actual_start = self.original["recalculated"]["model"]["tasks"][1]["progress"]["actualDates"]["start"]
+        command["summaryProgress"] = [
+            {"taskId": self.task_ids["9"], "workMinutes": 0, "actualWorkMinutes": 0, "percentWorkComplete": 0,
+             "actualStart": None, "actualFinish": None, "milestone": False},
+            {"taskId": self.task_ids["12"], "workMinutes": 480, "actualWorkMinutes": 120, "percentWorkComplete": 25,
+             "actualStart": actual_start, "actualFinish": None, "milestone": False},
+        ]
+        forged = deepcopy(command)
+        forged["summaryProgress"][1]["actualWorkMinutes"] = 180
+        self.assertEqual(apply_task_move(self.project, json.dumps(forged)), {"code": "move_schedule_unverified"})
+        self.assertEqual(frappe.db.get_value("Task", self.task_ids["10"], "parent_task"), self.task_ids["9"])
+        frozen = json.dumps(command)
+        applied = apply_task_move(self.project, frozen)
+        self.assertEqual(applied.get("applied"), 1, applied)
+        self.assertEqual(apply_task_move(self.project, frozen), applied)
+        saved = revision_schedule(self.project, applied["scheduleRevisionId"])
+        for phase in ("stored", "recalculated"):
+            previous = {row["uniqueId"]: row["progress"] for row in self.original[phase]["model"]["tasks"]}
+            current = {row["uniqueId"]: row["progress"] for row in saved[phase]["model"]["tasks"]}
+            self.assertEqual(current[10], previous[10])
+            self.assertEqual(current[9], {"workMinutes": 0, "actualWorkMinutes": 0, "percentWorkComplete": 0,
+                                         "percentComplete": 0, "actualDates": {"start": None, "finish": None}})
+            self.assertEqual(current[12], {**previous[10], "percentComplete": 25})

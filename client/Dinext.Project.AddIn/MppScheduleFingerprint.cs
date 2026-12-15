@@ -67,16 +67,18 @@ namespace Dinext.Project.AddIn
             var moving = moveSummaries != null;
             WriteValues(writer, task.UniqueID, moving ? null : (object)task.OutlineLevel, moving ? null : wbs,
                 task.Manual, moving ? null : (object)task.Summary,
-                task.Milestone, task.Active, task.Type, task.EffortDriven,
+            summaryMoved ? null : (object)task.Milestone, task.Active, task.Type, task.EffortDriven,
                 datesMove ? null : task.StartText, datesMove ? null : task.FinishText,
                 durationChanges ? null : task.DurationText,
                 datesMove ? null : (object)task.ScheduledStart, datesMove ? null : (object)task.ScheduledFinish,
                 durationChanges ? null : (object)task.ScheduledDuration,
-                task.Deadline, task.Stop, task.Resume, task.ActualStart, task.ActualFinish,
+            task.Deadline, summaryMoved ? null : (object)task.Stop, summaryMoved ? null : (object)task.Resume,
+            summaryMoved ? null : (object)task.ActualStart, summaryMoved ? null : (object)task.ActualFinish,
                 summaryRollsUp ? null : (object)task.ActualDuration, durationChanges ? null : (object)task.RemainingDuration,
-                addition == null ? task.RemainingWork : addition.NormalizeWork(task, remaining: true),
+            summaryMoved ? null : addition == null ? task.RemainingWork : addition.NormalizeWork(task, remaining: true),
                 task.OvertimeWork, task.ActualOvertimeWork,
-                summaryRollsUp ? null : (object)task.PercentComplete, task.PercentWorkComplete, task.Priority, task.LevelingDelay,
+            summaryRollsUp ? null : (object)task.PercentComplete, summaryMoved ? null : (object)task.PercentWorkComplete,
+            task.Priority, task.LevelingDelay,
                 task.PreleveledStart, task.PreleveledFinish, task.LevelingCanSplit, task.LevelIndividualAssignments);
             WriteBaselines(writer, task, "Start", "Finish", "Duration", "Work", "Cost");
 

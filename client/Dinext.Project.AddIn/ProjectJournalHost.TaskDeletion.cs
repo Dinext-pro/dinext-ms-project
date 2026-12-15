@@ -156,7 +156,8 @@ namespace Dinext.Project.AddIn
             return receipt;
         }
 
-        private PlanCheckpoint CreateDeletionCandidate(TaskDeletionEntry pending, string path)
+        private PlanCheckpoint CreateDeletionCandidate(TaskDeletionEntry pending, string path,
+            Action<MSP.Project> verifyNativeDraft = null)
         {
             var binding = RemainingTaskBinding(pending);
             CopyStructuralSource(planPath, path, pending.OriginalSha256);
@@ -184,6 +185,8 @@ namespace Dinext.Project.AddIn
                     projectedCalendar = MppCalendarFingerprint.Capture(application.ActiveProject, pending.TaskUid);
                     projectedMetadata = ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject, pending.TaskUid);
                     expectedFingerprint = before.FingerprintAfterDeletion(binding.TaskIds, binding.Types, pending.TaskUid);
+                    if (!ProjectJournalView.IsSinglePane(application.ActiveWindow))
+                        guard.ApplyPrimaryView(MSP.PjViewScreen.pjGantt);
                     before.DeleteNativeTask(pending.TaskUid, () => deleting = true);
                     if (deleting)
                         throw new IOException("Project не подтвердил событие удаления выбранной задачи.");
@@ -195,6 +198,7 @@ namespace Dinext.Project.AddIn
                     if (after.FingerprintAfterDeletion(binding.TaskIds, binding.Types) != expectedFingerprint ||
                         ManagedMppDocument.CaptureStructuralMetadata(application.ActiveProject) != projectedMetadata)
                         throw new InvalidDataException("При удалении Project изменил данные оставшихся задач.");
+                    verifyNativeDraft?.Invoke(application.ActiveProject);
                     saving = after;
                     checkpoint = after.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), after.Capture().Fingerprint));
                     saving = null;

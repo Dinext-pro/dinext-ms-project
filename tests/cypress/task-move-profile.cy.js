@@ -8,7 +8,7 @@ describe('Task move policy in a managed Project profile', () => {
     cy.request({
       method: 'POST',
       url: '/api/method/login',
-      body: {usr: Cypress.env('profileAdmin'), pwd: Cypress.env('password')},
+      body: {usr: Cypress.env('profileAdmin') || 'msp-profile-admin@example.test', pwd: Cypress.env('password')},
       log: false,
     });
     cy.intercept('GET', '**/dinext_msproject.api.profiles.catalog*').as('catalog');

@@ -30,10 +30,17 @@ _EXTRACTED = ("compatibility_review_required", "unsupported_model", "schedule_re
 
 
 def decode_source(content: str, filename: str, expected_sha256: str, *, max_bytes: int) -> bytes:
-    if not _valid_line(filename) or any(c in filename for c in ("/", "\\")) or not filename.lower().endswith(".mpp"):
-        raise ExchangeError("invalid_source_name", 422)
+    raw = decode_upload(content, filename, max_bytes=max_bytes)
     if not isinstance(expected_sha256, str) or not _HASH.fullmatch(expected_sha256):
         raise ExchangeError("invalid_source_digest", 422)
+    if not hmac.compare_digest(sha256(raw).hexdigest(), expected_sha256):
+        raise ExchangeError("source_digest_mismatch", 422)
+    return raw
+
+
+def decode_upload(content: str, filename: str, *, max_bytes: int) -> bytes:
+    if not _valid_line(filename) or any(c in filename for c in ("/", "\\")) or not filename.lower().endswith(".mpp"):
+        raise ExchangeError("invalid_source_name", 422)
     if not isinstance(content, str) or not content:
         raise ExchangeError("source_required", 422)
     if len(content) > 4 * ((max_bytes + 2) // 3):
@@ -44,8 +51,6 @@ def decode_source(content: str, filename: str, expected_sha256: str, *, max_byte
         raise ExchangeError("invalid_source_encoding", 422) from error
     if len(raw) > max_bytes:
         raise ExchangeError("source_too_large", 413)
-    if not hmac.compare_digest(sha256(raw).hexdigest(), expected_sha256):
-        raise ExchangeError("source_digest_mismatch", 422)
     return raw
 
 
@@ -355,10 +360,11 @@ def review(extracted: dict, profile: dict, worker_bindings: dict, *, compatibili
         return {"status": status, "issues": [_issue(status, "source", source=detail or None)]}, {}
     _require(status in _EXTRACTED and extracted.get("readOnly") is True)
     text_fields = {"taskText", "taskText8"} & extracted.keys()
+    return_fields = {"returnReference"} & extracted.keys()
     _require(len(text_fields) <= 1)
     _record(extracted, "schemaVersion", "status", "sourceSha256", "format", "nativeFormat", "reader", "readOnly",
             "authorVersion", "onOpen", "recalculated", "issues", "scheduleDifferences", "inspectionCopyUnchanged",
-            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult", *text_fields)
+            "calculationBeforeOpen", "calculationAfterOpen", "failure", "hResult", *text_fields, *return_fields)
     _require(isinstance(extracted["nativeFormat"], str) and bool(_NATIVE_FORMAT.fullmatch(extracted["nativeFormat"]))
              and isinstance(extracted["format"], str) and extracted["format"].lower() in ("msproject.mpp14", "msproject.mpp.14"))
     _require(extracted["inspectionCopyUnchanged"] is True and extracted["calculationBeforeOpen"] == "manual"

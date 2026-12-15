@@ -85,7 +85,7 @@ namespace Dinext.Project.AddIn
 
         private (PlanCheckpoint Checkpoint, string Command) CreateDurationCandidate(string path, Guid batchId,
             string sourcePath, ProjectJournalConnection binding, PlanCheckpoint source, string digest,
-            ManagedPlanSnapshot snapshot, int uid, int minutes)
+            ManagedPlanSnapshot snapshot, int uid, int minutes, Action<MSP.Project> verifyNativeDraft = null)
         {
             CopyStructuralSource(sourcePath, path, digest);
             var editing = false;
@@ -135,6 +135,7 @@ namespace Dinext.Project.AddIn
                         projections.Add(application.FieldConstantToFieldName(field), (summary.GetField(field), originalValues[field]));
                     linkedSummary = projections;
                     expectedCommand = FreezeDuration(candidate, projection, snapshot, batchId, taskId, minutes, metadata, linkedSummary);
+                    verifyNativeDraft?.Invoke(plan);
                     saving = candidate;
                     checkpoint = candidate.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), candidate.Capture().Fingerprint));
                     saving = null;

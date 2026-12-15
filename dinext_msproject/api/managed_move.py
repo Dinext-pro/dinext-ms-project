@@ -22,6 +22,9 @@ _INTENT_FIELDS = {
 }
 _COMMAND_FIELDS = {"intent", "previewToken", "validUntil", "summaryChanges"}
 _SUMMARY_FIELDS = {"taskId", "percentComplete", *mpp_import._SCHEDULE}
+_SUMMARY_PROGRESS_FIELDS = {
+    "taskId", "workMinutes", "actualWorkMinutes", "percentWorkComplete", "actualStart", "actualFinish", "milestone",
+}
 _ORDER_FIELD = "custom_tree_order"
 _MAX_COMMAND_LENGTH = 2 * 1024 * 1024
 
@@ -111,7 +114,8 @@ def apply_task_move(project_id: str, command: str) -> dict:
                 raise exchange.ExchangeError("preview_changed", 409)
 
             try:
-                projected = mpp_move.apply(context.schedule, context.move, request["summaryChanges"])
+                projected = mpp_move.apply(context.schedule, context.move, request["summaryChanges"],
+                                           request["summaryProgress"])
             except exchange.ExchangeError as error:
                 raise exchange.ExchangeError("move_schedule_unverified", 422) from error
             expected, dates = _native_updates(context, projected, intent)
@@ -167,7 +171,7 @@ def _read_command(command: str) -> tuple[dict, str]:
         digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
     except (ValueError, RecursionError) as error:
         raise invalid from error
-    if (not isinstance(request, dict) or request.keys() != _COMMAND_FIELDS
+    if (not isinstance(request, dict) or request.keys() not in (_COMMAND_FIELDS, _COMMAND_FIELDS | {"summaryProgress"})
             or not _is_digest(request["previewToken"]) or type(request["validUntil"]) is not int
             or request["validUntil"] <= 0):
         raise invalid
@@ -184,6 +188,27 @@ def _read_command(command: str) -> tuple[dict, str]:
             raise invalid
         by_task[task_id] = row
     request["summaryChanges"] = by_task
+    progress = request.get("summaryProgress", [])
+    if not isinstance(progress, list) or len(progress) > mpp_import._MAX_ROWS:
+        raise invalid
+    by_task = {}
+    for row in progress:
+        if not isinstance(row, dict) or row.keys() != _SUMMARY_PROGRESS_FIELDS:
+            raise invalid
+        task_id = exchange._identifier(row["taskId"], "invalid_task_id")
+        work, actual, percent = (row[key] for key in ("workMinutes", "actualWorkMinutes", "percentWorkComplete"))
+        if (task_id in by_task or not all(type(value) is int for value in (work, actual, percent))
+                or not 0 <= actual <= work <= 2147483647 or not 0 <= percent <= 100
+                or type(row["milestone"]) is not bool):
+            raise invalid
+        try:
+            start, finish = (mpp_import._date(row[key]) for key in ("actualStart", "actualFinish"))
+        except exchange.ExchangeError as error:
+            raise invalid from error
+        if finish is not None and (start is None or finish < start):
+            raise invalid
+        by_task[task_id] = row
+    request["summaryProgress"] = by_task
     return request, digest
 
 

@@ -7,18 +7,129 @@
 
 <hr>
 
-<p align="center">Integration of Dinext project schedules with Microsoft Project Desktop. The development branch provides a task exchange API and a native MPP compatibility probe.</p>
+<p align="center">Export a Dinext schedule to MPP and preview an MPP import from the task tree. The current workflow was verified on Microsoft Project Desktop 2019.</p>
 
 <p align="center">
-  <img src="docs/assets/readme/overview.png" alt="Dinext project management context. The integration is in development." width="960">
+  <img src="docs/assets/readme/overview.png" alt="MS Project menu in the Dinext task tree with export and import commands." width="960">
 </p>
-<p align="center"><sub>Project management in Dinext. The integration is in development.</sub></p>
+<p align="center"><sub>MS Project menu in the Dinext task tree with export and import commands.</sub></p>
 
 <p align="center">
   <a href="https://dinext.pro">Website</a> · <a href="https://docs.dinext.ru">Documentation</a>
 </p>
 
-## Development
+## 📖 Overview
+
+`dinext_msproject` connects the Dinext task tree to Microsoft Project Desktop. The current file exchange exports the visible project schedule and imports an MPP into an empty draft project. Dinext creates standard Task documents and keeps the original file and the minute-level schedule so it can re-export the supported Project data.
+
+## ✨ Features
+
+- Export the current schedule from the task tree in one request under the user's OAuth session.
+- Preview one MPP before importing. Project 2019 checks the file and reports differences between its saved and recalculated values.
+- Use a published profile for the project type or the site-wide default. Site administrators can enable the optional Windows installer command.
+- Use the optional Project add-in for supported managed edits and the offline journal.
+
+## ✅ Requirements
+
+- Frappe and ERPNext v15 on a bench with Python 3.10 or later.
+- A licensed Microsoft Project Desktop 2019 installation in an interactive Windows session and the Desktop Probe reachable from the site. Use the package matching the installation architecture. The current file exchange was verified on Project 2019.
+- The user needs the site's applicable Project and Task permissions. The site needs published profiles for initial import and internal export.
+
+## 🚀 Installation
+
+From the bench directory, set `DINEXT_SITE` to the target site and run the following commands. The branch below contains the implementation described here.
+
+```bash
+bench get-app --branch feat/dinext_ms_project https://github.com/Dinext-pro/dinext-ms-project.git
+bench --site "$DINEXT_SITE" install-app dinext_msproject
+bench build --app dinext_msproject
+bench --site "$DINEXT_SITE" clear-cache
+```
+
+Configure the Windows probe, the site's Frappe OAuth client and the published profiles as described below. Sign in and open a project's task tree to verify that the **MS Project** menu is available.
+
+## 🛠️ Usage
+
+1. In a project's task tree, choose **MS Project → Export to MPP** to download its current schedule. Dinext uses the current user's permissions and returns the verified MPP. If the project and its company have no holiday list, the export uses a standard working week and preserves the recorded dates.
+2. To import the first schedule, select an existing empty draft project and choose **MS Project → Import from MPP**. Select one `.mpp` file, review the preview and confirm. If several profiles apply, the dialog displays the default and the other available profile names.
+3. To update an existing schedule, export its current MPP with an account that can edit the full project. Edit and save the file in Microsoft Project, then choose **MS Project → Import from MPP** in the original project. Review the proposed changes and choose **Apply MPP changes**. If the preview finds a conflict, it blocks the update. Export the current schedule again and reconcile the edits before retrying. The file exchange keeps existing task IDs and protects record deletions, baseline and actuals.
+4. With the site's installer command enabled, choose **MS Project → Download add-in**. Open the complete verified MPP after installation, choose **Dinext → Link MPP** in Project and sign in. The add-in finds the project and applies its published managed-plan profile. One installer is built for Desktop 2019, 2021 and 2024. Acceptance of this file exchange covers 2019.
+
+## 🔧 Configuration
+
+| Site setting | Purpose |
+|---|---|
+| `ms_project_show_addin_download` | Shows **Download add-in** in the task tree when set to `1`. The default is `0`. Allow the user to reload Desk after changing the setting. |
+| `ms_project_2019_probe` | Absolute path on the site host to `Dinext.Project.DesktopProbe.exe`. In the WSL setup, the host launches the probe in the licensed interactive Windows session. |
+| `ms_project_2019_interop_socket` | Optional WSL interop socket for the site launcher. Set it only where WSL requires an explicit socket. |
+| `ms_project_mpp_oauth_client` | Identifier of the site's Frappe OAuth client for file exchange. Configure its registered redirect URI for the site and include the `mpp-export` scope. Users authorize through their own accounts and PKCE. |
+
+Enable the installer menu item on the selected site.
+
+```bash
+bench --site "$DINEXT_SITE" set-config ms_project_show_addin_download 1 --parse
+bench --site "$DINEXT_SITE" clear-cache
+```
+
+Set the value to `0` to hide the command. The signed installer and its release manifest are stored under `private/dinext_msproject/add-in` on that site. The menu reads the visibility flag from Frappe's Desk boot configuration.
+
+Profiles reuse standard Project Type, Task and Worker records where those features apply. Publish the default `initial-import` and `internal-export` profiles in **MS Project Profiles**. The file-only importer handles the native schedule fields listed below. It blocks a profile that requires custom column data which the file route does not extract. The managed add-in and diagnostic APIs have their own supported mappings.
+
+The Desk commands and installer have English and Russian labels. The VSTO ribbon and journal currently use Russian text.
+
+## 📦 Technologies
+
+Frappe and ERPNext provide Desk, Task documents and OAuth. The Python application reads profiles, checks permissions and validates the schedule. A .NET 8 Windows probe reads and writes MPP through Project Desktop. The VSTO add-in runs on .NET Framework 4.8 and uses a .NET Standard protocol, sync client and SQLite journal.
+
+## 📄 Documentation
+
+- [Integration specification and acceptance evidence](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration)
+- [Accepted file exchange on Project 2019](https://github.com/Dinext-pro/dinext-docs/blob/docs/openspec/changes/add-ms-project-integration/evidence/windows-project-2019/mpp-performance-2019.md)
+- [Repository guidance](AGENTS.md)
+
+### Standard MPP field mapping
+
+The table covers export, first import into an empty project and return of changes from the task tree. The **minute schedule** is the stored Microsoft Project model in `MS Project Schedule Revision`. It keeps fields that the day-level Task projection cannot represent.
+
+| Microsoft Project | Dinext | Export to MPP | Import from MPP |
+|---|---|---|---|
+| Task Name | `Task.subject` | Uses the current authorized name. | Sets the name on initial import and updates the matched task after checking for conflicts on return. |
+| Unique ID and WBS | `Task.name`, task order and the minute schedule's UID map | Writes Project identifiers for the exported rows. The WBS can be rebuilt for the visible tree. | Records the source UID, order and WBS. Return matches the existing Task IDs and can add new rows. |
+| Outline, Summary and Milestone | `Task.parent_task`, `is_group`, `is_milestone` | Builds the hierarchy, summary rows and milestones. | Creates or updates the tree, summary rows and milestones within Frappe's task rules. |
+| Start and Finish | `Task.exp_start_date`, `exp_end_date` and the minute schedule | Uses verified minute values when available. For a Desk schedule stored by day, writes dates with the applicable calendar. | Writes calendar dates to Task and retains the minute values. An accepted manual summary may show its latest child finish in Desk. |
+| Duration, Task Mode, Task Type, Effort Driven | Minute schedule | Reuses the recorded settings when available. A day-level export can use manual scheduling to preserve dates. | Retains settings in the minute schedule. Project Task Type is the scheduling mode, such as Fixed Duration. Dinext `Task.type` is a separate business classification. |
+| Predecessors, dependency type and lag | `Task Relation.predecessor`, `type`, `buffer_days` when available, and the minute schedule | Exports representable active relations or the verified minute links. Day buffers use the schedule's working minutes per day. | Retains supported signed lags in the minute schedule. Initial import projects a fully representable zero-lag graph. Return updates changed links that the native relation table can represent. |
+| Project, task and resource calendars and exceptions | `Project.holiday_list` or `Company.default_holiday_list`, and the minute schedule | Uses calendar data from the minute schedule or the site's applicable holiday list and working week. | Stores the MPP calendars in the minute schedule. The selected project's holiday list stays in use for Desk. |
+| Resource, Units, Work and Actual Work | Minute schedule and an optional binding to `Worker` | Reuses visible, verified MPP resources and assignments. The day-level Desk export does not turn workload entries into Project assignments. | Retains assignment values in the minute schedule and accepts an authorized Worker match or an external resource. Initial import does not create workload rows. |
+| Constraint Type, Constraint Date and Deadline | Minute schedule | Exports the stored supported values. | Retains the supported values for re-export and validation. |
+| Baseline, Actual Start/Finish, progress and Status Date | Minute schedule and private source MPP | Uses verified values allowed by the export scope. | Stores supported values on initial import. Return protects the baseline and actuals and retains the status date. Accepted additional baselines stay in the original MPP. |
+| Custom fields | Published profile in a supported exchange path | Uses the contract of the selected supported path. | The single-file import uses native schedule fields. Verify custom mappings for the diagnostic or managed workflow that supports them. |
+
+## 🗂️ Repository Structure
+
+| Path | Purpose |
+|---|---|
+| `dinext_msproject/` | Frappe application, API, Desk assets, profiles, DocTypes, translations and Python tests. |
+| `client/Dinext.Project.DesktopProbe/` | Windows MPP inspection, writing and verification. |
+| `client/Dinext.Project.AddIn/` | VSTO add-in for Project Desktop. |
+| `client/Dinext.Project.Protocol/` and `client/Dinext.Project.Sync/` | Shared contracts, client and change journal. |
+| `installer/` | Windows add-in packaging. |
+| `tests/` and `tools/` | Browser, protocol and native Windows checks and utilities. |
+| `docs/assets/readme/`, `.github/workflows/` and `openspec/config.yaml` | README media, CI and the central OpenSpec Store pointer. |
+
+## 🔗 Flow Chart
+
+```mermaid
+flowchart LR
+    Tree["Dinext task tree"] -->|"Export to MPP"| Export["Permission check and current schedule"]
+    Export --> Probe["Project 2019 probe"]
+    Probe -->|"Verified file"| File["MPP"]
+    File -->|"Import from MPP"| Import["Automatic inspection and preview"]
+    Import -->|"Apply MPP changes"| Tree
+    Import -->|"Confirm"| Draft["Standard tasks and private source in the empty draft"]
+```
+
+## 🧪 Development checks
 
 The Frappe app is `dinext_msproject`. The V1 API reads the tasks a caller is allowed to see and accepts task title changes through standard Task saves with version checks. A repeated request returns its original receipt. The portable C# client targets .NET Standard 2.0 for use from a .NET Framework add-in.
 
@@ -94,6 +205,8 @@ python tools/verify_desktop_matrix.py pair-*.json
 
 Run `Dinext.Project.DesktopProbe.exe inspect 2019 source.mpp inspection.json` in the interactive Project session. The probe identifies a renamed format, damaged container, unsupported MPP format or password protection before asking Project to open the file. Exit code 3 means the probe rejected the source. The report records the reason.
 
+For a candidate, the probe opens a read-only temporary copy with automatic calculation disabled and records task dates before and after an explicit calculation. The local JSON report leaves the authoring edition undetermined and asks for compatibility review.
+
 ### Project 2019 development checks
 
 `write-f14` creates the synthetic schedule used to check links, signed minute lags, calendars, constraints, resources and progress. `verify-f14` opens a copy and records dates before calculation, after calculation and after editing and reopening. It reports derived fields that differ before calculation.
@@ -107,13 +220,9 @@ Dinext.Project.DesktopProbe.exe export-schedule 2019 frozen-schedule.json plan.m
 Dinext.Project.DesktopProbe.exe export-contractor 2019 frozen-contractor.json contractor.mpp contractor-report.json
 ```
 
-`extract` produces the review input for `api.mpp.preview_import`. The server binds confirmation to the source hash, current permissions and the published profile. For flat unscheduled tasks, any dates supplied by the site require `accept_default_dates`. To import a supported hierarchy and day-level schedule into native tasks, pass `schedule_projection: true` to both preview and commit. The revision retains the minute-resolution source schedule and reports the limits of the native Task projection.
-
-Open the project task tree and click **Export MPP** to download the current saved schedule. **MPP export options** lets you select a saved revision or request a contractor copy according to your permissions. Dinext uses the signed-in user's OAuth session and verifies new files with Project 2019 before delivery.
-
-Download the Windows installer from **Actions → Download add-in for Project 2019** in the same task tree. After installing, open the internal MPP in Project, select **Dinext → Link MPP**, and sign in through Dinext. The add-in identifies the project and applies its published managed-plan profile.
-
 ### Diagnostic and compatibility export APIs
+
+These routes are used by diagnostic and compatibility workflows. The task-tree commands use the automatic checks and the site OAuth client documented above.
 
 `api.mpp_export.start_schedule_export` accepts the project, request ID, schedule revision ID, source revision, and optional internal export profile. Save the returned `manifest` as UTF-8 and check it against `manifestSha256`. The native writer builds a fresh plan, reopens it read-only, recalculates, and checks the schedule before it moves the MPP to the requested path. Its report identifies the frozen revision and hashes the manifest and the resulting MPP. If a Desk edit supersedes the revision, the export API rejects it. `api.mpp_export.start_draft_export` freezes task names for the separate unscheduled draft route.
 
@@ -139,11 +248,9 @@ Each result records the tested native command, the cancellation events, and the 
 
 Run the SQLite journal and managed transport tests with `dotnet test tests/Dinext.Project.Sync.Tests --configuration Release`.
 
-For a candidate, the probe opens a read-only temporary copy with automatic calculation disabled and records task dates before and after an explicit calculation. The local JSON report leaves the authoring edition undetermined and asks for compatibility review.
-
 Project compatibility, VSTO edit guards and application workflows are tracked in the central [OpenSpec change](https://github.com/Dinext-pro/dinext-docs/tree/docs/openspec/changes/add-ms-project-integration).
 
-### Dinext development rules
+## 🤝 Contributing
 
 Register the sibling `dinext-docs` OpenSpec Store and follow the repository `AGENTS.md`. Work flows from `feat/dinext_ms_project` to `develop` and through a release branch to `main`. Use [the Dinext development policy](https://github.com/Dinext-pro/dinext-docs/blob/docs/process/development-management/github-development-workflow.md) for the repository rulesets. Set `DINEXT_DEVELOPMENT_POLICY_SHA` to an approved Dinext policy commit containing the registry entry. `Dinext validation` runs the app suite and Desktop contract tests. Native Project checks run separately on the agreed Windows builds.
 

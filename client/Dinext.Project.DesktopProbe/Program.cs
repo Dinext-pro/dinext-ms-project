@@ -18,6 +18,8 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["watch-exchange-window", var owner, var window, var marker] && OperatingSystem.IsWindows())
+            return ExchangeProjectWindow.Watch(owner, window, marker);
         if (args is ["working-content-sha256", var path] && OperatingSystem.IsWindows())
             return PrintWorkingContentSha256(path);
 
@@ -52,9 +54,16 @@ internal static partial class Program
         {
             return Run(args, edition, taskTextSlot);
         }
+        catch (ProjectExchangeBusyException error)
+        {
+            Console.Error.WriteLine(error.Message);
+            ProbeTiming.Failure(error);
+            return 4;
+        }
         catch (Exception error)
         {
             Console.Error.WriteLine(error);
+            ProbeTiming.Failure(error);
             return 1;
         }
     }

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Web.Script.Serialization;
 using MSP = Microsoft.Office.Interop.MSProject;
 
@@ -17,18 +19,38 @@ internal static partial class ManagedJournalSmoke
         int Minutes(MSP.Task task) => Convert.ToInt32(task.Duration, CultureInfo.InvariantCulture);
         string SavedContent() => (string)Call(service, "SavedDurationContentDigest");
         DateTime LocalTime(string date) => DateTime.ParseExact(date, "s", CultureInfo.InvariantCulture);
+        void NativeSave()
+        {
+            app.StatusBar = false;
+            try { app.FileSave(); }
+            catch (COMException) { }
+        }
+        bool WaitForSave(Func<bool> completed)
+        {
+            var timeout = Stopwatch.StartNew();
+            do
+            {
+                if (Ready(completed))
+                    return true;
+                Thread.Sleep(100);
+            } while (timeout.Elapsed < TimeSpan.FromSeconds(45));
+            return false;
+        }
         Call(service, "ShowGantt");
         if (mode == "working-duration-seed")
         {
             Check((string)Call(service, "Open") == "Unchanged" && Minutes(Find(title)) == 480,
                 "the issued MPP bound using the personal OAuth identity and saved its checkpoint", proof);
             var bytes = ReadSavedBytes(path);
-            try { Find(title).Duration = 540; }
-            catch (COMException) { }
-            try { app.FileSave(); }
-            catch (COMException) { }
-            Check(bytes.SequenceEqual(ReadSavedBytes(path)),
-                "a native duration write outside the journal did not change the saved MPP", proof);
+            var task = Find(title);
+            var number = task.Number1;
+            task.Number1 = number + 1.2345f;
+            task.Name = title + " (native edit)";
+            Check(task.Number1 != number, "Project changed the protected custom number in the open plan", proof);
+            NativeSave();
+            Check(WaitForSave(() => app.StatusBar is string status && !string.IsNullOrWhiteSpace(status)) &&
+                (string)Call(service, "States") == "" && bytes.SequenceEqual(ReadSavedBytes(path)),
+                "the protected custom number and accompanying title edit did not change the saved MPP or journal", proof);
             return;
         }
 
@@ -66,9 +88,12 @@ internal static partial class ManagedJournalSmoke
             Check(app.EditGoTo(ID: Find(title).ID) && app.SelectRow(),
                 "selected the scheduled predecessor in the Project task table", proof);
             var minutes = mode == "working-duration-stage-720" ? 720 : 960;
-            Check((string)Call(service, "ChangeSelectedDuration", minutes) == "" &&
-                (string)Call(service, "PendingDurationState") == "CandidateSaved" && Minutes(Find(title)) == 480,
-                "Project recalculated, saved and reopened an offline candidate and kept the confirmed checkpoint", proof);
+            Find(title).Duration = minutes;
+            Check(Minutes(Find(title)) == minutes, "the native Project duration edit changed the open schedule", proof);
+            NativeSave();
+            Check(WaitForSave(() => (string)Call(service, "PendingDurationState") == "CandidateSaved") &&
+                Minutes(Find(title)) == 480,
+                "native Save queued the checked offline schedule and kept the confirmed checkpoint (" + app.StatusBar + ")", proof);
             return;
         }
 
@@ -107,6 +132,26 @@ internal static partial class ManagedJournalSmoke
         Check((string)Call(service, "RefreshOnline") == "Unchanged" && (string)Call(service, "PendingDurationState") == "",
             "a personal OAuth receipt authorized installation of the saved candidate", proof);
         CheckResult(960);
+        if (config.TryGetValue("CheckNativeTaskLifecycle", out var verifyTaskLifecycle) && Equals(verifyTaskLifecycle, true))
+        {
+            const string newTaskTitle = "Native Project task for acceptance";
+            var task = app.ActiveProject.Tasks.Add(newTaskTitle);
+            task.Manual = true;
+            var uid = task.UniqueID;
+            NativeSave();
+            Check(WaitForSave(() => (string)Call(service, "PendingTaskCreationState") == "CandidateSaved"),
+                "saving the task created in Project queued a checked candidate (" + app.StatusBar + ")", proof);
+            Check((string)Call(service, "RefreshOnline") == "Unchanged" && Find(newTaskTitle).UniqueID == uid,
+                "a personal receipt installed the task created in Project", proof);
+
+            Find(newTaskTitle).Delete();
+            NativeSave();
+            Check(WaitForSave(() => (string)Call(service, "PendingTaskDeletionState") == "CandidateSaved"),
+                "saving the task deleted in Project queued a checked candidate (" + app.StatusBar + ")", proof);
+            Check((string)Call(service, "RefreshOnline") == "Unchanged" &&
+                app.ActiveProject.Tasks.Cast<MSP.Task>().All(row => row?.UniqueID != uid),
+                "a personal receipt installed the schedule after the native task deletion", proof);
+        }
 
         void CheckResult(int minutes)
         {

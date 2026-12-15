@@ -33,8 +33,8 @@ namespace Dinext.Project.AddIn
         internal void VerifyStructuralSource(PlanCheckpoint expected)
         {
             VerifySavedCheckpoint(expected);
-            if (!project.Saved && CaptureStructuralMetadata(project) != ReadSavedPlan(saved => CaptureStructuralMetadata(saved)))
-                throw new InvalidOperationException("Сохраните или откройте заново рабочий MPP перед изменением состава задач.");
+            if (!project.Saved)
+                VerifyUnchangedNativeMetadata();
         }
 
         internal static string CaptureStructuralMetadata(MSP.Project plan, int? excludedUid = null,

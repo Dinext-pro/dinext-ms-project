@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
@@ -14,6 +15,15 @@ internal sealed record ScheduleWriteReport(int SchemaVersion, string Kind, Guid 
 
 internal static class ScheduleVerification
 {
+    [SupportedOSPlatform("windows")]
+    public static bool IsProject2019Installed()
+    {
+        var registryView = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Default;
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, registryView);
+        using var office = machine.OpenSubKey(@"SOFTWARE\Microsoft\Office\ClickToRun\Configuration");
+        return HasSingle2019Edition(office?.GetValue("ProductReleaseIds") as string);
+    }
+
     public static bool HasSingle2019Edition(string? installedProducts)
     {
         var products = installedProducts?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -67,12 +77,17 @@ internal static partial class Program
             ? "DINEXT_MPP_VERIFIER_PRIVATE_KEY_PATH"
             : "DINEXT_MPP_INTERNAL_VERIFIER_PRIVATE_KEY_PATH");
         using var signer = string.IsNullOrWhiteSpace(keyPath) ? null : RSA.Create();
+        var returnReference = Environment.GetEnvironmentVariable("DINEXT_MPP_RETURN_REFERENCE");
+        var returnPath = Environment.GetEnvironmentVariable("DINEXT_MPP_RETURN_BASELINE_PATH");
+        if (returnReference is not null || returnPath is not null)
+        {
+            if (contractor || signer is null || !Guid.TryParseExact(returnReference, "N", out _) || returnPath is null)
+                throw new ArgumentException("A return reference requires a verified internal export and a baseline path.");
+            RequireNew(returnPath);
+        }
         if (signer is not null)
         {
-            var registryView = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Default;
-            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, registryView);
-            using var office = machine.OpenSubKey(@"SOFTWARE\Microsoft\Office\ClickToRun\Configuration");
-            if (!ScheduleVerification.HasSingle2019Edition(office?.GetValue("ProductReleaseIds") as string))
+            if (!ScheduleVerification.IsProject2019Installed())
                 throw new InvalidDataException("The verification station must have a single Project 2019 Click-to-Run edition.");
             signer.ImportFromPem(File.ReadAllText(keyPath!));
             if (signer.KeySize < 2048)
@@ -84,17 +99,22 @@ internal static partial class Program
         var scratch = Directory.CreateDirectory(Path.Combine(stagingRoot, $".dinext-schedule-{Guid.NewGuid():N}"));
         try
         {
-            var staged = Path.Combine(scratch.FullName, "schedule.mpp");
+            var staged = Path.Combine(scratch.FullName, $"schedule-{Guid.NewGuid():N}.mpp");
             DesktopVersion? writer = null;
             string nativeFormat;
             byte[]? verifiedArtifact;
+            MppSourceSnapshot? returnBaseline;
             try
             {
-                using var desktop = ProjectDesktop.Start();
+                var timing = new ProbeTiming();
+                using var desktop = ProjectDesktop.Start(allowOpenProject: !contractor);
                 writer = desktop.Version(edition);
-                (nativeFormat, verifiedArtifact) = desktop.WriteAndVerifySchedule(staged, manifest, captureVerifiedArtifact: signer is not null);
+                timing.Mark("start-project");
+                (nativeFormat, verifiedArtifact, returnBaseline) = desktop.WriteAndVerifySchedule(
+                    staged, manifest, captureVerifiedArtifact: signer is not null, returnReference: returnReference);
             }
-            catch (Exception error) when (ProjectDesktop.IsReadFailure(error))
+            catch (Exception error) when (ProjectDesktop.IsReadFailure(error) &&
+                error is not ProjectExchangeBusyException && error.Message != ProjectDesktop.BusyMessage)
             {
                 var mismatch = error as ScheduledMppMismatch;
                 var failure = error is InvalidDataException or ScheduledMppMismatch
@@ -105,6 +125,7 @@ internal static partial class Program
                     DifferenceFields = mismatch?.Fields, ProjectStartOffsetMinutes = mismatch?.ProjectStartOffsetMinutes,
                     ProjectFinishOffsetMinutes = mismatch?.ProjectFinishOffsetMinutes });
                 Console.Error.WriteLine(failure);
+                ProbeTiming.Failure(error);
                 return 3;
             }
 
@@ -118,6 +139,10 @@ internal static partial class Program
                 signature = ScheduleVerification.Sign(signer, manifest.RevisionId, manifestSha256, artifactSha256,
                     nativeFormat, writer, contractor);
             }
+            if (!contractor && verifiedArtifact is not null)
+                WriteWorkingDigest(verifiedArtifact);
+            if (returnPath is not null)
+                Save(returnPath, returnBaseline ?? throw new InvalidDataException("Project did not return a verified baseline."));
             var stagedReport = Path.Combine(scratch.FullName, "schedule-report.json");
             Save(stagedReport, new ScheduleWriteReport(ScheduledMpp.SchemaVersion, manifest.Kind, manifest.RevisionId,
                 manifestSha256, artifactSha256, writer, Passed: true, VerifiedReadOnly: true, ContractorFieldsVerified: contractor,
@@ -138,6 +163,25 @@ internal static partial class Program
         finally
         {
             scratch.Delete(recursive: true);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void WriteWorkingDigest(byte[] artifact)
+    {
+        var path = Environment.GetEnvironmentVariable("DINEXT_MPP_WORKING_DIGEST_PATH");
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        try
+        {
+            var digest = Dinext.Project.AddIn.MppCheckpointStorage.ReadContentDigest(artifact);
+            using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            output.Write(Encoding.ASCII.GetBytes(digest));
+        }
+        catch (Exception error) when (error is COMException or IOException or UnauthorizedAccessException
+            or InvalidDataException or CryptographicException)
+        {
+            Console.Error.WriteLine("The optional working MPP digest could not be written.");
         }
     }
 

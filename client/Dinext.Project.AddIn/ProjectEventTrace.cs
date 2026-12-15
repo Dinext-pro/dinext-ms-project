@@ -254,12 +254,6 @@ namespace Dinext.Project.AddIn
 
         internal void ApplyPrimaryView(MSP.PjViewScreen screen)
         {
-            var view = screen switch
-            {
-                MSP.PjViewScreen.pjGantt => MSP.PjViewType.pjViewGantt,
-                MSP.PjViewScreen.pjTaskSheet => MSP.PjViewType.pjViewTaskSheet,
-                _ => throw new ArgumentOutOfRangeException(nameof(screen)),
-            };
             if (allowedPrimaryView.HasValue)
                 throw new InvalidOperationException("Дождитесь смены представления.");
             var path = application.ActiveProject?.FullName;
@@ -269,16 +263,12 @@ namespace Dinext.Project.AddIn
             allowedPrimaryView = (path, screen);
             try
             {
-                application.ViewApplyEx(SinglePane: true, ApplyTo: 0, BuiltInView: view);
+                ProjectJournalView.ApplyPrimaryView(application, screen);
             }
             finally
             {
                 allowedPrimaryView = null;
             }
-
-            if (!string.Equals(application.ActiveProject?.FullName, path, StringComparison.OrdinalIgnoreCase) ||
-                !ProjectJournalView.IsSinglePane(application.ActiveWindow, screen))
-                throw new InvalidOperationException("Не удалось открыть выбранное представление в одной панели.");
         }
 
         private void BeforeViewChange(MSP.Window window, MSP.View priorView, MSP.View nextView,
@@ -298,7 +288,7 @@ namespace Dinext.Project.AddIn
                 return;
 
             info.Cancel = true;
-            Read(() => application.StatusBar = "Выберите «Диаграмма Ганта» или «Лист задач» на вкладке Dinext.");
+            Read(() => application.StatusBar = "Дождитесь завершения проверки MPP Dinext.");
         }
 
         private static MSP.Project ViewProject(MSP.Window window)

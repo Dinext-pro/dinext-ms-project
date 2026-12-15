@@ -60,7 +60,7 @@ namespace Dinext.Project.AddIn
             IReadOnlyDictionary<int, string> taskIds, string expectedCalendar = null,
             IReadOnlyDictionary<int, string> expectedTaskText = null, string expectedTaskLookup = null,
             ManagedMppTaskTypes taskTypes = null, IReadOnlyDictionary<int, string> expectedTypedTaskText = null,
-            bool protectNewSchedule = false)
+            bool protectNewSchedule = false, bool attachNativeDraft = false)
         {
             this.application = application;
             planPath = Path.GetFullPath(path);
@@ -90,16 +90,32 @@ namespace Dinext.Project.AddIn
             TaskTypes = usesTypes ? taskTypes : null;
             if (taskIds.Values.Distinct(StringComparer.Ordinal).Count() != taskIds.Count)
                 throw new ArgumentException("The journal requires a one-to-one native task mapping.", nameof(taskIds));
-            var calendarTasks = project.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
-            calendarTaskOrder = calendarTasks.Select((task, index) => (Uid: task.UniqueID, Index: index))
-                .ToDictionary(task => task.Uid, task => task.Index);
-            CalendarFingerprint = MppCalendarFingerprint.Capture(project, calendarTasks);
+            var stable = attachNativeDraft ? ReadSavedPlan(ReadDocumentContext) : ReadDocumentContext(project);
+            calendarTaskOrder = stable.Order;
+            CalendarFingerprint = stable.Calendar;
             if (expectedCalendar != null && CalendarFingerprint != expectedCalendar)
                 throw new MppCalendarChangedException();
-            calendarVerified = expectedCalendar != null || project.Saved;
-            ProtectedTaskText = usesTypes ? expectedTypedTaskText : expectedTaskText;
-            TaskLookupFingerprint = expectedTaskLookup;
-            VerifyProtectedFields();
+            calendarVerified = attachNativeDraft || expectedCalendar != null || project.Saved;
+            ProtectedTaskText = (usesTypes ? expectedTypedTaskText : expectedTaskText) ?? stable.Text;
+            TaskLookupFingerprint = expectedTaskLookup ?? stable.Lookup;
+            if (attachNativeDraft)
+            {
+                VerifyTaskText(ProtectedTaskText, stable.Text);
+                if (TaskLookupFingerprint != stable.Lookup)
+                    throw new MppTaskLookupChangedException();
+            }
+            else
+                VerifyProtectedFields();
+
+            (Dictionary<int, int> Order, string Calendar, Dictionary<int, string> Text, string Lookup) ReadDocumentContext(MSP.Project source)
+            {
+                var rows = source.Tasks.Cast<MSP.Task>().Where(task => task != null).ToArray();
+                var order = rows.Select((task, index) => (task.UniqueID, Index: index))
+                    .ToDictionary(task => task.UniqueID, task => task.Index);
+                return (order, MppCalendarFingerprint.Capture(source, rows),
+                    attachNativeDraft ? CaptureTaskText(source, TaskTypes) : null,
+                    attachNativeDraft ? CaptureTaskLookup(source) : null);
+            }
         }
 
         public bool Contains(MSP.Project candidate) =>
@@ -170,8 +186,8 @@ namespace Dinext.Project.AddIn
                 WriteValue(writer, dateChanges ? null : (object)task.Start);
                 WriteValue(writer, dateChanges ? null : (object)task.Finish);
                 WriteValue(writer, summaryMoved || duration?.IncludesDuration(uid) == true ? null : (object)task.Duration);
-                WriteValue(writer, addition == null ? task.Work : addition.NormalizeWork(task, remaining: false));
-                WriteValue(writer, task.ActualWork);
+                WriteValue(writer, summaryMoved ? null : addition == null ? task.Work : addition.NormalizeWork(task, remaining: false));
+                WriteValue(writer, summaryMoved ? null : (object)task.ActualWork);
                 WriteValue(writer, task.BaselineStart);
                 WriteValue(writer, task.BaselineFinish);
                 WriteValue(writer, task.ConstraintType);
@@ -217,12 +233,15 @@ namespace Dinext.Project.AddIn
             });
         }
 
-        internal CatalogEntry[] VerifyTaskTypeContext(ManagedPlanSnapshot snapshot)
+        internal CatalogEntry[] VerifyTaskTypeContext(ManagedPlanSnapshot snapshot, bool useSavedPlan = false)
         {
             RequireActive();
             if (TaskTypes != null)
                 return TaskTypes.CompatibleEntries(snapshot);
-            VerifyTaskTypeContext(project, taskIds, snapshot);
+            if (useSavedPlan)
+                ReadSavedPlan(saved => { VerifyTaskTypeContext(saved, taskIds, snapshot); return true; });
+            else
+                VerifyTaskTypeContext(project, taskIds, snapshot);
             return null;
         }
 
@@ -414,10 +433,11 @@ namespace Dinext.Project.AddIn
 
         public PlanCheckpoint ReadCheckpoint() => ReadCheckpoint(requireCalendar: false);
 
-        private PlanCheckpoint ReadCheckpoint(bool requireCalendar)
+        internal PlanCheckpoint ReadCheckpoint(bool requireCalendar, bool verifyProtectedFields = true)
         {
             RequireActive();
-            VerifyProtectedFields();
+            if (verifyProtectedFields)
+                VerifyProtectedFields();
             var values = MppCheckpointStorage.ReadProperties(planPath, PropertyNames);
             if (values.All(value => value == null))
             {

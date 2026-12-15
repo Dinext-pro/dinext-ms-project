@@ -23,6 +23,13 @@ except ImportError:
     FrappeTestCase = unittest.TestCase
 
 
+def signed_current_output(manifest, key, artifact=SOURCE, *, return_reference=None):
+    report = signed_output(manifest, key, artifact, internal=True)["report"]
+    if return_reference is not None:
+        report["returnBaseline"] = json.loads(manifest)["snapshot"]
+    return report, artifact, public_key(key)
+
+
 class TestDraftManifest(unittest.TestCase):
     def test_manifest_contains_only_opaque_task_ids_and_unicode_titles(self):
         from dinext_msproject.mpp_export import draft_manifest
@@ -736,6 +743,169 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             self.assertEqual(automatic_mpp_export.download(str(uuid4()), "internal-export"),
                              {"code": "mpp_oauth_required"})
 
+    def test_current_download_returns_verified_mpp_without_enqueuing(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+
+        project, _ = self.import_schedule()
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            self.assertFalse(contractor)
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            return signed_current_output(manifest, key, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"),
+              patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native) as render,
+              patch.object(frappe.db, "commit"), patch.object(frappe, "enqueue") as enqueue):
+            for _ in range(2):
+                response = automatic_mpp_export.download_current(project.name)
+                self.assertEqual(response.data, SOURCE)
+                self.assertIn("attachment;", response.headers["Content-Disposition"])
+        enqueue.assert_not_called()
+        render.assert_called_once()
+
+    def test_current_download_contains_only_authorized_rows(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+        from dinext_msproject.frappe_store import FrappeExchangeStore
+
+        plan = scheduled_plan()
+        for phase in ("onOpen", "recalculated"):
+            plan[phase]["model"]["dependencies"] = []
+        with patch(f"{__name__}.scheduled_plan", return_value=plan):
+            project, revision = self.import_schedule()
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
+        excluded = revision["taskIds"]["11"]
+        original = FrappeExchangeStore.visible_tasks
+        manifests = []
+        restricted = False
+
+        def limited(store, project_id, **kwargs):
+            rows = original(store, project_id, **kwargs)
+            return [row for row in rows if row.task_id != excluded] if restricted else rows
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            manifests.append(json.loads(manifest))
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            artifact = SOURCE + (b"restricted" if restricted else b"full")
+            return signed_current_output(manifest, key, artifact, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"), patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "probe_build", return_value=["fixture-build"]),
+              patch.object(FrappeExchangeStore, "visible_tasks", limited),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native), patch.object(frappe.db, "commit")):
+            self.assertEqual(automatic_mpp_export.download_current(project.name).data, SOURCE + b"full")
+            restricted = True
+            response = automatic_mpp_export.download_current(project.name)
+        self.assertEqual(response.data, SOURCE + b"restricted")
+        task_ids = [[row["uniqueId"] for row in manifest["snapshot"]["model"]["tasks"]] for manifest in manifests]
+        self.assertEqual(task_ids, [[9, 10, 11], [10]])
+
+    def test_current_download_reads_a_supported_native_dinext_graph(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+
+        project, first, second, _ = self.create_dinext_f02()
+        frappe.db.set_value("Task", first.name, "expected_time", 8)
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
+        names = []
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            names.extend(row["name"] for row in json.loads(manifest)["snapshot"]["model"]["tasks"])
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            return signed_current_output(manifest, key, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"), patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "probe_build", return_value=["fixture-build"]),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native), patch.object(frappe.db, "commit")):
+            response = automatic_mpp_export.download_current(project.name)
+        self.assertEqual(response.data, SOURCE)
+        self.assertEqual(names, [first.subject, second.subject])
+
+    def test_current_download_preserves_the_native_task_tree_and_weekend_dates(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+
+        project, first, second, _ = self.create_dinext_f02()
+        group = frappe.get_doc({
+            "doctype": "Task", "project": project.name, "subject": "Deployment stage", "is_group": 1,
+            "exp_start_date": "2027-03-05", "exp_end_date": "2027-03-09",
+        }).insert()
+        frappe.db.set_value("Task", first.name, {
+            "parent_task": group.name, "exp_start_date": "2027-03-06", "exp_end_date": "2027-03-06",
+        })
+        frappe.db.set_value("Task", second.name, "parent_task", group.name)
+        frappe.db.set_value("Project", project.name, {"expected_end_date": "2027-04-04", "holiday_list": None})
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
+        manifests = []
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            manifests.append(json.loads(manifest))
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            return signed_current_output(manifest, key, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"), patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "probe_build", return_value=["fixture-build"]),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native), patch.object(frappe.db, "commit")):
+            response = automatic_mpp_export.download_current(project.name)
+            repeat = automatic_mpp_export.download_current(project.name)
+            self.assertEqual(repeat.data, SOURCE)
+        self.assertNotIsInstance(response, dict, response)
+        self.assertEqual(response.data, SOURCE)
+        manifest, = manifests
+        self.assertTrue(manifest["dateOnly"])
+        snapshot = manifest["snapshot"]
+        rows = {task["name"]: task for task in snapshot["model"]["tasks"]}
+        self.assertEqual(set(rows), {group.subject, first.subject, second.subject})
+        parent = {row["taskUniqueId"]: row["parentUniqueId"] for row in snapshot["positions"]}
+        self.assertEqual(parent[rows[first.subject]["uniqueId"]], rows[group.subject]["uniqueId"])
+        self.assertTrue(rows[group.subject]["summary"])
+        self.assertEqual(rows[first.subject]["schedule"]["start"][:10], "2027-03-06")
+        self.assertEqual(rows[first.subject]["schedule"]["finish"][:10], "2027-03-06")
+        self.assertEqual(snapshot["projectFinish"][:10], "2027-03-09")
+        self.assertEqual(snapshot["model"]["dependencies"][0]["fromUniqueId"], rows[first.subject]["uniqueId"])
+
+    def test_current_download_rebuilds_if_the_graph_changes_during_verification(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+
+        project, first, _, _ = self.create_dinext_f02()
+        frappe.db.set_value("Task", first.name, "expected_time", 8)
+        profile = self.publish_profile("internal-export")
+        policy = mpp_export._schedule_export_policy(project.name, "internal-export", profile)
+        current = automatic_mpp_export.current_schedule_without_matching_revision(project.name)
+        updated = deepcopy(current.snapshot)
+        updated["model"]["tasks"][0]["name"] = "Changed while Project was verifying"
+        rendered_names = []
+
+        def read_snapshot(project_id):
+            self.assertEqual(project_id, project.name)
+            if rendered_names:
+                return current._replace(snapshot=updated, fingerprint="changed")
+            return current
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            name = json.loads(manifest)["snapshot"]["model"]["tasks"][0]["name"]
+            rendered_names.append(name)
+            artifact = SOURCE + name.encode()
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            return signed_current_output(manifest, key, artifact, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"), patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "probe_build", return_value=["fixture-build"]),
+              patch.object(mpp_export, "_schedule_export_policy", return_value=policy),
+              patch.object(automatic_mpp_export, "current_schedule_without_matching_revision", side_effect=read_snapshot),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native),
+              patch.object(frappe.db, "commit"), patch.object(frappe.db, "rollback")):
+            response = automatic_mpp_export.download_current(project.name)
+        self.assertEqual(rendered_names, [current.snapshot["model"]["tasks"][0]["name"], "Changed while Project was verifying"])
+        self.assertEqual(response.data, SOURCE + b"Changed while Project was verifying")
+
     def test_conflict_export_can_wait_for_the_project_session_to_close(self):
         from dinext_msproject.api import automatic_mpp_export
 
@@ -816,6 +986,35 @@ class TestFrappeContractorScheduleExport(FrappeTestCase):
             resumed = automatic_mpp_export.start(**pending_request, request_id=str(uuid4()))
             self.assertEqual(resumed["exportId"], pending["exportId"])
             self.assertEqual(len(seen_manifests), 1)
+
+    def test_current_export_delivers_the_already_authorized_artifact(self):
+        from dinext_msproject.api import automatic_mpp_export, mpp_export
+
+        project, _ = self.import_schedule()
+        self.publish_profile("internal-export")
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+        def native(manifest, *, contractor, max_bytes, deadline, return_reference=None):
+            self.assertFalse(contractor)
+            self.assertGreaterEqual(max_bytes, len(SOURCE))
+            return signed_current_output(manifest, key, return_reference=return_reference)
+
+        with (patch.object(automatic_mpp_export, "_require_oauth"),
+              patch.object(automatic_mpp_export, "require_probe"),
+              patch.object(automatic_mpp_export, "render_native_mpp", side_effect=native) as render,
+              patch.object(mpp_export, "_verified_job", wraps=mpp_export._verified_job) as authorize,
+              patch.object(frappe.db, "commit")):
+            first = automatic_mpp_export.download_current(project.name)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.data, SOURCE)
+            self.assertEqual(authorize.call_count, 2)
+
+            authorize.reset_mock()
+            repeat = automatic_mpp_export.download_current(project.name)
+            self.assertEqual(repeat.status_code, 200)
+            self.assertEqual(repeat.data, SOURCE)
+            self.assertEqual(authorize.call_count, 1)
+        render.assert_called_once()
 
     def test_protected_internal_export_keeps_frozen_schedule_and_rechecks_download_access(self):
         from dinext_msproject.api import mpp_export

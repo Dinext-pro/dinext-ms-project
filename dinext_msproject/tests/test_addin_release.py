@@ -5,6 +5,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
@@ -14,7 +15,24 @@ except ImportError:
 
 
 @unittest.skipUnless(frappe is not None, "requires Frappe")
-class TestProject2019AddInRelease(unittest.TestCase):
+class TestProjectAddInMenu(unittest.TestCase):
+    def test_download_menu_uses_only_the_site_setting(self):
+        from dinext_msproject import boot
+
+        cases = [({}, False)] + [
+            ({"ms_project_show_addin_download": raw}, enabled)
+            for raw, enabled in ((False, False), ("0", False), ("invalid", False), (True, True), ("1", True))
+        ]
+        for conf, enabled in cases:
+            with self.subTest(conf=conf):
+                bootinfo = SimpleNamespace()
+                with patch.object(boot, "frappe", SimpleNamespace(conf=conf)):
+                    boot.extend_bootinfo(bootinfo)
+                self.assertIs(bootinfo.dinext_msproject_show_addin_download, enabled)
+
+
+@unittest.skipUnless(frappe is not None, "requires Frappe")
+class TestProjectAddInRelease(unittest.TestCase):
     def setUp(self):
         from dinext_msproject.api.addin_release import download
 
@@ -28,7 +46,7 @@ class TestProject2019AddInRelease(unittest.TestCase):
         self.release_folder = self.site_path / "private" / "dinext_msproject" / "add-in"
         self.release_folder.mkdir(parents=True)
         self.release = self.release_folder / "release.json"
-        self.installer = self.release_folder / "Dinext-Project-2019-0.1.2.exe"
+        self.installer = self.release_folder / "Dinext-Project-AddIn-0.1.2.exe"
         self.content = b"Signed installer fixture"
         site_path = patch.object(frappe, "get_site_path", side_effect=self.site_path.joinpath)
         site_path.start()
@@ -44,8 +62,13 @@ class TestProject2019AddInRelease(unittest.TestCase):
         response = self.download()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, self.content)
-        self.assertEqual(response.headers["Content-Disposition"], 'attachment; filename="Dinext-Project-2019-0.1.2.exe"')
+        self.assertEqual(response.headers["Content-Disposition"], 'attachment; filename="Dinext-Project-AddIn-0.1.2.exe"')
         self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+
+    def test_legacy_edition_package_is_not_offered_under_the_universal_command(self):
+        self.publish()
+        self.installer.rename(self.release_folder / "Dinext-Project-2019-0.1.2.exe")
+        self.assertEqual(self.download().status_code, 404)
 
     def test_installer_is_withheld_until_published(self):
         self.installer.write_bytes(self.content)

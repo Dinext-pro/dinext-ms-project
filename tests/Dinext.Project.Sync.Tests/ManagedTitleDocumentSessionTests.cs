@@ -53,6 +53,74 @@ public sealed partial class ManagedTitleDocumentSessionTests : IDisposable
         Assert.Equal("Revised", document.Capture().Titles["T1"]);
     }
 
+    [Fact]
+    public void NativeTitleAndTypeAreJournaledWithoutEditingTheProjectAgain()
+    {
+        var document = NewTaskTypeDocument();
+        var (session, workflow) = Open(document);
+        document.Rename("T1", "Revised");
+        document.SetTaskType("T1", "work-restricted");
+        document.BeforeRename = () => throw new InvalidOperationException("Project already applied the title.");
+        document.BeforeTypeChange = () => throw new InvalidOperationException("Project already applied the type.");
+
+        Assert.True(session.TryRecordNativeTaskEdits());
+        Assert.Equal(EditState.Applied, Assert.Single(Journal.ReadEdits()).State);
+        Assert.Null(workflow.FreezeNextSaved(Guid.NewGuid()));
+        session.Save();
+
+        Assert.Equal("Revised", document.Reopen().Title);
+        Assert.Equal("work-restricted", document.Reopen().Capture().TaskTypes!["T1"]);
+        Assert.NotNull(workflow.FreezeNextSaved(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public void MixedNativeTitleAndScheduleChangesLeaveTheJournalAndFileUntouched()
+    {
+        var document = NewDocument();
+        var (session, _) = Open(document);
+        document.Rename("T1", "Revised");
+        document.Structure = "unapproved schedule";
+
+        Assert.False(session.TryRecordNativeTaskEdits());
+        Assert.Empty(Journal.ReadEdits());
+        Assert.Equal("Original", document.Reopen().Title);
+    }
+
+    [Fact]
+    public void UnauthorizedNativeTitleLeavesTheJournalAndFileUntouched()
+    {
+        _snapshot.EditableTaskIds = ["T2"];
+        var document = NewDocument();
+        var (session, _) = Open(document);
+        document.Rename("T1", "Revised");
+
+        AssertCode("offline_edit_forbidden", () => session.TryRecordNativeTaskEdits());
+        Assert.Empty(Journal.ReadEdits());
+        Assert.Equal("Original", document.Reopen().Title);
+    }
+
+    [Fact]
+    public void ColdSessionUsesTheIndependentlyReadSavedStateForANativeTitle()
+    {
+        var document = NewDocument();
+        Open(document);
+        document.Rename("T1", "Cold native edit");
+        var journal = Journal;
+        var clock = new VerifiedServerClock();
+        clock.SetServerTime(_snapshot.ServerTime);
+        var workflow = new ManagedTitleWorkflow(journal, _snapshot, clock);
+
+        AssertCode("checkpoint_mismatch", () => new ManagedTitleDocumentSession(journal, workflow, document,
+            document.PersistedCheckpoint, verifiedSavedState: document.Capture()));
+        var recovered = new ManagedTitleDocumentSession(journal, workflow, document, document.PersistedCheckpoint,
+            verifiedSavedState: document.Reopen().Capture());
+        workflow.AcceptSnapshot();
+
+        Assert.True(recovered.TryRecordNativeTaskEdits());
+        recovered.Save();
+        Assert.Equal("Cold native edit", document.Reopen().Title);
+    }
+
     [Theory]
     [InlineData(false, "Revised", "offline_edit_forbidden")]
     [InlineData(true, "", "invalid_title")]

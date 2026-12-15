@@ -97,7 +97,8 @@ namespace Dinext.Project.AddIn
             }
         }
 
-        private (int TaskUid, string Digest) CreateProvisionalTask(TaskCreationEntry pending, string path)
+        private (int TaskUid, string Digest) CreateProvisionalTask(TaskCreationEntry pending, string path,
+            Action<MSP.Project> verifyNativeDraft = null)
         {
             CopyStructuralSource(planPath, path, pending.OriginalSha256);
             var allowNew = false;
@@ -139,6 +140,7 @@ namespace Dinext.Project.AddIn
                 using (var after = OpenStructuralDocument(path, binding, calendar: null))
                 {
                     calendar = after.CalendarFingerprint;
+                    verifyNativeDraft?.Invoke(application.ActiveProject);
                     saving = after;
                     checkpoint = after.SaveCheckpoint(new PlanCheckpoint(Guid.NewGuid(), after.Capture().Fingerprint));
                     saving = null;

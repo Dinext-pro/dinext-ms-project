@@ -8,47 +8,42 @@ internal sealed partial class ProjectDesktop
 {
     public MppExtraction ExtractSchedule(string copyPath, string title, int? taskTextSlot)
     {
+        var timing = new ProbeTiming();
         var calculationMode = Get(_application, "Calculation");
         Set(_application, "Calculation", ManualCalculation);
         try
         {
-            Confirm(CallNamed(_application, "FileOpenEx", [copyPath, true, true, true],
-                ["Name", "ReadOnly", "NoAuto", "DoNotLoadFromEnterprise"]), "Open read-only MPP");
+            var project = OpenWorkingProject(copyPath);
+            timing.Mark("open-source");
+            var nativeFormat = ScheduleProbe.ReadNativeFormat(_application, copyPath);
+            var savedText = CreateTaskTextCapture(taskTextSlot);
+            var (onOpen, issues) = ReadSourceSnapshot(project, title, savedText);
+            var returnReference = ReadReturnReference(project);
+            timing.Mark("read-saved-schedule");
             try
             {
-                var nativeFormat = ScheduleProbe.ReadNativeFormat(_application, copyPath);
-                var project = Get(_application, "ActiveProject");
-                if (Get(project, "ReadOnly") is not true)
-                    throw new InvalidDataException("Project did not open the inspection copy read-only.");
-
-                var savedText = CreateTaskTextCapture(taskTextSlot);
-                var (onOpen, issues) = ReadSourceSnapshot(project, title, savedText);
-                try
-                {
-                    Recalculate();
-                    var calculatedText = CreateTaskTextCapture(taskTextSlot);
-                    var (recalculated, computedIssues) = ReadSourceSnapshot(project, title, calculatedText);
-                    var reportIssues = issues.Concat(computedIssues)
-                        .Concat(MppPreview.CheckRecalculatedInputs(onOpen, recalculated)).Distinct().ToArray();
-                    return new MppExtraction(nativeFormat, onOpen, recalculated, reportIssues,
-                        MppPreview.CompareSchedules(onOpen.Model, recalculated.Model),
-                        TaskText: savedText is { } saved && calculatedText is { } calculated
-                            ? new("pjTask" + saved.Property, saved.Values, calculated.Values) : null);
-                }
-                catch (Exception error) when (IsReadFailure(error))
-                {
-                    return new MppExtraction(nativeFormat, onOpen, null, issues, [],
-                        "desktop_recalculation_incomplete", ErrorCode(error));
-                }
+                RecalculateWorkingProject();
+                var calculatedText = CreateTaskTextCapture(taskTextSlot);
+                var (recalculated, computedIssues) = ReadSourceSnapshot(project, title, calculatedText);
+                timing.Mark("read-recalculated-schedule");
+                var reportIssues = issues.Concat(computedIssues)
+                    .Concat(MppPreview.CheckRecalculatedInputs(onOpen, recalculated)).Distinct().ToArray();
+                return new MppExtraction(nativeFormat, onOpen, recalculated, reportIssues,
+                    MppPreview.CompareSchedules(onOpen.Model, recalculated.Model),
+                    TaskText: savedText is { } saved && calculatedText is { } calculated
+                        ? new("pjTask" + saved.Property, saved.Values, calculated.Values) : null,
+                    ReturnReference: returnReference);
             }
-            finally
+            catch (Exception error) when (IsReadFailure(error) && error is not ProjectExchangeBusyException)
             {
-                Close();
+                return new MppExtraction(nativeFormat, onOpen, null, issues, [],
+                    "desktop_recalculation_incomplete", ErrorCode(error));
             }
         }
         finally
         {
-            Set(_application, "Calculation", calculationMode);
+            try { Set(_application, "Calculation", calculationMode); }
+            finally { CloseWorkingProject(); }
         }
     }
 
@@ -97,7 +92,7 @@ internal sealed partial class ProjectDesktop
                 issues.Add(new("unresolved_outline_parent", TaskUniqueId: task.UniqueId));
             }
             position.Add(new(task.UniqueId, Number(nativeTask, "ID"), parentId));
-            InspectTaskFeatures(nativeTask, task.UniqueId, issues);
+            InspectTaskFeatures(nativeTask, task, issues);
         }
 
         foreach (var (nativeResource, resource) in resources.Zip(model.Resources))
@@ -121,12 +116,18 @@ internal sealed partial class ProjectDesktop
         return (snapshot, issues.Distinct().ToArray());
     }
 
-    private static void InspectTaskFeatures(object task, int uid, List<MppPreviewIssue> issues)
+    private static void InspectTaskFeatures(object task, DesktopTask model, List<MppPreviewIssue> issues)
     {
-        if (Get(task, "Manual") is true)
-            issues.AddRange(MppPreview.CheckManualScheduleText(ReadDraftTaskFields(task),
-                GetNullable(task, "IsStartValid") as bool?, GetNullable(task, "IsFinishValid") as bool?,
-                GetNullable(task, "IsDurationValid") as bool?));
+        var uid = model.UniqueId;
+        if (model.Manual)
+        {
+            var startValid = GetNullable(task, "IsStartValid") as bool?;
+            var finishValid = GetNullable(task, "IsFinishValid") as bool?;
+            var durationValid = GetNullable(task, "IsDurationValid") as bool?;
+            if (startValid is not true || finishValid is not true || durationValid is not true)
+                issues.AddRange(MppPreview.CheckManualScheduleText(ReadDraftTaskFields(task),
+                    startValid, finishValid, durationValid));
+        }
         if (Get(task, "ExternalTask") is true)
             issues.Add(new("external_task", TaskUniqueId: uid));
         if (Get(task, "Recurring") is true)

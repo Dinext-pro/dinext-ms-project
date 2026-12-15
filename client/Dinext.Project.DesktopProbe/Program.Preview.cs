@@ -33,7 +33,7 @@ internal static partial class Program
         var scratch = Directory.CreateTempSubdirectory("dinext-mpp-preview-");
         try
         {
-            var copy = Path.Combine(scratch.FullName, "preview.mpp");
+            var copy = Path.Combine(scratch.FullName, $"preview-{Guid.NewGuid():N}.mpp");
             File.Copy(source, copy);
             MppInput input;
             using (var file = File.OpenRead(copy))
@@ -49,12 +49,18 @@ internal static partial class Program
             MppExtraction extraction;
             try
             {
-                using var desktop = ProjectDesktop.Start();
-                reader = desktop.Version(edition);
+                var timing = new ProbeTiming();
+                using var desktop = ProjectDesktop.Start(allowOpenProject: edition == 2019 && taskTextSlot is null);
+                reader = desktop.Version(edition) with {
+                    EditionConfirmed = edition == 2019 && ScheduleVerification.IsProject2019Installed(),
+                };
+                timing.Mark("start-project");
                 extraction = desktop.ExtractSchedule(copy, Path.GetFileNameWithoutExtension(source), taskTextSlot);
             }
-            catch (Exception error) when (ProjectDesktop.IsReadFailure(error))
+            catch (Exception error) when (ProjectDesktop.IsReadFailure(error) &&
+                error is not ProjectExchangeBusyException && error.Message != ProjectDesktop.BusyMessage)
             {
+                ProbeTiming.Failure(error);
                 Save(result, new
                 {
                     SchemaVersion = 1, Status = "desktop_extraction_failed", input.Format, SourceSha256 = sourceSha256,
@@ -100,6 +106,8 @@ internal static partial class Program
             else
                 report["taskText"] = JsonSerializer.SerializeToNode(text, Json);
         }
+        if (extraction.ReturnReference is { } reference)
+            report["returnReference"] = reference;
         return report;
     }
 }

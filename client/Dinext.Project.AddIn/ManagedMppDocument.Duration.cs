@@ -154,7 +154,7 @@ namespace Dinext.Project.AddIn
                 PercentComplete = ReadMinutes(task.PercentComplete),
             };
 
-        private static string ReadDate(object value) =>
+        internal static string ReadDate(object value) =>
             value is DateTime date ? date.ToString("s", CultureInfo.InvariantCulture) : null;
 
         internal static int? ReadMinutes(object value)

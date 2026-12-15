@@ -18,7 +18,7 @@ internal sealed record MppTaskText(string Column, IReadOnlyDictionary<int, strin
     IReadOnlyDictionary<int, string> Recalculated);
 internal sealed record MppExtraction(string NativeFormat, MppSourceSnapshot OnOpen, MppSourceSnapshot? Recalculated,
     MppPreviewIssue[] Issues, MppScheduleDifference[] ScheduleDifferences, string? Failure = null, string? HResult = null,
-    MppTaskText? TaskText = null);
+    MppTaskText? TaskText = null, string? ReturnReference = null);
 
 internal static class MppPreview
 {

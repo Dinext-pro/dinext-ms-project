@@ -1,11 +1,14 @@
 """Project a bounded, date-only Dinext schedule onto a declared weekly calendar."""
 
+from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from math import isclose, isfinite
 
 from dinext_msproject.exchange import ExchangeError
 
 _CALENDAR = "Project calendar"
+_DATE_CALENDAR = "Calendar dates"
+_DEPENDENCY_TYPES = {"FF": 0, "FS": 1, "SF": 2, "SS": 3}
 _DAY = timedelta(days=1)
 
 
@@ -63,6 +66,95 @@ def native_schedule(
             "exceptions": [_exception(index, day) for index, day in enumerate(sorted(holidays), 1)],
         },
     }, task_ids
+
+
+def dated_task_tree(rows: list[dict], working_week: list[list[list[int]]], holidays: set[date]) -> tuple[dict, dict[str, str]]:
+    """Keep the plan shown in Desk where the source stores days and an outline."""
+    week = validate_working_week(working_week)
+    shifts = next(shifts for shifts in week if shifts)
+    every_day = [shifts] * 7
+    workday_minutes = sum(finish - start for start, finish in shifts)
+    children = defaultdict(list)
+    for row in rows:
+        children[row["parentTaskId"]].append(row)
+
+    positions, tasks, ids = [], [], {}
+    pending = [(row, None, (number,)) for number, row in reversed(list(enumerate(children[None], 1)))]
+    while pending:
+        row, parent, outline = pending.pop()
+        task_id = row["taskId"]
+        if task_id in ids or row["isGroup"] != bool(children[task_id]):
+            raise ExchangeError("unsupported_native_export_graph", 422)
+        uid = len(tasks) + 1
+        ids[task_id] = uid
+        positions.append({"taskUniqueId": uid, "rowId": uid, "parentUniqueId": parent})
+        tasks.append(_dated_task(row, uid, outline, week, every_day, holidays))
+        pending.extend((child, uid, (*outline, number))
+                       for number, child in reversed(list(enumerate(children[task_id], 1))))
+
+    if not tasks or len(tasks) != len(rows):
+        raise ExchangeError("unsupported_native_export_graph", 422)
+    week_rows = [_weekday(day, week[(day - 2) % 7]) for day in range(1, 8)]
+    if any(task["calendar"] == _DATE_CALENDAR for task in tasks):
+        week_rows.extend({**_weekday(day, shifts), "calendar": _DATE_CALENDAR} for day in range(1, 8))
+    return {
+        "title": "Project schedule",
+        "projectStart": min(task["schedule"]["start"] for task in tasks),
+        "projectFinish": max(task["schedule"]["finish"] for task in tasks),
+        "scheduleFromStart": True,
+        "projectCalendar": _CALENDAR,
+        "positions": positions,
+        "model": {
+            "statusDate": None, "tasks": tasks,
+            "dependencies": _dated_dependencies(rows, ids, workday_minutes),
+            "resources": [], "assignments": [],
+            "weekdays": week_rows,
+            "exceptions": [_exception(number, day) for number, day in
+                           enumerate(sorted(day for day in holidays if week[day.weekday()]), 1)],
+        },
+    }, {str(uid): name for name, uid in ids.items()}
+
+
+def _dated_task(row: dict, uid: int, outline: tuple[int, ...], week, every_day, holidays: set[date]) -> dict:
+    if not row["start"] or not row["finish"]:
+        raise ExchangeError("native_schedule_dates_incompatible", 422)
+    start, finish = date.fromisoformat(row["start"]), date.fromisoformat(row["finish"])
+    summary, milestone = row["isGroup"], row["isMilestone"]
+    if finish < start or (milestone and (summary or start != finish)):
+        raise ExchangeError("native_schedule_dates_incompatible", 422)
+
+    # Manual leaves on nonworking endpoints need a calendar that keeps both dates.
+    date_calendar = not summary and any(not week[day.weekday()] or day in holidays for day in (start, finish))
+    working_week = every_day if date_calendar else week
+    start_shifts = working_week[start.weekday()] or every_day[0]
+    finish_shifts = working_week[finish.weekday()] or every_day[0]
+    start_at = _timestamp(start, start_shifts[0][0])
+    finish_at = start_at if milestone else _timestamp(finish, finish_shifts[-1][1])
+    duration = 0 if milestone else _working_minutes(start, finish, working_week, set() if date_calendar else holidays)
+    task = _task(uid, start_at, finish_at, duration)
+    task.update(name=row["subject"], wbs=".".join(map(str, outline)), outlineLevel=len(outline),
+                manual=True, summary=summary, milestone=milestone, calendar=_DATE_CALENDAR if date_calendar else None)
+    if summary:
+        task.update(type=None, effortDriven=None)
+        task["constraint"]["type"] = None
+    return task
+
+
+def _dated_dependencies(rows: list[dict], ids: dict[str, int], workday_minutes: int) -> list[dict]:
+    dependencies = []
+    for row in rows:
+        # Task Relation drives the Gantt. Task.depends_on also links children to their groups.
+        for relation in row["relations"]:
+            if not relation["active"]:
+                continue
+            predecessor = ids.get(relation["predecessor"])
+            kind = _DEPENDENCY_TYPES.get((relation["type"] or "").split(" ", 1)[0])
+            if not predecessor or kind is None:
+                raise ExchangeError("unsupported_native_export_graph", 422)
+            lag = relation["bufferDays"] * workday_minutes
+            dependencies.append({"fromUniqueId": predecessor, "toUniqueId": ids[row["taskId"]],
+                                 "type": kind, "lagMinutes": lag, "lagUnit": 7 if lag else 3})
+    return dependencies
 
 
 def validate_working_week(value: list[list[list[int]]]) -> list[list[list[int]]]:
