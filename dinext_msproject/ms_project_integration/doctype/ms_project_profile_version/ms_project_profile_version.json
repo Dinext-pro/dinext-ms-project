@@ -1,0 +1,22 @@
+{
+ "actions": [],
+ "autoname": "field:version_key",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["version_key", "profile_id", "version_number", "profile_hash", "payload_json"],
+ "fields": [
+  {"fieldname": "version_key", "fieldtype": "Data", "label": "Version Key", "reqd": 1, "unique": 1},
+  {"fieldname": "profile_id", "fieldtype": "Link", "label": "Profile", "options": "MS Project Profile", "reqd": 1, "search_index": 1},
+  {"fieldname": "version_number", "fieldtype": "Int", "label": "Version Number", "reqd": 1},
+  {"fieldname": "profile_hash", "fieldtype": "Data", "label": "Profile Hash", "reqd": 1},
+  {"fieldname": "payload_json", "fieldtype": "Long Text", "label": "Published JSON", "reqd": 1}
+ ],
+ "links": [],
+ "module": "MS Project Integration",
+ "name": "MS Project Profile Version",
+ "naming_rule": "By fieldname",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

@@ -1,0 +1,68 @@
+name: Dinext validation
+on:
+  workflow_call: {}
+  push:
+    tags: ['v*', 'dinext/**']
+    branches:
+      - feat/**
+      - develop
+      - main
+      - release/**
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dinext-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-context:
+    name: Tag source context
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify native tag context
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+  validation:
+    name: Validation
+    uses: Dinext-pro/dinext-common/.github/workflows/dinext-reusable.yml@f696ef32079e073554a88c1f7db26e5cd7a3ba85
+    with:
+      support_ref: f696ef32079e073554a88c1f7db26e5cd7a3ba85
+      mode: frappe-app
+      frontend_tests: false
+  desktop-contract:
+    name: Desktop contract tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet test tests/Dinext.Project.Tests --configuration Release --nologo
+      - run: dotnet test tests/Dinext.Project.Sync.Tests --configuration Release --nologo
+      - run: python3 -B -m unittest discover -s tests -p 'test_desktop_matrix.py'
+      - name: Build portable Windows M01 packages
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')
+        run: python3 tools/package_m01.py TestResults/m01
+      - name: Upload Windows M01 packages
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m01-windows-probe
+          path: TestResults/m01/*.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  acceptance:
+    name: Acceptance
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/dinext-acceptance.yml
